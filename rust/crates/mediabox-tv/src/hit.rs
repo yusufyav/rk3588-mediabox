@@ -2780,12 +2780,51 @@ fn family_diagnostics() -> serde_json::Value {
 /// Puts one of `FAMILY` on the panel, as Rust would have painted it.
 fn family_show(ui: &MediaBoxWindow, name: &str) {
     use crate::screens::settings::Page;
-    let status = family_status();
+    // What the control plane says for this one: a mute, a trial under way.
+    // The screens make their views of it; nothing is written on a view that
+    // the next paint would write over.
+    let mut status = family_status();
+    match name {
+        "output-trial" => {
+            status["output"] = serde_json::to_value(crate::screens::output::tests::trial_status_for_tests(11)).unwrap();
+        }
+        "audio-muted" => {
+            status["audio"] = serde_json::to_value(crate::screens::audio::tests::status_for_tests(
+                mediabox_core::AudioSetting { muted: true, ..Default::default() },
+            ))
+            .unwrap();
+        }
+        "ethernet-trial" => {
+            status["ethernet"]["trial"] = serde_json::json!({
+                "interface": "end0",
+                "config": {"mode": "static", "address": "192.168.2.80", "prefix": 24},
+                "previous": {"mode": "dhcp"},
+                "seconds_left": 20,
+            });
+        }
+        _ => {}
+    }
+    // A trial's countdown and guard read the test's clock, held still from
+    // the question on: painted again, it is the same question.
+    let asked = std::time::Instant::now();
+    crate::screens::hold_clock(name.ends_with("-trial").then_some(asked));
+    let past_guard = || {
+        crate::screens::hold_clock(Some(asked + crate::screens::output::CONFIRM_GUARD));
+        app(|app| app.paint());
+    };
+    let status = status;
     let diagnostics = family_diagnostics();
     let page = |page: Page, nth: usize| {
         app(|app| {
             app.open(crate::route::Route::Settings);
             while app.settings.back() {}
+            // Each one from its own state: nothing an earlier one opened (a
+            // prompt, the advanced readings, the EDID) is carried into it.
+            // `compose` loads all four from `status`.
+            app.settings.cooling = crate::screens::cooling::Cooling::new();
+            app.settings.output = crate::screens::output::Output::new();
+            app.settings.ethernet = crate::screens::ethernet::Ethernet::new();
+            app.settings.audio = crate::screens::audio::Audio::new();
             app.settings.compose(Some(&status), None, None);
             let (g, r) = (0..app.settings.groups.len())
                 .flat_map(|g| {
@@ -2827,32 +2866,17 @@ fn family_show(ui: &MediaBoxWindow, name: &str) {
                     app.act_on_settings(crate::actions::Intent::Select);
                     app.paint();
                 }),
-                "output-trial" => {
-                    let mut view = ui.get_settings_output_view();
-                    view.sheet = 1;
-                    view.seconds = 11;
-                    view.arc = crate::vitals::arc(11.0 / 15.0).into();
-                    view.confirm_ready = true;
-                    view.trial = "1920 × 1080 @ 60 Hz · RGB 8 bit".into();
-                    view.previous = "3840 × 2160 @ 60 Hz · YCbCr 4:2:0 8 bit".into();
-                    ui.set_settings_output_view(view);
-                }
-                "output-edid" => {
-                    let mut view = ui.get_settings_output_view();
-                    view.sheet = 2;
-                    ui.set_settings_output_view(view);
-                }
+                "output-trial" => past_guard(),
+                "output-edid" => app(|app| {
+                    crate::screens::output::tests::show_edid(&mut app.settings.output);
+                    app.paint();
+                }),
                 _ => {}
             }
         }
         n if n.starts_with("audio") => {
             page(Page::Audio, 0);
             match n {
-                "audio-muted" => {
-                    let mut view = ui.get_settings_audio_view();
-                    view.muted = true;
-                    ui.set_settings_audio_view(view);
-                }
                 "audio-picker" => app(|app| {
                     app.act_on_settings(crate::actions::Intent::Select);
                     app.paint();
@@ -2886,31 +2910,22 @@ fn family_show(ui: &MediaBoxWindow, name: &str) {
                         app.paint();
                     });
                 }
-                "ethernet-trial" => {
-                    let mut view = ui.get_settings_ethernet_view();
-                    view.sheet = 1;
-                    view.seconds = 40;
-                    view.arc = crate::vitals::arc(0.66).into();
-                    view.confirm_ready = true;
-                    view.trial = "Elle · 192.168.2.80/24".into();
-                    view.previous = "Otomatik (DHCP)".into();
-                    view.trial_now = "Şu an: 192.168.2.80 · kablo takılı".into();
-                    ui.set_settings_ethernet_view(view);
-                }
+                "ethernet-trial" => past_guard(),
                 _ => {}
             }
         }
         n if n.starts_with("cooling") => {
             page(Page::Cooling, 0);
-            let mut view = ui.get_settings_cooling_view();
-            view.prompt = n == "cooling-prompt";
-            if n == "cooling-info" {
-                view.advanced = true;
-                view.info = model(
-                    (0..10).map(|i| crate::CoolInfo { label: format!("Bilgi {i}").into(), value: "Etkin".into() }).collect(),
-                );
-            }
-            ui.set_settings_cooling_view(view);
+            app(|app| {
+                match n {
+                    // The daemon saved the product's curve; it runs from the
+                    // next boot, which the prompt asks about.
+                    "cooling-prompt" => app.settings.cooling.reset_done(true),
+                    "cooling-info" => app.settings.cooling.show_advanced(),
+                    _ => {}
+                }
+                app.paint();
+            });
         }
         n if n.starts_with("wifi") => {
             use crate::screens::wireless::Face;

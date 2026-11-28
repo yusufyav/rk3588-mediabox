@@ -672,6 +672,7 @@ fn read_display_events(kms: &SharedKms, crtc: control::crtc::Handle, s: &mut Sta
                 crate::video::trace::vblank(flip.frame, flip.duration);
                 let at = flip.duration.as_nanos() as u64;
                 mediabox_core::timeline!("flip", "seq={} at={at}", flip.frame);
+                opening_flip(flip.frame, at);
                 flip_completed(s, at);
                 // Only a real flip says the picture is seen (`verify_flip`).
                 let state = &mut *s;
@@ -1059,6 +1060,68 @@ pub fn first_commit_done() -> bool {
     FIRST_COMMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The opening's own flips -- each one's vblank count and time, as the
+/// kernel reports them -- while it plays, and nothing before it: the scenes
+/// made under the logo are not in them. `None` when not measuring.
+static OPENING_FLIPS: Mutex<Option<Vec<(u32, u64)>>> = Mutex::new(None);
+
+/// Every flip from now is the opening's.
+pub fn opening_flips_begin() {
+    *OPENING_FLIPS.lock().unwrap_or_else(|p| p.into_inner()) = Some(Vec::with_capacity(512));
+}
+
+/// The opening's flips, and no more taken.
+pub fn opening_flips_end() -> Option<Vec<(u32, u64)>> {
+    OPENING_FLIPS.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+fn opening_flip(seq: u32, at: u64) {
+    if let Some(flips) = OPENING_FLIPS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        flips.push((seq, at));
+    }
+}
+
+/// What the panel showed of the opening, from its flips: how many vblanks it
+/// spanned, how many of them brought a new frame, and the time between
+/// frames on the panel (p50/p95/p99/max). A vblank with no new frame is a
+/// frame the viewer saw twice.
+pub fn opening_flips_summary(flips: &[(u32, u64)]) -> String {
+    if flips.len() < 2 {
+        return format!("flips={}", flips.len());
+    }
+    let vblanks = flips[flips.len() - 1].0.wrapping_sub(flips[0].0) + 1;
+    let mut steps = [0u32; 4];
+    let mut gaps: Vec<u64> = Vec::with_capacity(flips.len());
+    // Where a frame was seen twice, ms into the opening (the first eight).
+    let mut repeats = Vec::new();
+    for pair in flips.windows(2) {
+        let step = pair[1].0.wrapping_sub(pair[0].0);
+        steps[(step as usize).min(3)] += 1;
+        gaps.push(pair[1].1.saturating_sub(pair[0].1));
+        if step >= 2 && repeats.len() < 8 {
+            repeats.push(((pair[0].1 - flips[0].1) / 1_000_000).to_string());
+        }
+    }
+    gaps.sort_unstable();
+    let at = |q: f64| gaps[((gaps.len() - 1) as f64 * q).round() as usize] as f64 / 1e6;
+    format!(
+        "flips={} vblanks={vblanks} repeated={} steps(0/1/2/3+)={}/{}/{}/{} \
+         frame_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} span_ms={:.0} repeated_at_ms=[{}]",
+        flips.len(),
+        vblanks.saturating_sub(flips.len() as u32),
+        steps[0],
+        steps[1],
+        steps[2],
+        steps[3],
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        at(1.0),
+        (flips[flips.len() - 1].1 - flips[0].1) as f64 / 1e6,
+        repeats.join(","),
+    )
+}
+
 /// Whether to rebuild each frame's framebuffer instead of keeping it with the
 /// buffer. Off in production; the measurement path, and nothing else.
 fn no_fb_cache() -> bool {
@@ -1205,6 +1268,11 @@ struct SplitDisplay {
     retired: RefCell<Option<gbm::Surface<Scanout>>>,
     /// A mode and colour asked for and not yet on the wire.
     switch: RefCell<Option<Switch>>,
+    /// The output as lit when this process started, until the first frame
+    /// is on it (`find_output`, `commit_inherited`).
+    inherited: Cell<Option<Inherited>>,
+    /// Whether a refused plane-only first frame has been said.
+    refusal_said: Cell<bool>,
     /// Everything this display offers, by the HDMI rules
     /// (`mediabox_platform::output`), computed once from the kernel's mode
     /// list and the EDID.
@@ -1402,7 +1470,7 @@ impl SplitDisplay {
             &mediabox_platform::Roots::from_env(),
             &discovered,
         );
-        let (connector, crtc, mode, offer, colour, source, setting) =
+        let (connector, crtc, mode, offer, colour, source, setting, inherited) =
             find_output(&kms, &wanted, &static_signature)?;
         let gbm_device = gbm::Device::new(OwnedFd::from(render_file))
             .map_err(|e| format!("create GBM device on {render_path}: {e}"))?;
@@ -1568,7 +1636,9 @@ impl SplitDisplay {
             connector,
             crtc,
             mode: Cell::new(mode),
-            wire_khz: Cell::new(0),
+            wire_khz: Cell::new(inherited.map_or(0, |lit| lit.wire.clock())),
+            inherited: Cell::new(inherited),
+            refusal_said: Cell::new(false),
             setting: RefCell::new(setting),
             trial: Cell::new(None),
             source,
@@ -1910,8 +1980,46 @@ impl SplitDisplay {
                 // Properties already as wanted are not changed by it; a driver
                 // that refuses it gets the plain SETCRTC below, as before.
                 let colour = self.colour.get();
-                let atomic = colour.is_some()
-                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour) {
+                // On an output already lit, the frame on its plane and
+                // nothing else -- the mode, the link and the colour stay as
+                // the system set them.
+                //
+                // Refused, the logo and the opening are no reason to set the
+                // output up: this frame is let go (the boot logo stays on the
+                // plane), the next one tries again, and only once the opening
+                // is over (`opening_over`) does the output get the setup a
+                // display that is not lit gets.
+                let mut kept = false;
+                if let Some(lit) = self.inherited.get() {
+                    match self.commit_inherited(frame.framebuffer) {
+                        Ok(()) => {
+                            self.inherited.set(None);
+                            self.applied.set(lit.colour);
+                            eprintln!("mediabox-tv.platform first frame: on the output as lit, plane only");
+                            kept = true;
+                        }
+                        Err(e) if !OPENING_DONE.with(Cell::get) => {
+                            if !self.refusal_said.replace(true) {
+                                eprintln!(
+                                    "mediabox-tv.platform first frame: plane-only commit refused ({e}); \
+                                     no setup during the opening, the frame is let go"
+                                );
+                            }
+                            drop(s);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            self.inherited.set(None);
+                            eprintln!(
+                                "mediabox-tv.platform first frame: plane-only commit refused ({e}); \
+                                 the opening is over, set up"
+                            );
+                        }
+                    }
+                }
+                let atomic = kept
+                    || colour.is_some()
+                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour, Rehearse::Always) {
                         Ok(()) => {
                             self.applied.set(colour);
                             eprintln!("mediabox-tv.platform first frame: mode and colour in one commit");
@@ -2251,7 +2359,9 @@ impl SplitDisplay {
         // committed in the middle of it would be on the old mode's grid.
         self.wait_for_page_flip()?;
         let mut stage = self.hold();
-        let modeset = self.atomic_modeset(frame.framebuffer, mode, colour);
+        // A person's change: a colour alone at the timing already on the wire
+        // goes without the rehearsal (`Rehearse::UnlessColourOnly`).
+        let modeset = self.atomic_modeset(frame.framebuffer, mode, colour, Rehearse::UnlessColourOnly);
         if modeset.is_ok() {
             stage.waiting_for_flip = false;
             stage.flip_ui_seq = None;
@@ -2333,6 +2443,38 @@ impl SplitDisplay {
         Ok(())
     }
 
+    /// The interface's first frame onto the output as it is lit: the CRTC's
+    /// primary plane showing `framebuffer` over the whole mode, and nothing
+    /// else -- no mode, no ACTIVE, no connector property, no ALLOW_MODESET.
+    /// A commit the kernel would have to modeset for is refused, not made.
+    fn commit_inherited(&self, framebuffer: control::framebuffer::Handle) -> Result<(), String> {
+        use control::property::Value;
+        let plane = crate::video::primary_plane(&self.kms, self.crtc).ok_or("no primary plane on the lit CRTC")?;
+        let (width, height) = self.mode.get().size();
+        let mut request = control::atomic::AtomicModeReq::new();
+        for (name, value) in [
+            ("FB_ID", Value::Framebuffer(Some(framebuffer))),
+            ("CRTC_ID", Value::CRTC(Some(self.crtc))),
+            ("SRC_X", Value::UnsignedRange(0)),
+            ("SRC_Y", Value::UnsignedRange(0)),
+            ("SRC_W", Value::UnsignedRange(u64::from(width) << 16)),
+            ("SRC_H", Value::UnsignedRange(u64::from(height) << 16)),
+            ("CRTC_X", Value::SignedRange(0)),
+            ("CRTC_Y", Value::SignedRange(0)),
+            ("CRTC_W", Value::UnsignedRange(width.into())),
+            ("CRTC_H", Value::UnsignedRange(height.into())),
+        ] {
+            let property = find_property(&self.kms, plane, name).ok_or_else(|| format!("no {name} property"))?;
+            request.add_property(plane, property, value);
+        }
+        self.kms
+            .atomic_commit(control::AtomicCommitFlags::TEST_ONLY, request.clone())
+            .map_err(|e| format!("TEST_ONLY: {e}"))?;
+        self.kms
+            .atomic_commit(control::AtomicCommitFlags::empty(), request)
+            .map_err(|e| format!("commit: {e}"))
+    }
+
     /// The commit itself: this CRTC on this connector at `mode`, the primary
     /// plane showing `framebuffer` over the whole of it, and the connector's
     /// colour properties -- tested, then applied.
@@ -2341,6 +2483,7 @@ impl SplitDisplay {
         framebuffer: control::framebuffer::Handle,
         mode: control::Mode,
         colour: Option<mediabox_core::ColorMode>,
+        rehearse: Rehearse,
     ) -> Result<(), String> {
         use control::property::Value;
         let current = self
@@ -2423,10 +2566,31 @@ impl SplitDisplay {
             }
         }
         let flags = control::AtomicCommitFlags::ALLOW_MODESET;
-        let tested = self
-            .kms
-            .atomic_commit(flags | control::AtomicCommitFlags::TEST_ONLY, request.clone())
-            .map_err(|e| format!("TEST_ONLY: {e}"));
+        // The rehearsal is skipped for a colour alone at the timing already on
+        // the CRTC. On this driver a TEST_ONLY of a colour change takes the
+        // transmitter's state with it (dw-hdmi-qp's check), and the commit
+        // after it then finds nothing to change: measured on the Plus, 4K60
+        // RGB -> YCbCr 4:2:0 rehearsed left VOP2 sending 4:2:0 under an RGB
+        // AVI infoframe at 594 MHz; the same commit unrehearsed put Y=3 and
+        // 297 MHz on the wire. A mode change keeps its rehearsal. A refused
+        // commit changes nothing, rehearsed or not, and the caller goes back.
+        let colour_only = rehearse == Rehearse::UnlessColourOnly
+            && self
+                .kms
+                .get_crtc(self.crtc)
+                .ok()
+                .and_then(|crtc| crtc.mode())
+                .is_some_and(|now| same_timing(&now, &wire));
+        if colour_only {
+            eprintln!("mediabox-tv.platform a colour alone at the timing on the wire: committed without TEST_ONLY");
+        }
+        let tested = if colour_only {
+            Ok(())
+        } else {
+            self.kms
+                .atomic_commit(flags | control::AtomicCommitFlags::TEST_ONLY, request.clone())
+                .map_err(|e| format!("TEST_ONLY: {e}"))
+        };
         let result = tested.and_then(|()| {
             self.kms
                 .atomic_commit(flags, request)
@@ -2606,6 +2770,7 @@ fn find_output(
         Option<mediabox_core::ColorMode>,
         &'static mediabox_platform::source::SourceProfile,
         mediabox_core::OutputSetting,
+        Option<Inherited>,
     ),
     PlatformError,
 > {
@@ -2669,7 +2834,7 @@ fn find_output(
     if let Some(offer) = offer.as_mut() {
         offer.link.source_profile = resolved.describe();
     }
-    let (mode, colour, setting) = match &offer {
+    let (mut mode, mut colour, setting) = match &offer {
         Some(offer) => {
             let kernel: Vec<mediabox_core::ModeTiming> = timings.iter().map(|timing| timing.mode).collect();
             let (setting, notes) = read_setting()
@@ -2777,7 +2942,140 @@ fn find_output(
             )));
         }
     };
-    Ok((connector, crtc, mode, offer, colour, resolved.profile, setting))
+    // The display as the system already drives it is taken as it is.
+    //
+    // At switch-on the connector is lit by the kernel, with the boot logo on
+    // its plane (mediabox-boot-logo), and the interface goes on on that CRTC,
+    // at that mode, in that colour: its first frame is a plane update
+    // (`commit_inherited`), and the logo, the opening and the menu are one
+    // link. Nothing about the output is decided here for `Auto`. A mode or
+    // colour chosen in Settings that differs is put on the wire after the
+    // opening, through the path a change in Settings takes (`opening_over`).
+    // HDR metadata and the colour space are kept as lit as well. A return to
+    // a kept display (`fdstore::adopted`: from Kodi, the browser, a restart)
+    // is the last owner's output, and is set up again as before; so is an
+    // output that is not lit -- a display connected later.
+    let mut inherited = None;
+    let lit = if crate::fdstore::adopted() { None } else { lit_output(kms, &connector, resolved.profile) };
+    if let Some(found) = lit {
+        let (lit_crtc, at, wire, lit_colour) = found;
+        if lit_crtc != crtc {
+            eprintln!("mediabox-tv.platform {wanted} stays on the video port it is lit on: {lit_crtc:?}");
+        }
+        let kept_differs = offer.as_ref().is_some_and(|offer| {
+            let target = offer.resolve(setting.resolution);
+            let chosen = match setting.resolution {
+                mediabox_core::ResolutionChoice::Timing { .. } => true,
+                mediabox_core::ResolutionChoice::Auto => target.is_some_and(|target| {
+                    same_mode(&modes[at], target) && setting.colours.contains_key(&target.timing_key)
+                }),
+            };
+            chosen
+                && target.is_some_and(|target| {
+                    !same_mode(&modes[at], target) || offer.colour(&setting, target) != lit_colour
+                })
+        });
+        eprintln!(
+            "mediabox-tv.platform {wanted} taken as lit: {} {} kHz on {lit_crtc:?}, colour {}{}",
+            timing_of(&modes[at]).label(),
+            wire.clock(),
+            lit_colour.map(|mode| mode.label()).unwrap_or_else(|| "sürücünün seçimi".into()),
+            if kept_differs { "; the setting chosen in Settings goes on after the opening" } else { "" }
+        );
+        if kept_differs {
+            KEPT_AFTER_OPENING.with(|kept| *kept.borrow_mut() = Some(setting.clone()));
+        }
+        mode = modes[at];
+        colour = lit_colour;
+        inherited = Some(Inherited { crtc: lit_crtc, wire, colour: lit_colour });
+    }
+    let crtc = inherited.map_or(crtc, |lit| lit.crtc);
+    Ok((connector, crtc, mode, offer, colour, resolved.profile, setting, inherited))
+}
+
+/// Whether a full commit is rehearsed with TEST_ONLY first (`atomic_modeset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rehearse {
+    Always,
+    /// Except a colour alone at the timing already on the CRTC.
+    UnlessColourOnly,
+}
+
+/// Two modes with the same timing, to the kHz: every field the kernel sets
+/// the CRTC from.
+fn same_timing(a: &control::Mode, b: &control::Mode) -> bool {
+    let (a, b): (drm_ffi::drm_mode_modeinfo, drm_ffi::drm_mode_modeinfo) = ((*a).into(), (*b).into());
+    (a.clock, a.hdisplay, a.hsync_start, a.hsync_end, a.htotal, a.hskew)
+        == (b.clock, b.hdisplay, b.hsync_start, b.hsync_end, b.htotal, b.hskew)
+        && (a.vdisplay, a.vsync_start, a.vsync_end, a.vtotal, a.vscan) == (b.vdisplay, b.vsync_start, b.vsync_end, b.vtotal, b.vscan)
+        && a.flags & 0x3FFF == b.flags & 0x3FFF
+}
+
+/// The display as the system drives it when this process starts: the CRTC
+/// the connector is lit on, the mode on it as set (its clock included), and
+/// the colour on the connector.
+#[derive(Debug, Clone, Copy)]
+struct Inherited {
+    crtc: control::crtc::Handle,
+    wire: control::Mode,
+    colour: Option<mediabox_core::ColorMode>,
+}
+
+/// The connector's lit state, when it has one this process can go on from:
+/// its CRTC active with a mode, and that mode one the connector lists (to the
+/// kHz the crystal's correction may have moved it by). Read only; nothing is
+/// written.
+fn lit_output(
+    kms: &SharedKms,
+    connector: &control::connector::Info,
+    source: &mediabox_platform::source::SourceProfile,
+) -> Option<(control::crtc::Handle, usize, control::Mode, Option<mediabox_core::ColorMode>)> {
+    let crtc = connector
+        .current_encoder()
+        .and_then(|handle| kms.get_encoder(handle).ok())
+        .and_then(|encoder| encoder.crtc())?;
+    let wire = kms.get_crtc(crtc).ok()?.mode()?;
+    if property_value(kms, crtc, "ACTIVE") != Some(1) {
+        return None;
+    }
+    let lit: drm_ffi::drm_mode_modeinfo = wire.into();
+    let at = connector.modes().iter().position(|listed| {
+        let listed: drm_ffi::drm_mode_modeinfo = (*listed).into();
+        (listed.hdisplay, listed.hsync_start, listed.hsync_end, listed.htotal, listed.hskew)
+            == (lit.hdisplay, lit.hsync_start, lit.hsync_end, lit.htotal, lit.hskew)
+            && (listed.vdisplay, listed.vsync_start, listed.vsync_end, listed.vtotal, listed.vscan)
+                == (lit.vdisplay, lit.vsync_start, lit.vsync_end, lit.vtotal, lit.vscan)
+            && listed.flags & 0x3FFF == lit.flags & 0x3FFF
+            && (f64::from(listed.clock) - f64::from(lit.clock)).abs() <= f64::from(listed.clock) * CRYSTAL_PPM_MAX * 1e-6
+    })?;
+    let handle = connector.handle();
+    // HDR metadata and the colour space are kept as lit too: the switch-on is
+    // no reason to change them. Nothing is written until a film or a change
+    // in Settings asks for it (`signal_output_colour`, `commit_switch`).
+    let metadata = property_value(kms, handle, "HDR_OUTPUT_METADATA").unwrap_or(0);
+    let space = property_value(kms, handle, "Colorspace").unwrap_or(0);
+    if metadata != 0 || space != 0 {
+        eprintln!("mediabox-tv.platform the output is lit with HDR metadata {metadata} colour space {space}; kept as lit");
+    }
+    let colour = source.abi.and_then(|abi| {
+        let format = property_value(kms, handle, "color_format")?;
+        let depth = property_value(kms, handle, "color_depth")?;
+        let format = abi.color_format.iter().find(|(_, _, value)| *value == format)?.0;
+        let bits = abi.color_depth.iter().find(|(_, _, value)| *value == depth)?.0;
+        Some(mediabox_core::ColorMode::new(format, bits))
+    });
+    Some((crtc, at, wire, colour))
+}
+
+/// An object's property, by name, as it is now.
+fn property_value<H: control::ResourceHandle>(kms: &SharedKms, object: H, name: &str) -> Option<u64> {
+    let properties = kms.get_properties(object).ok()?;
+    let (handles, values) = properties.as_props_and_values();
+    handles.iter().zip(values.iter()).find_map(|(handle, value)| {
+        kms.get_property(*handle)
+            .is_ok_and(|info| info.name().to_str() == Ok(name))
+            .then_some(*value)
+    })
 }
 
 /// Whether a kernel mode is the one offered: by the timing's key -- two
@@ -4349,6 +4647,32 @@ thread_local! {
 /// of the event loop.
 pub fn apply_output(setting: mediabox_core::OutputSetting, trial: Option<u64>) {
     OUTPUT_WANTED.with(|wanted| *wanted.borrow_mut() = Some((setting, trial)));
+}
+
+thread_local! {
+    /// The setting chosen in Settings, when it is not what the output was
+    /// lit with: put on the wire once the opening is over (`find_output`).
+    static KEPT_AFTER_OPENING: RefCell<Option<mediabox_core::OutputSetting>> = const { RefCell::new(None) };
+    /// The logo and the opening are gone: from now on the output may be set
+    /// up (a refused plane-only first frame, a setting chosen in Settings).
+    static OPENING_DONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The switch-on's logo and opening are both gone and the menu is up (the
+/// application calls this only then, skipped or not): a setting chosen in
+/// Settings that the lit output was not in goes on now, through the path a
+/// change in Settings takes. An `Apply` from the daemon already waiting wins.
+pub fn opening_over() {
+    OPENING_DONE.with(|done| done.set(true));
+    if let Some(setting) = KEPT_AFTER_OPENING.with(|kept| kept.borrow_mut().take()) {
+        OUTPUT_WANTED.with(|wanted| {
+            let mut wanted = wanted.borrow_mut();
+            if wanted.is_none() {
+                eprintln!("mediabox-tv.platform the opening is over; the setting chosen in Settings goes on");
+                *wanted = Some((setting, None));
+            }
+        });
+    }
 }
 
 /// Tell the daemon about the display again, from the next pass of the event

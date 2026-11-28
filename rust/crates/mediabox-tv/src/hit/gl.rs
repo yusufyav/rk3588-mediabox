@@ -201,9 +201,28 @@ impl WindowAdapter for GlWindow {
 
 struct Screen(Rc<GlWindow>);
 
+thread_local! {
+    /// How far this thread's Slint clock is ahead of the monotonic one: none
+    /// unless a test steps it (`step_clock`).
+    static AHEAD: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Slint's clock (animations and timers, in whole milliseconds) moved on by
+/// `by` on this thread: the next frame is drawn that much later than what the
+/// last step set going, as a panel's next frame is a vblank later.
+fn step_clock(by: std::time::Duration) {
+    AHEAD.with(|ahead| ahead.set(ahead.get() + by));
+}
+
 impl Platform for Screen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
+    }
+
+    /// The monotonic clock, and `AHEAD` on top of it.
+    fn duration_since_start(&self) -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed() + AHEAD.with(Cell::get)
     }
 }
 
@@ -648,6 +667,11 @@ fn a_kept_drawing_is_not_drawn_for_every_frame() {
     };
     assert_eq!(passes(), 0, "home, at rest");
     drawn.ui.set_focus_col(1);
+    // What the focus sets going starts here (its `changed` handlers), and the
+    // frame counted is a tick of Slint's clock later: drawn within the same
+    // millisecond, nothing has moved yet and the frame is the one before.
+    step(&drawn.ui);
+    step_clock(std::time::Duration::from_millis(1));
     // The list, and what `Kept` holds: the light it goes to and the new name
     // (the list alone is four).
     let first = passes();

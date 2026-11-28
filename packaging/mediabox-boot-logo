@@ -1,20 +1,18 @@
 #!/usr/bin/python3
 #
-# The switch-on's logo, at the display's own rate, before the interface.
+# The switch-on's logo, on the display as the system already drives it.
 #
-# The kernel lights the display at the mode its EDID calls preferred --
-# 2560x1440 at 60 Hz on the Plus's 144 Hz monitor -- and the interface runs at
-# the sink's fastest at that size. A picture shown at the first and handed to
-# the second is a link training between them: the monitor dark for seconds
-# between the logo and the opening. So the logo is put on the wire here at the
-# mode the interface will commit: the mode chosen for this sink in Settings
-# (/var/lib/mediabox/output.json, its timing key and the sink's EDID SHA-256,
-# mediabox-core output.rs) -- and with none chosen, the sink's own fastest
-# mode at its preferred size, within TMDS (600 MHz; the interface never uses
-# FRL) -- with
-# the colour the interface's first frame writes (RGB, 8 bits, default
-# colorimetry, no HDR metadata). The interface's first commit is then the
-# same state: no modeset, the logo lit into the opening.
+# The kernel lit the display -- its mode, its refresh, its colour format,
+# depth, colorimetry and HDR state -- and this logo changes none of it: it
+# reads the mode on the lit CRTC, draws the frame at that size, and puts it on
+# the CRTC's primary plane in an atomic commit of that plane's properties
+# alone (no MODE_ID, no ACTIVE, no connector property, no ALLOW_MODESET). The
+# interface takes the display the same way (platform.rs `inherited`), so the
+# switch-on's logo, the opening and the menu are one link, as the kernel made
+# it. A mode or colour chosen in Settings is the interface's to put on the
+# wire, through the same path a change in Settings takes. With no lit display
+# there is nothing to show the logo on, and no mode is set for it: the
+# interface sets up a display connected later as it always has.
 #
 # The picture is the interface's own logo frame at this resolution: the one
 # kept from the last switch-on at it (/var/lib/mediabox-ui), or the one the
@@ -32,24 +30,20 @@
 # when another frame is on the logo's plane -- the interface has it -- or after
 # MEDIABOX_BOOT_LOGO_HOLD seconds.
 #
-# Nothing on the kernel command line, ever (mediabox-hdmi-prepare): the mode
-# comes from the EDID of the display connected now, at every boot.
+# Nothing on the kernel command line, ever (mediabox-hdmi-prepare).
 import ctypes
 import fcntl
 import gzip
 import glob
-import hashlib
 import math
-import json
 import mmap
 import os
 import socket
 import sys
 import time
+import zlib
 
 DEVICE = os.environ.get("MEDIABOX_BOOT_LOGO_DEVICE", "")
-OUTPUT = os.environ.get("MEDIABOX_OUTPUT_SETTING", "/var/lib/mediabox/output.json")
-SYS_DRM = os.environ.get("MEDIABOX_SYS_DRM", "/sys/class/drm")
 CONNECTOR_NAMES = {10: "DP", 11: "HDMI-A", 12: "HDMI-B", 14: "eDP"}
 LOGO_DIR = os.environ.get("MEDIABOX_BOOT_LOGO_DIR", "/var/lib/mediabox-ui")
 # The frames the product ships (packaging/boot-logo/), compressed.
@@ -121,10 +115,6 @@ class FbCmd2(ctypes.Structure):
                 ("handles", u32 * 4), ("pitches", u32 * 4), ("offsets", u32 * 4), ("modifier", u64 * 4)]
 
 
-class CreateBlob(ctypes.Structure):
-    _fields_ = [("data", u64), ("length", u32), ("blob_id", u32)]
-
-
 class Atomic(ctypes.Structure):
     _fields_ = [("flags", u32), ("count_objs", u32), ("objs_ptr", u64), ("count_props_ptr", u64),
                 ("props_ptr", u64), ("prop_values_ptr", u64), ("reserved", u64), ("user_data", u64)]
@@ -145,8 +135,14 @@ class ModeInfo(ctypes.Structure):
                 ("vscan", u16), ("vrefresh", u32), ("flags", u32), ("type", u32), ("name", ctypes.c_char * 32)]
 
 
+class GetCrtc(ctypes.Structure):
+    _fields_ = [("set_connectors_ptr", u64), ("count_connectors", u32), ("crtc_id", u32), ("fb_id", u32),
+                ("x", u32), ("y", u32), ("gamma_size", u32), ("mode_valid", u32), ("mode", ModeInfo)]
+
+
 SET_CLIENT_CAP = ioc(1, 0x0D, ctypes.sizeof(SetCap))
 GETRESOURCES = ioc(3, 0xA0, ctypes.sizeof(CardRes))
+GETCRTC = ioc(3, 0xA1, ctypes.sizeof(GetCrtc))
 GETENCODER = ioc(3, 0xA6, ctypes.sizeof(GetEncoder))
 GETCONNECTOR = ioc(3, 0xA7, ctypes.sizeof(GetConnector))
 GETPLANERESOURCES = ioc(3, 0xB5, ctypes.sizeof(PlaneRes))
@@ -164,16 +160,11 @@ DMA_BUF_SYNC = (1 << 30) | (8 << 16) | (ord("b") << 8) | 0
 SYNC_READ_START, SYNC_READ_END = 1, 1 | 4
 OBJ_GETPROPERTIES = ioc(3, 0xB9, ctypes.sizeof(ObjProps))
 ATOMIC = ioc(3, 0xBC, ctypes.sizeof(Atomic))
-CREATEPROPBLOB = ioc(3, 0xBD, ctypes.sizeof(CreateBlob))
 
 OBJ = {"connector": 0xC0C0C0C0, "crtc": 0xCCCCCCCC, "plane": 0xEEEEEEEE}
 XRGB8888 = 0x34325258
 ARGB8888 = 0x34325241
 FB_MODIFIERS = 2
-ALLOW_MODESET = 0x400
-PREFERRED = 1 << 3
-INTERLACE = 1 << 4
-TMDS_MAX_KHZ = 600000
 
 
 def properties(fd, obj, kind):
@@ -210,8 +201,9 @@ def ids(fd, request, query, field, count_field, ctype=u32):
     return array
 
 
-def connected_output(fd):
-    """The connected connector, its CRTC (the one the kernel lit) and its modes."""
+def lit_output(fd):
+    """The connected connector, the CRTC the system lit it on, and that CRTC's
+    mode -- or None when no connector is lit."""
     res = CardRes()
     fcntl.ioctl(fd, GETRESOURCES, res, True)
     connectors = (u32 * res.count_connectors)()
@@ -222,54 +214,20 @@ def connected_output(fd):
     for connector in connectors:
         query = GetConnector(connector_id=connector)
         fcntl.ioctl(fd, GETCONNECTOR, query, True)
-        if query.connection != 1 or query.count_modes == 0 or query.encoder_id == 0:
+        if query.connection != 1 or query.encoder_id == 0:
             continue
-        modes = (ModeInfo * query.count_modes)()
-        query.modes_ptr = ctypes.addressof(modes)
-        query.count_props = query.count_encoders = 0
-        fcntl.ioctl(fd, GETCONNECTOR, query, True)
         encoder = GetEncoder(encoder_id=query.encoder_id)
         fcntl.ioctl(fd, GETENCODER, encoder, True)
         if encoder.crtc_id == 0:
             continue
+        crtc = GetCrtc(crtc_id=encoder.crtc_id)
+        fcntl.ioctl(fd, GETCRTC, crtc, True)
+        if not crtc.mode_valid or not properties(fd, encoder.crtc_id, "crtc")[1].get("ACTIVE"):
+            continue
         index = list(crtcs).index(encoder.crtc_id)
         name = f"{CONNECTOR_NAMES.get(query.connector_type, '?')}-{query.connector_type_id}"
-        return connector, name, encoder.crtc_id, index, list(modes)
+        return connector, name, encoder.crtc_id, index, crtc.mode
     return None
-
-
-def key_of(m):
-    """mediabox-core's TimingKey (timing.rs): every field drm_mode_match compares."""
-    return "t1:%d:%d,%d,%d,%d,%d:%d,%d,%d,%d,%d:%04x" % (
-        m.clock, m.hdisplay, m.hsync_start, m.hsync_end, m.htotal, m.hskew,
-        m.vdisplay, m.vsync_start, m.vsync_end, m.vtotal, m.vscan, m.flags & 0x3FFF)
-
-
-def kept_key(connector_name, device):
-    """The timing chosen in Settings for the sink connected now, if any."""
-    card = os.path.basename(device)
-    try:
-        edid = open(os.path.join(SYS_DRM, f"{card}-{connector_name}", "edid"), "rb").read()
-        with open(OUTPUT) as f:
-            kept = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if "schema" not in kept or kept.get("edid_sha256") != hashlib.sha256(edid).hexdigest():
-        return None
-    resolution = kept.get("resolution") or {}
-    return resolution.get("key") if resolution.get("kind") == "timing" else None
-
-
-def chosen_mode(modes, kept):
-    """The mode chosen in Settings; with none, the sink's fastest at its
-    preferred size, within TMDS."""
-    for m in modes:
-        if kept and key_of(m) == kept:
-            return m
-    preferred = next((m for m in modes if m.type & PREFERRED), modes[0])
-    same = [m for m in modes if (m.hdisplay, m.vdisplay) == (preferred.hdisplay, preferred.vdisplay)
-            and m.clock <= TMDS_MAX_KHZ and not m.flags & INTERLACE]
-    return max(same, key=lambda m: (m.vrefresh, m.clock)) if same else preferred
 
 
 def primary_plane(fd, crtc_index):
@@ -292,10 +250,33 @@ def ui_title_px(width, height):
     return max(38.0, min(86.0, width / scale * 0.048)) * scale
 
 
-def composed(width, height):
+# A 4K frame is 33 MB. It is never held whole in this process: it is read
+# straight into the scanout buffer, compared and written a band at a time, and
+# its file's pages are let go of as soon as they are read -- the page cache is
+# charged to this service, and at 4K each whole copy was another 33 MB of it.
+BAND = 64
+
+
+def forget(f):
+    """The file's pages out of the page cache (and out of this service's
+    memory)."""
+    try:
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def gzip_size(path):
+    """The uncompressed size a gzip member says it has (its ISIZE trailer)."""
+    with open(path, "rb") as f:
+        f.seek(-4, os.SEEK_END)
+        return int.from_bytes(f.read(4), "little")
+
+
+def composed_rows(width, height):
     """The logo frame from the shipped wordmark, where no frame for this
     resolution is kept or shipped: the interface's size for it, its place
-    relative to the panel's centre, its aspect."""
+    relative to the panel's centre, its aspect. Row by row."""
     name, sw, sh, sx, sy = SPRITE
     with gzip.open(os.path.join(SHIPPED_DIR, name), "rb") as f:
         sprite = f.read()
@@ -307,28 +288,57 @@ def composed(width, height):
     x0 = min(max(0, round(width / 2 + cx * k - tw / 2)), max(0, width - tw))
     y0 = min(max(0, round(height / 2 + cy * k - th / 2)), max(0, height - th))
     tw, th = min(tw, width), min(th, height)
-    frame = bytearray(background * (width * height))
+    empty = background * width
     xs = [min(sw - 1, int((i + 0.5) / k)) * 4 for i in range(tw)]
-    for j in range(th):
-        row = sprite[min(sh - 1, int((j + 0.5) / k)) * sw * 4:]
-        offset = ((y0 + j) * width + x0) * 4
-        frame[offset:offset + tw * 4] = b"".join(row[x:x + 4] for x in xs)
-    return bytes(frame)
-
-
-def logo_frame(width, height):
-    """(where it came from, the frame) for this resolution."""
-    name = f"boot-logo-{width}x{height}.xrgb"
-    for path, opener in [(os.path.join(LOGO_DIR, name), open),
-                         (os.path.join(SHIPPED_DIR, name + ".gz"), gzip.open)]:
-        try:
-            with opener(path, "rb") as f:
-                frame = f.read()
-        except OSError:
+    for y in range(height):
+        j = y - y0
+        if not 0 <= j < th:
+            yield empty
             continue
-        if len(frame) == width * height * 4:
-            return path, frame
-    return "composed", composed(width, height)
+        row = sprite[min(sh - 1, int((j + 0.5) / k)) * sw * 4:]
+        yield empty[:x0 * 4] + b"".join(row[x:x + 4] for x in xs) + empty[(x0 + tw) * 4:]
+
+
+def logo_source(width, height):
+    """(where it comes from, how it opens) for this resolution: a kept or
+    shipped frame of exactly this size, or None to compose one."""
+    name = f"boot-logo-{width}x{height}.xrgb"
+    size = width * height * 4
+    kept = os.path.join(LOGO_DIR, name)
+    try:
+        if os.stat(kept).st_size == size:
+            return kept, open
+    except OSError:
+        pass
+    shipped = os.path.join(SHIPPED_DIR, name + ".gz")
+    try:
+        if gzip_size(shipped) == size % (1 << 32):
+            return shipped, gzip.open
+    except OSError:
+        pass
+    return None
+
+
+def fill(memory, pitch, width, height, source):
+    """The logo into the mapped scanout buffer, a band of rows at a time."""
+    row = width * 4
+    if source is None:
+        for y, line in enumerate(composed_rows(width, height)):
+            memory[y * pitch:y * pitch + row] = line
+        return
+    path, opener = source
+    with opener(path, "rb") as f:
+        for top in range(0, height, BAND):
+            rows = min(BAND, height - top)
+            band = f.read(rows * row)
+            if len(band) != rows * row:
+                raise OSError(f"{path} ends early")
+            forget(f)
+            if pitch == row:
+                memory[top * row:(top + rows) * row] = band
+            else:
+                for i in range(rows):
+                    memory[(top + i) * pitch:(top + i) * pitch + row] = band[i * row:(i + 1) * row]
 
 
 def keep_interface_frame(fd, fb_id, width, height):
@@ -351,26 +361,56 @@ def keep_interface_frame(fd, fb_id, width, height):
         try:
             fcntl.ioctl(prime.fd, DMA_BUF_SYNC, ctypes.c_uint64(SYNC_READ_START))
             memory = mmap.mmap(prime.fd, pitch * height, mmap.MAP_SHARED, mmap.PROT_READ)
-            row = width * 4
-            frame = memory[:] if pitch == row else b"".join(memory[y * pitch:y * pitch + row] for y in range(height))
-            memory.close()
-            fcntl.ioctl(prime.fd, DMA_BUF_SYNC, ctypes.c_uint64(SYNC_READ_END))
+            try:
+                return keep_frame(memory, pitch, width, height)
+            finally:
+                memory.close()
+                fcntl.ioctl(prime.fd, DMA_BUF_SYNC, ctypes.c_uint64(SYNC_READ_END))
         finally:
             os.close(prime.fd)
     finally:
         if handle:
             fcntl.ioctl(fd, GEM_CLOSE, struct_pack_handle(handle))
+
+
+def bands(memory, pitch, width, height):
+    """A mapped frame's rows, a band at a time, without the pitch's padding."""
+    row = width * 4
+    for top in range(0, height, BAND):
+        rows = min(BAND, height - top)
+        if pitch == row:
+            yield memory[top * row:(top + rows) * row]
+        else:
+            yield b"".join(memory[(top + i) * pitch:(top + i) * pitch + row] for i in range(rows))
+
+
+def keep_frame(memory, pitch, width, height):
+    """The mapped frame kept as this resolution's logo, unless the kept one
+    is already it: compared and written a band at a time."""
     path = os.path.join(LOGO_DIR, f"boot-logo-{width}x{height}.xrgb")
     try:
-        if open(path, "rb").read() == frame:
+        with open(path, "rb") as f:
+            same = os.fstat(f.fileno()).st_size == width * height * 4
+            for band in bands(memory, pitch, width, height) if same else ():
+                same = f.read(len(band)) == band
+                forget(f)
+                if not same:
+                    break
+        if same:
             return f"{path} unchanged"
     except OSError:
         pass
     tmp = path + ".new"
     with open(tmp, "wb") as f:
-        f.write(frame)
+        for n, band in enumerate(bands(memory, pitch, width, height), 1):
+            f.write(band)
+            if n % 8 == 0:
+                f.flush()
+                os.fdatasync(f.fileno())
+                forget(f)
         f.flush()
         os.fsync(f.fileno())
+        forget(f)
     os.replace(tmp, path)
     return f"kept {path}"
 
@@ -380,7 +420,7 @@ def struct_pack_handle(handle):
 
 
 def open_display():
-    """The DRM device with a connected, lit connector."""
+    """The DRM device with a connected connector the system has lit."""
     for device in ([DEVICE] if DEVICE else sorted(glob.glob("/dev/dri/card*"))):
         try:
             fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
@@ -389,7 +429,7 @@ def open_display():
         try:
             fcntl.ioctl(fd, SET_CLIENT_CAP, SetCap(2, 1))  # universal planes
             fcntl.ioctl(fd, SET_CLIENT_CAP, SetCap(3, 1))  # atomic
-            output = connected_output(fd)
+            output = lit_output(fd)
         except OSError:
             output = None
         if output is not None:
@@ -401,22 +441,12 @@ def open_display():
 def main():
     device, fd, output = open_display()
     if output is None:
-        say("no lit, connected display; the interface sets it")
+        say("no lit, connected display; no mode is set for the logo, the interface sets the display up")
         return 0
-    connector, name, crtc, crtc_index, modes = output
-    kept = kept_key(name, device)
-    m = chosen_mode(modes, kept)
+    connector, name, crtc, crtc_index, m = output
     width, height = m.hdisplay, m.vdisplay
-    try:
-        logo_path, logo = logo_frame(width, height)
-    except OSError as e:
-        say(f"no logo for {width}x{height} ({e}); not shown")
-        os.close(fd)
-        return 0
-    if len(logo) != width * height * 4:
-        say(f"{logo_path} is not {width}x{height}; not shown")
-        os.close(fd)
-        return 0
+    source = logo_source(width, height)
+    logo_path = source[0] if source else "composed"
     plane = primary_plane(fd, crtc_index)
     if plane is None:
         say("no primary plane for the lit CRTC; not shown")
@@ -428,49 +458,46 @@ def main():
     mapping = MapDumb(handle=dumb.handle)
     fcntl.ioctl(fd, MAP_DUMB, mapping, True)
     memory = mmap.mmap(fd, dumb.size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=mapping.offset)
-    row = width * 4
-    if dumb.pitch == row:
-        memory[: len(logo)] = logo
-    else:
-        for y in range(height):
-            memory[y * dumb.pitch: y * dumb.pitch + row] = logo[y * row: (y + 1) * row]
+    try:
+        fill(memory, dumb.pitch, width, height, source)
+    except (OSError, EOFError, zlib.error) as e:
+        say(f"{logo_path} unreadable ({e}); composed")
+        logo_path = "composed"
+        fill(memory, dumb.pitch, width, height, None)
     fb = FbCmd2(width=width, height=height, pixel_format=XRGB8888)
     fb.handles[0], fb.pitches[0] = dumb.handle, dumb.pitch
     fcntl.ioctl(fd, ADDFB2, fb, True)
 
-    info = m
-    blob = CreateBlob(data=ctypes.addressof(info), length=ctypes.sizeof(info))
-    fcntl.ioctl(fd, CREATEPROPBLOB, blob, True)
-
-    cp, kp, pp = (properties(fd, connector, "connector")[0], properties(fd, crtc, "crtc")[0],
-                  properties(fd, plane, "plane")[0])
-    writes = [(connector, cp["CRTC_ID"], crtc), (crtc, kp["MODE_ID"], blob.blob_id), (crtc, kp["ACTIVE"], 1)]
-    # The interface's first frame's colour (platform.rs `atomic_modeset`):
-    # RGB (this driver's rgb=0), 8 bits, default colorimetry, no HDR.
-    for prop, value in [("color_format", 0), ("color_depth", 8), ("Colorspace", 0), ("HDR_OUTPUT_METADATA", 0)]:
-        if prop in cp:
-            writes.append((connector, cp[prop], value))
-    for prop, value in [("FB_ID", fb.fb_id), ("CRTC_ID", crtc), ("SRC_X", 0), ("SRC_Y", 0),
-                        ("SRC_W", width << 16), ("SRC_H", height << 16), ("CRTC_X", 0), ("CRTC_Y", 0),
-                        ("CRTC_W", width), ("CRTC_H", height)]:
-        writes.append((plane, pp[prop], value))
-    objects = []
-    for obj, _, _ in writes:
-        if obj not in objects:
-            objects.append(obj)
-    objs = (u32 * len(objects))(*objects)
-    counts = (u32 * len(objects))(*[sum(1 for o, _, _ in writes if o == obj) for obj in objects])
-    ordered = [w for obj in objects for w in writes if w[0] == obj]
-    props = (u32 * len(ordered))(*[p for _, p, _ in ordered])
-    values = (u64 * len(ordered))(*[v for _, _, v in ordered])
-    request = Atomic(flags=ALLOW_MODESET, count_objs=len(objects), objs_ptr=ctypes.addressof(objs),
+    # What the system lit the link with, said and left alone.
+    _, held = properties(fd, connector, "connector")
+    output_state = " ".join(f"{p}={held[p]}" for p in ("color_format", "color_depth", "Colorspace", "HDR_OUTPUT_METADATA") if p in held)
+    pp = properties(fd, plane, "plane")[0]
+    # The plane alone: no MODE_ID, no ACTIVE, no connector property, and no
+    # ALLOW_MODESET -- a commit the kernel would have to modeset for is
+    # refused (EINVAL) rather than made.
+    writes = [(plane, pp[prop], value) for prop, value in [
+        ("FB_ID", fb.fb_id), ("CRTC_ID", crtc), ("SRC_X", 0), ("SRC_Y", 0),
+        ("SRC_W", width << 16), ("SRC_H", height << 16), ("CRTC_X", 0), ("CRTC_Y", 0),
+        ("CRTC_W", width), ("CRTC_H", height)]]
+    objs = (u32 * 1)(plane)
+    counts = (u32 * 1)(len(writes))
+    props = (u32 * len(writes))(*[p for _, p, _ in writes])
+    values = (u64 * len(writes))(*[v for _, _, v in writes])
+    request = Atomic(flags=0, count_objs=1, objs_ptr=ctypes.addressof(objs),
                      count_props_ptr=ctypes.addressof(counts), props_ptr=ctypes.addressof(props),
                      prop_values_ptr=ctypes.addressof(values))
     at = time.monotonic()
     fcntl.ioctl(fd, ATOMIC, request, True)
-    say(f"logo at {width}x{height}@{m.vrefresh} {m.clock} kHz ({'chosen in Settings' if kept and key_of(m) == kept else 'fastest'}), "
+    took = (time.monotonic() - at) * 1000
+    # And read back: the mode and the connector as they are with the logo up.
+    after = GetCrtc(crtc_id=crtc)
+    fcntl.ioctl(fd, GETCRTC, after, True)
+    _, now = properties(fd, connector, "connector")
+    now_state = " ".join(f"{p}={now[p]}" for p in ("color_format", "color_depth", "Colorspace", "HDR_OUTPUT_METADATA") if p in now)
+    say(f"logo at {width}x{height}@{m.vrefresh} {m.clock} kHz (the lit mode), "
         f"{name} on {device} crtc {crtc} from {logo_path} "
-        f"plane {plane} ({(time.monotonic() - at) * 1000:.0f} ms)")
+        f"plane {plane} ({took:.0f} ms); output as lit: {output_state}; "
+        f"with the logo: {after.mode.hdisplay}x{after.mode.vdisplay}@{after.mode.vrefresh} {after.mode.clock} kHz {now_state}")
     try:
         fcntl.ioctl(fd, DROP_MASTER)
     except OSError as e:

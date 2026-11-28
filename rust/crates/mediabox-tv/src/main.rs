@@ -438,6 +438,21 @@ struct App {
     lab: motion_lab::Lab,
 }
 
+/// A view painted again with what it already shows is not a change: each
+/// model of `next` whose rows are those of the one on the panel is that one,
+/// so `next == now` and nothing is set. (Slint compares models by identity; a
+/// new model of the same rows is a change, and every animated binding on the
+/// view is evaluated again and animates -- to where it already is.)
+macro_rules! keep_models {
+    ($now:expr, $next:expr, $($field:ident),+ $(,)?) => {
+        $(
+            if same_rows(&$now.$field, &$next.$field) {
+                $next.$field = $now.$field.clone();
+            }
+        )+
+    };
+}
+
 impl App {
     fn route(&self) -> Route {
         self.stack.current()
@@ -6849,6 +6864,7 @@ impl App {
         let Some(window) = self.window.upgrade() else { return };
         let intro = window.global::<QuietIntro>();
         intro.invoke_play();
+        platform::opening_flips_begin();
         let seconds = intro.get_seconds().max(0.1);
         self.intro_timer.start(slint::TimerMode::SingleShot, Duration::from_secs_f32(seconds), || {
             with_app(|app| app.end_intro())
@@ -6858,9 +6874,13 @@ impl App {
 
     fn end_intro(&mut self) {
         self.intro_timer.stop();
+        if let Some(flips) = platform::opening_flips_end() {
+            eprintln!("mediabox-tv.intro on the panel {}", platform::opening_flips_summary(&flips));
+        }
         if let Some(window) = self.window.upgrade() {
             window.global::<QuietIntro>().set_shown(false);
         }
+        self.opening_gone();
     }
 
     /// The switch-on (opening.rs). The logo is on the first frame, over the
@@ -6886,11 +6906,13 @@ impl App {
             fdstore::adopted()
         );
         if !plan.logo {
+            self.opening_gone();
             return;
         }
         opening::record(&path, &now);
         let boot = window.global::<QuietBoot>();
         boot.set_leaving(false);
+        boot.set_layered(false);
         boot.set_logo(true);
         if plan.intro {
             let intro = window.global::<QuietIntro>();
@@ -6904,6 +6926,15 @@ impl App {
         });
     }
 
+    /// Once the logo and the opening are both off the panel -- played out or
+    /// skipped -- the output is the settings' again (`platform::opening_over`).
+    fn opening_gone(&self) {
+        if !self.logo_shown() && !self.intro_shown() {
+            eprintln!("mediabox-tv.opening the logo and the opening are gone");
+            platform::opening_over();
+        }
+    }
+
     fn logo_shown(&self) -> bool {
         self.window.upgrade().is_some_and(|window| window.global::<QuietBoot>().get_logo())
     }
@@ -6915,11 +6946,20 @@ impl App {
     fn opening_tick(&mut self) {
         const OPENING_CAP: Duration = Duration::from_secs(6);
         const LOGO_SHOWN: Duration = Duration::from_millis(2000);
+        // After the first commit the boot logo's helper reads the plane (it
+        // looks every 50 ms) to keep the frame; until then every frame is the
+        // logo as it was kept. The layer comes after, behind the logo
+        // standing still and well before it goes.
+        const LOGO_LAYER: Duration = Duration::from_millis(500);
         let Some(window) = self.window.upgrade() else { return };
         let waited = self.opening_at.map(|at| at.elapsed()).unwrap_or_default();
         let capped = waited >= OPENING_CAP;
         if self.opening_committed.is_none() && platform::first_commit_done() {
             self.opening_committed = Some(Instant::now());
+        }
+        let boot = window.global::<QuietBoot>();
+        if !boot.get_layered() && self.opening_committed.is_some_and(|at| at.elapsed() >= LOGO_LAYER) {
+            boot.set_layered(true);
         }
         let shown = self.opening_committed.is_some_and(|at| at.elapsed() >= LOGO_SHOWN);
         if (self.opening_drawn < 3 || !spatial::prepared() || !shown) && !capped {
@@ -6955,6 +6995,7 @@ impl App {
             boot.set_leaving(false);
         }
         eprintln!("mediabox-tv.opening logo gone");
+        self.opening_gone();
     }
 
     /// A key while the opening plays is the opening's: it ends it, or -- as
@@ -8319,7 +8360,7 @@ impl App {
         fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
             slint::ModelRc::new(slint::VecModel::from(items))
         }
-        window.set_settings_audio_view(AudioView {
+        let mut next = AudioView {
             available: view.available,
             message: view.message.into(),
             cards: model(
@@ -8378,7 +8419,12 @@ impl App {
             form: view.form.into(),
             bitstream: view.bitstream,
             receiver_volume: view.receiver_volume,
-        });
+        };
+        let now = window.get_settings_audio_view();
+        keep_models!(now, next, cards, current_badges, current_rows, picker);
+        if next != now {
+            window.set_settings_audio_view(next);
+        }
     }
 
     fn paint_ethernet(&self, window: &MediaBoxWindow) {
@@ -8391,7 +8437,7 @@ impl App {
         fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
             slint::ModelRc::new(slint::VecModel::from(items))
         }
-        window.set_settings_ethernet_view(EthernetView {
+        let mut next = EthernetView {
             available: view.available,
             message: view.message.into(),
             cards: model(
@@ -8483,7 +8529,15 @@ impl App {
             addressed: view.addressed,
             fixed: view.fixed,
             gateway: view.gateway.into(),
-        });
+        };
+        let now = window.get_settings_ethernet_view();
+        keep_models!(now, next, cards, actions, current_badges, current_rows, picker);
+        if same_key_rows(&now.keys, &next.keys) {
+            next.keys = now.keys.clone();
+        }
+        if next != now {
+            window.set_settings_ethernet_view(next);
+        }
     }
 
     fn paint_output(&self, window: &MediaBoxWindow) {
@@ -8514,7 +8568,7 @@ impl App {
                     .collect(),
             )
         };
-        window.set_settings_output_view(OutputView {
+        let mut next = OutputView {
             available: view.available,
             message: view.message.into(),
             face: view.face,
@@ -8652,7 +8706,12 @@ impl App {
                     })
                     .collect(),
             ),
-        });
+        };
+        let now = window.get_settings_output_view();
+        keep_models!(now, next, simple, simple_actions, current_badges, current_rows, picker, resolutions, rates, cells, actions, edid);
+        if next != now {
+            window.set_settings_output_view(next);
+        }
     }
 
     fn paint_cooling(&self, window: &MediaBoxWindow) {
@@ -8703,7 +8762,7 @@ impl App {
                     .collect(),
             )
         };
-        window.set_settings_cooling_view(CoolingView {
+        let mut next = CoolingView {
             available: view.available,
             message: view.message.into(),
             temperature: view.temperature.into(),
@@ -8772,7 +8831,12 @@ impl App {
             prompt_focus: view.prompt_focus as i32,
             celsius: view.celsius.unwrap_or(-1.0) as f32,
             duty_at: view.duty_at.unwrap_or(-1.0) as f32,
-        });
+        };
+        let now = window.get_settings_cooling_view();
+        keep_models!(now, next, chips, line, previous_line, points, x_ticks, y_ticks, rows, actions, info);
+        if next != now {
+            window.set_settings_cooling_view(next);
+        }
     }
 
     fn paint_account(&mut self, window: &MediaBoxWindow) {
@@ -8897,6 +8961,22 @@ impl App {
                 .collect::<Vec<_>>(),
         )));
     }
+}
+
+fn same_rows<T: Clone + PartialEq + 'static>(a: &slint::ModelRc<T>, b: &slint::ModelRc<T>) -> bool {
+    use slint::Model;
+    a.row_count() == b.row_count() && (0..a.row_count()).all(|at| a.row_data(at) == b.row_data(at))
+}
+
+/// A keypad's rows each hold a model of their own, which a row's `==` takes
+/// by identity: rows alike are rows whose keys are alike.
+fn same_key_rows(a: &slint::ModelRc<KeyRow>, b: &slint::ModelRc<KeyRow>) -> bool {
+    use slint::Model;
+    a.row_count() == b.row_count()
+        && (0..a.row_count()).all(|at| match (a.row_data(at), b.row_data(at)) {
+            (Some(x), Some(y)) => same_rows(&x.keys, &y.keys),
+            _ => false,
+        })
 }
 
 /// Brings a model to `rows` by writing only the rows that differ; false where

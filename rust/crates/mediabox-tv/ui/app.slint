@@ -50,6 +50,9 @@ export {
 export global QuietBoot {
     in-out property <bool> logo;
     in-out property <bool> leaving;
+    // The logo's first frame is on the panel: it may now be drawn through a
+    // layer of its own (below), made while it stands still.
+    in-out property <bool> layered;
 }
 
 // What the television shows before there is anything to show.
@@ -1125,7 +1128,15 @@ export component MediaBoxWindow inherits Window {
             width: 100%;
             height: 100%;
             status: "";
-            opacity: QuietBoot.leaving ? 0 : 1;
+            // At exactly 1 the renderer draws the children and makes the
+            // panel-sized layer only on the fade's first frame -- the
+            // opening's second -- and that frame then misses its vblank. The
+            // layer is made while the logo stands still instead, as `Kept`
+            // keeps one (quiet/materials.slint). Not on the first frame: that
+            // one is drawn as the boot logo was kept, pixel for pixel
+            // (packaging/mediabox-boot-logo compares them); through a layer
+            // its type's edges round a level differently.
+            opacity: QuietBoot.leaving ? 0 : QuietBoot.layered ? 0.9999 : 1;
             animate opacity { duration: 320ms; easing: ease-in-out; }
         }
 

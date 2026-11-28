@@ -62,6 +62,13 @@ Environment=HOME=/var/lib/mediabox-ui
 # GL stack; it does not link the media runtime at all, which is the player's
 # and Kodi's business and reached through their own RPATHs.
 Environment=LD_LIBRARY_PATH=/opt/rk3588-mediabox/mali-g24p0-runtime/lib
+# On the Cortex-A76 cores (RK3588: cpu4-7; cpu0-3 are the A55s). Left to the
+# scheduler the interface's thread stays on whichever cluster it starts on,
+# and on an A55 a 4K frame of the opening takes 2.7 times the CPU it does on
+# an A76: when ondemand then samples that cluster down to 600 MHz for its
+# 200 ms window, frames miss their vblank (measured, a third of cold boots;
+# pinned here, none in ten).
+CPUAffinity=4-7
 # Without waiting for the display plan. The plan is the control plane's, made
 # from the observer's offer, and the observer reads the display only while
 # someone holds DRM master -- which, at this unit's start, is about to be this
@@ -70,10 +77,11 @@ Environment=LD_LIBRARY_PATH=/opt/rk3588-mediabox/mali-g24p0-runtime/lib
 # both times it was measured (plan=stale). The plan is for Kodi's profile; Kodi
 # waits for it in its own ExecStartPre. A current plan is still read and used.
 #
-# And without the connector reset when the sink has an EDID: the interface
-# commits the connector's colour with its mode in its first frame, and the
-# reset written here was a second link training on every cold boot (see the
-# script; `owner`).
+# And without the connector reset when the sink has an EDID: the connector is
+# the interface's -- at switch-on it goes on with the output as the kernel lit
+# it, colour included, and after another owner it commits its colour with its
+# mode in its first frame -- and the reset written here was a second link
+# training on every cold boot (see the script; `owner`).
 ExecStartPre=-/usr/bin/env MEDIABOX_PLAN_WAIT=0 MEDIABOX_HDMI_CONNECTOR_RESET=owner /opt/rk3588-mediabox/bin/mediabox-hdmi-prepare
 ExecStart=/opt/rk3588-mediabox/bin/mediabox-tv
 Restart=on-failure
