@@ -12,6 +12,7 @@
 
 mod textfit;
 mod actions;
+mod appearance;
 mod detail;
 mod fdstore;
 #[cfg(feature = "gl-count")]
@@ -25,6 +26,7 @@ mod layout;
 mod metrics;
 mod model;
 mod motion_lab;
+mod opening;
 mod monitor;
 mod platform;
 mod pointer;
@@ -140,6 +142,11 @@ fn interface_file() -> std::path::PathBuf {
         Some(path) => path.into(),
         None => std::path::Path::new(&state_file()).with_file_name("interface-preferences.json"),
     }
+}
+
+/// Where the switch-on is recorded, beside the session file.
+fn opening_switch_file() -> std::path::PathBuf {
+    std::path::Path::new(&state_file()).with_file_name("opening-switch.json")
 }
 
 fn snapshot_dir() -> String {
@@ -275,6 +282,18 @@ struct App {
     /// The face of the home screen and the settings, and where it is kept.
     layout: layout::Layout,
     interface: std::path::PathBuf,
+    /// The rest of that file: Quiet OS's motion and the opening
+    /// (`appearance.rs`). `layout` above is its face.
+    appearance: appearance::Interface,
+    /// Ends the opening's preview when it has played.
+    intro_timer: slint::Timer,
+    /// The switch-on's logo (opening.rs): its clock, whether the opening
+    /// follows it, frames drawn, when its mode went on the wire, when it began.
+    opening_timer: slint::Timer,
+    opening_intro: bool,
+    opening_drawn: u32,
+    opening_committed: Option<Instant>,
+    opening_at: Option<Instant>,
     account: screens::account::Account,
     wifi: screens::wireless::Wifi,
     bt: screens::wireless::Bluetooth,
@@ -417,6 +436,21 @@ struct App {
     bt_polling: bool,
     /// Quiet OS's Motion Lab, inert unless MEDIABOX_TV_MOTION_LAB is set.
     lab: motion_lab::Lab,
+}
+
+/// A view painted again with what it already shows is not a change: each
+/// model of `next` whose rows are those of the one on the panel is that one,
+/// so `next == now` and nothing is set. (Slint compares models by identity; a
+/// new model of the same rows is a change, and every animated binding on the
+/// view is evaluated again and animates -- to where it already is.)
+macro_rules! keep_models {
+    ($now:expr, $next:expr, $($field:ident),+ $(,)?) => {
+        $(
+            if same_rows(&$now.$field, &$next.$field) {
+                $next.$field = $now.$field.clone();
+            }
+        )+
+    };
 }
 
 impl App {
@@ -757,6 +791,12 @@ impl App {
             && let Some(window) = self.window.upgrade()
         {
             self.lab.act(&window, intent);
+            // The lab turns the same values the settings do: kept the same way.
+            let turned = appearance::Motion::read(&window.global::<QuietMotion>());
+            if turned != self.appearance.motion {
+                self.appearance.motion = turned;
+                self.keep_appearance();
+            }
             self.paint();
             return;
         }
@@ -6456,9 +6496,63 @@ impl App {
                 // restart after this frame comes back to it.
                 self.layout = layout;
                 self.settings.set_layout(layout);
-                layout::write(self.interface.clone(), layout);
+                self.keep_appearance();
                 self.clear_notice();
                 self.paint();
+            }
+            Action::SetIntroEnabled(on) => {
+                self.appearance.intro.enabled = on;
+                self.keep_appearance();
+            }
+            Action::ChooseIntroPolicy => {
+                if self.settings.open_intro_policy() {
+                    self.paint();
+                }
+            }
+            Action::SetIntroPolicy(policy) => {
+                self.appearance.intro.policy = policy;
+                self.keep_appearance();
+            }
+            Action::ChooseIntroSkip => {
+                if self.settings.open_intro_skip() {
+                    self.paint();
+                }
+            }
+            Action::SetIntroSkip(skip) => {
+                self.appearance.intro.skip = skip;
+                self.keep_appearance();
+            }
+            Action::PreviewIntro => self.play_intro(),
+            Action::SetReduced(on) => {
+                self.appearance.motion.reduced = on;
+                self.keep_appearance();
+            }
+            Action::SetIcons(on) => {
+                self.appearance.motion.icons = on;
+                self.keep_appearance();
+            }
+            Action::ChooseMotion(param) => {
+                if self.settings.open_motion(param) {
+                    self.paint();
+                }
+            }
+            Action::SetMotion(param, hundredths) => {
+                param.set(&mut self.appearance.motion, hundredths);
+                self.keep_appearance();
+            }
+            Action::ChooseCurve => {
+                if self.settings.open_curve() {
+                    self.paint();
+                }
+            }
+            Action::SetCurve(curve) => {
+                self.appearance.motion.curve = curve;
+                self.keep_appearance();
+            }
+            Action::ResetMotion => {
+                self.appearance.motion = appearance::Motion::default();
+                self.keep_appearance();
+                self.say("Hareket ayarları varsayılana döndü".into());
             }
             Action::ChooseCecTarget => {
                 if self.settings.open_cec_choice() {
@@ -6710,6 +6804,9 @@ impl App {
     /// A press or a release of a remote's key or a mouse's button, on the
     /// same road: the dispatcher, and Ok's hold told from its press.
     fn press(&mut self, action: InputAction, pressed: bool, origin: input::Origin) {
+        if self.intro_takes(action, pressed) {
+            return;
+        }
         if action == InputAction::Ok {
             if !pressed {
                 self.ok_up();
@@ -6732,6 +6829,9 @@ impl App {
         if pressed {
             self.hide_pointer();
         }
+        if self.intro_takes(action, pressed) {
+            return;
+        }
         // Only the remote says when a key comes up; a press from anywhere
         // else is acted on as it arrives, as it always was.
         if action == InputAction::Ok && source == mediabox_core::InputSource::Cec {
@@ -6749,6 +6849,194 @@ impl App {
         if let Some(action) = self.dispatcher.accept(action, input::Origin::Bus) {
             self.act(action);
         }
+    }
+
+    // ------------------------------------------------------------ the opening
+
+    /// Whether the opening is on the panel (ui/quiet/intro.slint).
+    fn intro_shown(&self) -> bool {
+        self.window.upgrade().is_some_and(|window| window.global::<QuietIntro>().get_shown())
+    }
+
+    /// The opening, over whatever is on the panel, from its first frame. For
+    /// now only the settings' preview plays it; the boot does not.
+    fn play_intro(&mut self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let intro = window.global::<QuietIntro>();
+        intro.invoke_play();
+        platform::opening_flips_begin();
+        let seconds = intro.get_seconds().max(0.1);
+        self.intro_timer.start(slint::TimerMode::SingleShot, Duration::from_secs_f32(seconds), || {
+            with_app(|app| app.end_intro())
+        });
+        eprintln!("mediabox-tv.intro playing {seconds:.1}s skip={:?}", self.appearance.intro.skip);
+    }
+
+    fn end_intro(&mut self) {
+        self.intro_timer.stop();
+        if let Some(flips) = platform::opening_flips_end() {
+            eprintln!("mediabox-tv.intro on the panel {}", platform::opening_flips_summary(&flips));
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.global::<QuietIntro>().set_shown(false);
+        }
+        self.opening_gone();
+    }
+
+    /// The switch-on (opening.rs). The logo is on the first frame, over the
+    /// home screen and -- where it plays -- the opening held at its first
+    /// moment, so that both are drawn, and their scenes made, behind it.
+    fn begin_opening(&mut self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let path = opening_switch_file();
+        let last = opening::read_last(&path);
+        let now = opening::now();
+        let plan = opening::decide(
+            fdstore::adopted(),
+            last.as_ref(),
+            &now,
+            &self.appearance.intro,
+            self.appearance.motion.reduced,
+            self.layout == layout::Layout::Quiet,
+        );
+        eprintln!(
+            "mediabox-tv.opening logo={} intro={} adopted={}",
+            plan.logo,
+            plan.intro,
+            fdstore::adopted()
+        );
+        if !plan.logo {
+            self.opening_gone();
+            return;
+        }
+        opening::record(&path, &now);
+        let boot = window.global::<QuietBoot>();
+        boot.set_leaving(false);
+        boot.set_layered(false);
+        boot.set_logo(true);
+        if plan.intro {
+            let intro = window.global::<QuietIntro>();
+            intro.set_scrub(0.0);
+            intro.set_shown(true);
+        }
+        self.opening_intro = plan.intro;
+        self.opening_at = Some(Instant::now());
+        self.opening_timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), || {
+            with_app(|app| app.opening_tick())
+        });
+    }
+
+    /// Once the logo and the opening are both off the panel -- played out or
+    /// skipped -- the output is the settings' again (`platform::opening_over`).
+    fn opening_gone(&self) {
+        if !self.logo_shown() && !self.intro_shown() {
+            eprintln!("mediabox-tv.opening the logo and the opening are gone");
+            platform::opening_over();
+        }
+    }
+
+    fn logo_shown(&self) -> bool {
+        self.window.upgrade().is_some_and(|window| window.global::<QuietBoot>().get_logo())
+    }
+
+    /// The logo stays until what is under it is ready -- a frame of it on
+    /// the panel, the scenes made -- and for LOGO_SHOWN after the interface's
+    /// first commit, so that a monitor that had to lock to a new mode has
+    /// shown it. Never longer than OPENING_CAP.
+    fn opening_tick(&mut self) {
+        const OPENING_CAP: Duration = Duration::from_secs(6);
+        const LOGO_SHOWN: Duration = Duration::from_millis(2000);
+        // After the first commit the boot logo's helper reads the plane (it
+        // looks every 50 ms) to keep the frame; until then every frame is the
+        // logo as it was kept. The layer comes after, behind the logo
+        // standing still and well before it goes.
+        const LOGO_LAYER: Duration = Duration::from_millis(500);
+        let Some(window) = self.window.upgrade() else { return };
+        let waited = self.opening_at.map(|at| at.elapsed()).unwrap_or_default();
+        let capped = waited >= OPENING_CAP;
+        if self.opening_committed.is_none() && platform::first_commit_done() {
+            self.opening_committed = Some(Instant::now());
+        }
+        let boot = window.global::<QuietBoot>();
+        if !boot.get_layered() && self.opening_committed.is_some_and(|at| at.elapsed() >= LOGO_LAYER) {
+            boot.set_layered(true);
+        }
+        let shown = self.opening_committed.is_some_and(|at| at.elapsed() >= LOGO_SHOWN);
+        if (self.opening_drawn < 3 || !spatial::prepared() || !shown) && !capped {
+            window.window().request_redraw();
+            return;
+        }
+        self.opening_timer.stop();
+        eprintln!(
+            "mediabox-tv.opening ready after {} ms frames={} capped={capped}",
+            waited.as_millis(),
+            self.opening_drawn
+        );
+        self.leave_logo();
+    }
+
+    /// The logo goes into what is under it: the opening, from its first
+    /// moment -- dark, as the logo's ground is -- or the interface.
+    fn leave_logo(&mut self) {
+        let Some(window) = self.window.upgrade() else { return };
+        if std::mem::take(&mut self.opening_intro) && self.intro_shown() {
+            self.play_intro();
+        }
+        window.global::<QuietBoot>().set_leaving(true);
+        self.opening_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(360), || {
+            with_app(|app| app.end_logo())
+        });
+    }
+
+    fn end_logo(&mut self) {
+        if let Some(window) = self.window.upgrade() {
+            let boot = window.global::<QuietBoot>();
+            boot.set_logo(false);
+            boot.set_leaving(false);
+        }
+        eprintln!("mediabox-tv.opening logo gone");
+        self.opening_gone();
+    }
+
+    /// A key while the opening plays is the opening's: it ends it, or -- as
+    /// the settings say -- does nothing. Never anything underneath.
+    fn intro_takes(&mut self, action: InputAction, pressed: bool) -> bool {
+        if self.logo_shown() {
+            let leaving = self.window.upgrade().is_some_and(|w| w.global::<QuietBoot>().get_leaving());
+            if pressed
+                && !leaving
+                && self.appearance.intro.skip.skips(matches!(action, InputAction::Ok | InputAction::Back))
+            {
+                eprintln!("mediabox-tv.opening skipped by {action:?}");
+                self.opening_intro = false;
+                self.end_intro();
+                self.opening_timer.stop();
+                self.leave_logo();
+            }
+            if !leaving || self.intro_shown() {
+                return true;
+            }
+        }
+        if !self.intro_shown() {
+            return false;
+        }
+        if pressed && self.appearance.intro.skip.skips(matches!(action, InputAction::Ok | InputAction::Back)) {
+            eprintln!("mediabox-tv.intro skipped by {action:?}");
+            self.end_intro();
+        }
+        true
+    }
+
+    /// The face, the motion and the opening: applied, drawn on their cards,
+    /// and kept whole -- one file, one writer, off the event loop.
+    fn keep_appearance(&mut self) {
+        self.appearance.layout = self.layout;
+        if let Some(window) = self.window.upgrade() {
+            self.appearance.motion.apply(&window.global::<QuietMotion>());
+        }
+        self.settings.set_appearance(self.appearance);
+        appearance::write(self.interface.clone(), self.appearance);
+        self.paint();
     }
 
     fn open(&mut self, route: Route) {
@@ -8072,7 +8360,7 @@ impl App {
         fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
             slint::ModelRc::new(slint::VecModel::from(items))
         }
-        window.set_settings_audio_view(AudioView {
+        let mut next = AudioView {
             available: view.available,
             message: view.message.into(),
             cards: model(
@@ -8131,7 +8419,12 @@ impl App {
             form: view.form.into(),
             bitstream: view.bitstream,
             receiver_volume: view.receiver_volume,
-        });
+        };
+        let now = window.get_settings_audio_view();
+        keep_models!(now, next, cards, current_badges, current_rows, picker);
+        if next != now {
+            window.set_settings_audio_view(next);
+        }
     }
 
     fn paint_ethernet(&self, window: &MediaBoxWindow) {
@@ -8144,7 +8437,7 @@ impl App {
         fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
             slint::ModelRc::new(slint::VecModel::from(items))
         }
-        window.set_settings_ethernet_view(EthernetView {
+        let mut next = EthernetView {
             available: view.available,
             message: view.message.into(),
             cards: model(
@@ -8236,7 +8529,15 @@ impl App {
             addressed: view.addressed,
             fixed: view.fixed,
             gateway: view.gateway.into(),
-        });
+        };
+        let now = window.get_settings_ethernet_view();
+        keep_models!(now, next, cards, actions, current_badges, current_rows, picker);
+        if same_key_rows(&now.keys, &next.keys) {
+            next.keys = now.keys.clone();
+        }
+        if next != now {
+            window.set_settings_ethernet_view(next);
+        }
     }
 
     fn paint_output(&self, window: &MediaBoxWindow) {
@@ -8267,7 +8568,7 @@ impl App {
                     .collect(),
             )
         };
-        window.set_settings_output_view(OutputView {
+        let mut next = OutputView {
             available: view.available,
             message: view.message.into(),
             face: view.face,
@@ -8405,7 +8706,12 @@ impl App {
                     })
                     .collect(),
             ),
-        });
+        };
+        let now = window.get_settings_output_view();
+        keep_models!(now, next, simple, simple_actions, current_badges, current_rows, picker, resolutions, rates, cells, actions, edid);
+        if next != now {
+            window.set_settings_output_view(next);
+        }
     }
 
     fn paint_cooling(&self, window: &MediaBoxWindow) {
@@ -8456,7 +8762,7 @@ impl App {
                     .collect(),
             )
         };
-        window.set_settings_cooling_view(CoolingView {
+        let mut next = CoolingView {
             available: view.available,
             message: view.message.into(),
             temperature: view.temperature.into(),
@@ -8525,7 +8831,12 @@ impl App {
             prompt_focus: view.prompt_focus as i32,
             celsius: view.celsius.unwrap_or(-1.0) as f32,
             duty_at: view.duty_at.unwrap_or(-1.0) as f32,
-        });
+        };
+        let now = window.get_settings_cooling_view();
+        keep_models!(now, next, chips, line, previous_line, points, x_ticks, y_ticks, rows, actions, info);
+        if next != now {
+            window.set_settings_cooling_view(next);
+        }
     }
 
     fn paint_account(&mut self, window: &MediaBoxWindow) {
@@ -8650,6 +8961,22 @@ impl App {
                 .collect::<Vec<_>>(),
         )));
     }
+}
+
+fn same_rows<T: Clone + PartialEq + 'static>(a: &slint::ModelRc<T>, b: &slint::ModelRc<T>) -> bool {
+    use slint::Model;
+    a.row_count() == b.row_count() && (0..a.row_count()).all(|at| a.row_data(at) == b.row_data(at))
+}
+
+/// A keypad's rows each hold a model of their own, which a row's `==` takes
+/// by identity: rows alike are rows whose keys are alike.
+fn same_key_rows(a: &slint::ModelRc<KeyRow>, b: &slint::ModelRc<KeyRow>) -> bool {
+    use slint::Model;
+    a.row_count() == b.row_count()
+        && (0..a.row_count()).all(|at| match (a.row_data(at), b.row_data(at)) {
+            (Some(x), Some(y)) => same_rows(&x.keys, &y.keys),
+            _ => false,
+        })
 }
 
 /// Brings a model to `rows` by writing only the rows that differ; false where
@@ -8858,9 +9185,12 @@ impl AppFiles {
 impl App {
     /// The interface's state, on `window`, before anything is shown.
     fn new(window: &MediaBoxWindow, started: Instant, trace_input: bool, files: AppFiles) -> Self {
-        let layout = layout::read(&files.interface);
+        let kept = appearance::read(&files.interface);
+        let layout = kept.layout;
+        kept.motion.apply(&window.global::<QuietMotion>());
         let mut settings = screens::settings::Settings::new();
         settings.set_layout(layout);
+        settings.set_appearance(kept);
         App {
             window: window.as_weak(),
             stack: route::Stack::new(),
@@ -8889,6 +9219,13 @@ impl App {
             prefs: prefs::read(&files.prefs),
             layout,
             interface: files.interface.clone(),
+            appearance: kept,
+            intro_timer: slint::Timer::default(),
+            opening_timer: slint::Timer::default(),
+            opening_intro: false,
+            opening_drawn: 0,
+            opening_committed: None,
+            opening_at: None,
             account: screens::account::Account::new(),
             wifi: screens::wireless::Wifi::new(),
             bt: screens::wireless::Bluetooth::new(),
@@ -9074,7 +9411,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let handle = window.as_weak();
         let reported = std::cell::Cell::new(false);
         platform::on_drawn(move || {
-            with_app(|app| app.meter.frame());
+            with_app(|app| {
+                app.meter.frame();
+                app.opening_drawn = app.opening_drawn.saturating_add(1);
+            });
             if !reported.replace(true) {
                 if let Some(window) = handle.upgrade() {
                     report_surface(&window);
@@ -9221,6 +9561,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.apply_caption_style();
         app.stack.reset(Route::Home);
         app.restore();
+        app.begin_opening();
     });
     window.run()?;
     Ok(())

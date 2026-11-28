@@ -333,6 +333,14 @@ impl Cooling {
         self.row
     }
 
+    /// The advanced readings open, as "Gelişmiş bilgiler" opens them
+    /// (`Act::Advanced`), for other screens' tests.
+    #[cfg(test)]
+    pub(crate) fn show_advanced(&mut self) {
+        self.advanced = true;
+        self.settle();
+    }
+
     /// Entering from the section list: onto the selected point's temperature,
     /// where most visits are headed.
     pub fn enter(&mut self) {

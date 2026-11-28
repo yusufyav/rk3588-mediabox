@@ -313,7 +313,7 @@ impl Ethernet {
     }
 
     fn ask(&mut self, seconds: u32) {
-        let now = Instant::now();
+        let now = super::now();
         self.sheet = Sheet::Confirm {
             deadline: now + Duration::from_secs(seconds.into()),
             focus: 0,
@@ -324,7 +324,7 @@ impl Ethernet {
 
     fn confirm_ready(&self) -> bool {
         match self.sheet {
-            Sheet::Confirm { since, .. } => since.elapsed() >= CONFIRM_GUARD,
+            Sheet::Confirm { since, .. } => super::now().saturating_duration_since(since) >= CONFIRM_GUARD,
             _ => true,
         }
     }
@@ -333,7 +333,7 @@ impl Ethernet {
     pub fn countdown(&self) -> Option<(u32, bool)> {
         match self.sheet {
             Sheet::Confirm { deadline, .. } => Some((
-                deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32,
+                deadline.saturating_duration_since(super::now()).as_secs_f32().ceil() as u32,
                 self.confirm_ready(),
             )),
             _ => None,
@@ -484,7 +484,7 @@ impl Ethernet {
             }
             // "Koru" takes nothing until the guard is over, as it is drawn.
             (Sheet::Confirm { focus, since, .. }, EditorTarget::Confirm(at)) => {
-                let ready = since.elapsed() >= CONFIRM_GUARD;
+                let ready = super::now().saturating_duration_since(*since) >= CONFIRM_GUARD;
                 Aim::set(focus, at, at == 1 || (at == 0 && ready))
             }
             _ => Aim::Refused,
@@ -830,7 +830,7 @@ impl Ethernet {
         let (sheet, seconds, confirm_focus) = match &self.sheet {
             Sheet::Confirm { deadline, focus, .. } => (
                 1,
-                deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32,
+                deadline.saturating_duration_since(super::now()).as_secs_f32().ceil() as u32,
                 *focus,
             ),
             _ => (0, 0, 0),

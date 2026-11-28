@@ -231,7 +231,7 @@ impl Output {
     }
 
     fn ask(&mut self, seconds: u32) {
-        let now = Instant::now();
+        let now = super::now();
         self.picker = None;
         self.sheet = Sheet::Confirm {
             deadline: now + Duration::from_secs(seconds.into()),
@@ -246,7 +246,7 @@ impl Output {
     /// Whether Ok on the trial question is taken yet.
     fn confirm_ready(&self) -> bool {
         match self.sheet {
-            Sheet::Confirm { since, .. } => since.elapsed() >= CONFIRM_GUARD,
+            Sheet::Confirm { since, .. } => super::now().saturating_duration_since(since) >= CONFIRM_GUARD,
             _ => true,
         }
     }
@@ -603,7 +603,7 @@ impl Output {
     pub fn point(&mut self, target: EditorTarget) -> Aim {
         if let Sheet::Confirm { focus, since, .. } = &mut self.sheet {
             // "Koru" takes nothing until the guard is over, as it is drawn.
-            let ready = since.elapsed() >= CONFIRM_GUARD;
+            let ready = super::now().saturating_duration_since(*since) >= CONFIRM_GUARD;
             return match target {
                 EditorTarget::Confirm(at) => Aim::set(focus, at, at == 1 || (at == 0 && ready)),
                 _ => Aim::Refused,
@@ -1308,7 +1308,7 @@ impl Output {
             Sheet::None => (0, 0, 0),
             Sheet::Confirm { deadline, focus, .. } => (
                 1,
-                deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32,
+                deadline.saturating_duration_since(super::now()).as_secs_f32().ceil() as u32,
                 *focus,
             ),
             Sheet::Edid => (2, 0, 0),
@@ -2001,6 +2001,26 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
     /// The Sony, as the daemon would report it, for other screens' tests.
     pub(crate) fn status_for_tests() -> OutputStatus {
         status(OutputSetting::default())
+    }
+
+    /// The Sony with 1080p30 on trial and `seconds_left` of it to go, as the
+    /// daemon reports a trial, for other screens' tests.
+    pub(crate) fn trial_status_for_tests(seconds_left: u32) -> OutputStatus {
+        let mut trying = status(OutputSetting::default());
+        trying.trial = Some(OutputTrial {
+            id: 41,
+            setting: OutputSetting { resolution: thirty(), ..trying.setting.clone() },
+            previous: trying.setting.clone(),
+            seconds_left,
+            applied: true,
+        });
+        trying
+    }
+
+    /// The EDID's sheet open over the page, as its button opens it
+    /// (`Act::Edid`), for other screens' tests.
+    pub(crate) fn show_edid(screen: &mut Output) {
+        screen.sheet = Sheet::Edid;
     }
 
     /// The display page, open, on the advanced face -- where most of these
