@@ -1,0 +1,124 @@
+#!/bin/sh
+#
+# YuTube on the television, as an application of its own.
+#
+# Run by mediabox-yutube.service, which mediaboxd-rs starts when YuTube is
+# chosen on the home screen and stops when the display goes to someone else.
+# Like the browser it takes the display; unlike the browser its compositor is
+# Weston, not sway, and the reason is the GPU:
+#
+#   GTK and WebKit draw with the GPU only when the GTK window gets an EGL
+#   display. The Mali driver that can give a Wayland client one (g24p0,
+#   Wayland+GBM build) asks the compositor for mali_buffer_sharing, which
+#   Weston's GL renderer offers and wlroots does not. Under a wlroots
+#   compositor WebKit falls back to drawing on the CPU: measured 2026-11-29,
+#   4K60 VP9 reached the screen at 10.5-11.4 frames per second; under Weston
+#   the same stream at 60.0 with no late frame in 40 s.
+#
+# Everything YuTube runs on is under /opt/rk3588-mediabox/yutube
+# (scripts/build-yutube.sh). bwrap lays its two /usr layers over the system's
+# /usr for this process tree only, so the appliance's own Mali runtime, the
+# one Kodi and the interface use, is never shadowed.
+set -eu
+
+PREFIX="${MEDIABOX_YUTUBE_PREFIX:-/opt/rk3588-mediabox/yutube}"
+RUN="${XDG_RUNTIME_DIR:-/run/mediabox-yutube}"
+STATE="${MEDIABOX_YUTUBE_STATE:-/var/lib/mediabox-yutube}"
+BWRAP="$PREFIX/runtime/usr/bin/bwrap"
+# Google sign-in: a Desktop OAuth client of the owner's own, never shipped.
+# Only these three keys are read; the file is never run as shell.
+OAUTH="${MEDIABOX_YUTUBE_OAUTH:-/etc/mediabox/yutube-google-oauth.conf}"
+
+mkdir -p "$RUN" "$STATE"
+chmod 0700 "$RUN" "$STATE"
+
+if [ -r "$OAUTH" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      YUTUBE_GOOGLE_OAUTH_CLIENT_ID=?*|YUTUBE_GOOGLE_OAUTH_CLIENT_SECRET=?*|YUTUBE_YOUTUBE_API_KEY=?*)
+        export "$line" ;;
+    esac
+  done < "$OAUTH"
+fi
+
+# The output and the mode the control plane planned for it, and the scale the
+# rest of the product uses for a 1920x1080 design. Without a plan Weston takes
+# the panel's preferred mode on every connected output.
+line="$(/opt/rk3588-mediabox/bin/mediabox-platform sway-output 2>/dev/null || true)"
+scale="$(/opt/rk3588-mediabox/bin/mediabox-display-scale 1920 1080 2>/dev/null || echo 1)"
+planned() {
+  # "output <name> mode <w>x<h>@<hz>Hz" -> a Weston [output] section.
+  [ "${1:-}" = output ] && [ "${3:-}" = mode ] || return 1
+  mode="${4%%Hz}"
+  printf '\n[output]\nname=%s\nmode=%s@%s\nscale=%s\n' "$2" "${mode%@*}" \
+    "$(echo "${mode#*@}" | awk '{ printf "%d", $1 + 0.5 }')" "$scale"
+}
+{
+  printf '[core]\nshell=kiosk\nidle-time=0\n\n[shell]\nlocking=false\n'
+  # shellcheck disable=SC2086
+  if ! planned $line; then
+    for status in /sys/class/drm/card*-*/status; do
+      [ "$(cat "$status" 2>/dev/null)" = connected ] || continue
+      name="${status%/status}"
+      printf '\n[output]\nname=%s\nscale=%s\n' "${name##*/card[0-9]-}" "$scale"
+    done
+  fi
+} > "$RUN/weston.ini"
+
+overlay() {
+  exec "$BWRAP" --die-with-parent --dev-bind / / \
+    --overlay-src /usr --overlay-src "$PREFIX/runtime/usr" --overlay-src "$PREFIX/runtime-board/usr" \
+    --ro-overlay /usr -- "$@"
+}
+
+rm -f "$RUN"/wayland-*
+# MEDIABOX_YUTUBE_WESTON_FLAGS is for acceptance runs only (e.g. --debug, which
+# lets weston-screenshooter photograph the panel); empty in the product.
+# shellcheck disable=SC2086
+( overlay weston --backend=drm --config="$RUN/weston.ini" --log="$STATE/weston.log" \
+    ${MEDIABOX_YUTUBE_WESTON_FLAGS:-} ) &
+compositor=$!
+app=""
+# A stop (mediaboxd-rs handing the display to someone else) is a TERM to this
+# script. The children run in the background and are waited for, so the trap
+# runs at once instead of after the application has exited by itself.
+stop() {
+  trap - EXIT INT TERM
+  [ -n "$app" ] && kill "$app" 2>/dev/null
+  kill "$compositor" 2>/dev/null
+  [ -n "$app" ] && wait "$app" 2>/dev/null
+  wait "$compositor" 2>/dev/null
+}
+trap 'stop; exit 0' INT TERM
+trap stop EXIT
+
+socket=""
+for _ in $(seq 60); do
+  socket="$(ls "$RUN" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1 || true)"
+  [ -n "$socket" ] && break
+  kill -0 "$compositor" 2>/dev/null || { echo "weston exited before its socket appeared" >&2; exit 1; }
+  sleep 0.25
+done
+[ -n "$socket" ] || { echo "weston gave no socket in 15 s" >&2; exit 1; }
+
+export WAYLAND_DISPLAY="$socket"
+export YUTUBE_STATE_DIR="$STATE"
+# MediaBox's mppvideodec; WebKit's web process sees it and MediaBox's media
+# runtime read-only (apps/yutube/sandbox/bwrap-webkit).
+export GST_PLUGIN_PATH=/opt/rk3588-mediabox/media-runtime/lib/gstreamer-1.0
+export GST_REGISTRY_1_0="$RUN/gst-registry.bin"
+# Back at the top of the application, and Home, hand the display back.
+export YUTUBE_HANDBACK=/opt/rk3588-mediabox/bin/mediabox-handback
+export GTK_A11Y=none
+# The login session points this at /run/user/0/bus, which does not exist on the
+# appliance: there is no session bus. WebKit's sandbox then tries to proxy it,
+# bwrap cannot find /run/user/0 and the web process never starts (measured on
+# the Plus: "Failed to fully launch dbus-proxy"). Without the variable WebKit
+# proxies nothing.
+unset DBUS_SESSION_BUS_ADDRESS
+# The television layout: the search and account bar inside the page.
+export YUTUBE_TV=1
+
+( overlay "$PREFIX/bin/yutube-desktop" "$@" ) &
+app=$!
+wait "$app"

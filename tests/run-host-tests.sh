@@ -247,6 +247,7 @@ production=(
   "$here"/packaging/mediabox-player
   "$here"/packaging/mediabox-browser
   "$here"/packaging/mediabox-browser-verify
+  "$here"/packaging/mediabox-yutube
   "$here"/packaging/mediabox-playback-smoke
   "$here"/packaging/mediabox-display-changed
   "$here"/packaging/mediabox-display-guard
@@ -279,7 +280,7 @@ fi
 # product, and only those units do: the control plane and the media worker
 # touch no display hardware and must stay able to run beside it.
 echo "-- display owners declare the ScreenBridge interlock"
-for unit in mediabox-tv-ui kodi mediabox-browser; do
+for unit in mediabox-tv-ui kodi mediabox-browser mediabox-yutube; do
   file="$here/packaging/systemd/$unit.service"
   if grep -q '^Conflicts=screenbridge-daemon.service$' "$file" \
      && grep -q '^After=screenbridge-daemon.service$' "$file"; then

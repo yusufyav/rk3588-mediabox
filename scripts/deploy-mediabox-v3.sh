@@ -456,6 +456,11 @@ sh_ "set -e
 say "application table -> /etc/mediabox-applications.json"
 cp_ "$here/config/mediabox-applications.json" "$MEDIABOX_TARGET:/etc/mediabox-applications.json"
 
+say "YuTube (scripts/deploy-yutube.sh)"
+# Its own tree under $prefix/yutube, its launcher and unit; the control plane
+# is restarted below with everything else.
+MEDIABOX_HOST="$MEDIABOX_HOST" "$here/scripts/deploy-yutube.sh" --from-deploy
+
 say "Kodi keymap -> Back hands the display back"
 cp_ "$here/packaging/mediabox-kodi-keymap.xml" "$here/packaging/mediabox-kodi-bluetooth-keymap.xml" "$MEDIABOX_TARGET:/var/tmp/"
 cp_ "$here/packaging/mediabox-display-guard" "$MEDIABOX_TARGET:/var/tmp/"

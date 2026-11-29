@@ -1,0 +1,89 @@
+[Unit]
+Description=YuTube on the television (Weston kiosk + GTK/WebKit, Mali GPU, MPP/RGA video)
+Documentation=https://github.com/yusufyav/rk3588-mediabox
+After=mediaboxd-rs.service
+Wants=mediaboxd-rs.service
+# Takes the display, as Kodi and the browser do: only one process may hold DRM
+# master. Not enabled at boot; mediaboxd-rs starts it when YuTube is chosen
+# and stops it when the display goes elsewhere (config/mediabox-applications.json).
+Conflicts=kodi.service mediabox-tv-ui.service mediabox-browser.service
+# rk3588-screenbridge owns DRM master, MPP and RGA while it captures; see
+# mediabox-browser.service for why the pair is declared like this.
+Conflicts=screenbridge-daemon.service
+After=screenbridge-daemon.service
+
+[Service]
+Type=simple
+# Weston acquires DRM master through libseat inside a real login session, on
+# a terminal of its own that is brought forward first -- the arrangement
+# mediabox-browser.service measured and documents. tty9: the browser has tty8.
+User=root
+RuntimeDirectory=mediabox-yutube
+RuntimeDirectoryMode=0700
+StateDirectory=mediabox-yutube
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mediabox-yutube
+Environment=HOME=/var/lib/mediabox-yutube
+PAMName=login
+TTYPath=/dev/tty9
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty-force
+ExecStartPre=/usr/bin/chvt 9
+ExecStopPost=-/usr/bin/chvt 1
+# Set at exec time: the PAM session sets its own XDG_RUNTIME_DIR, and this one
+# is the unit's RuntimeDirectory (see mediabox-browser.service).
+ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/mediabox-yutube /opt/rk3588-mediabox/bin/mediabox-yutube
+# A stop is a TERM: the launcher and the application under it end with 143
+# (128 + SIGTERM), measured on the Plus when Back handed the display back.
+# That is the ordinary way this unit ends, not a failure to restart from.
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+# Confinement. The application reaches the open web (YouTube), so it gets the
+# same treatment as the browser: its own /dev with only the devices named
+# below, a read-only system, and a state directory of its own for the
+# sign-in and the web session. bwrap (the /usr layers and WebKit's own
+# sandbox) runs inside this, as root, without new privileges.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+# Not RestrictSUIDSGID: its seccomp filter also refuses open_tree(2), which
+# bwrap 0.12 mounts with -- measured on the Plus with systemd-run, that one
+# property alone gives "bwrap: Can't open source /: Function not implemented",
+# every other line here alone and together leaves bwrap working. Nothing in
+# this tree is setuid: bwrap runs as root and needs no bit of its own.
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateDevices=yes
+BindPaths=/dev/dri
+BindPaths=/dev/mali0
+BindPaths=/dev/dma_heap
+BindPaths=/dev/input
+BindPaths=/dev/snd
+BindPaths=/dev/tty0
+BindPaths=/dev/tty9
+# The video decoder and the 2D block yutubemppdec scales and converts with.
+BindPaths=/dev/mpp_service
+BindPaths=/dev/rga
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/mali0 rw
+DeviceAllow=/dev/mpp_service rw
+DeviceAllow=/dev/rga rw
+DeviceAllow=char-input rw
+DeviceAllow=char-alsa rw
+DeviceAllow=char-tty rw
+ReadWritePaths=/var/lib/mediabox-yutube /run/mediabox-yutube
+
+[Install]
+WantedBy=multi-user.target

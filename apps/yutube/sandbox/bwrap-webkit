@@ -1,0 +1,37 @@
+#!/bin/bash
+#
+# bubblewrap, as WebKit's web process sandbox sees it inside YuTube.
+#
+# Installed at usr/bin/bwrap in YuTube's own /usr layer (mediabox-yutube puts
+# that layer over /usr for YuTube's process tree only), with Debian's bwrap
+# beside it at usr/lib/yutube/bwrap-real. WebKit runs /usr/bin/bwrap for every
+# sandboxed helper; this passes every call through unchanged except the web
+# process's, which gets what video decoding on this board needs:
+#
+#   /dev/mpp_service  the VPU (Rockchip MPP), through mppvideodec
+#   /dev/rga          the 2D block yutubemppdec converts and scales with
+#   /dev/dma_heap     where MPP and RGA buffers come from
+#   /sys/firmware/devicetree   MPP reads the SoC's name from it
+#   /opt/rk3588-mediabox/media-runtime   MediaBox's own MPP and librga, read
+#                     only: one MPP on the box, the one Kodi links
+#
+# The sandbox itself stays on: nothing is removed from WebKit's arguments and
+# the GPU nodes are WebKit's own choice.
+real=/usr/lib/yutube/bwrap-real
+isweb=0
+for a in "$@"; do [[ $a == *WebKitWebProcess* ]] && isweb=1; done
+[[ $isweb == 1 ]] || exec "$real" "$@"
+out=()
+inserted=0
+for a in "$@"; do
+  if [[ $inserted == 0 && $a == -- ]]; then
+    for d in /dev/mpp_service /dev/rga /dev/dma_heap; do
+      [[ -e $d ]] && out+=(--dev-bind-try "$d" "$d")
+    done
+    out+=(--ro-bind-try /sys/firmware/devicetree /sys/firmware/devicetree)
+    out+=(--ro-bind-try /opt/rk3588-mediabox/media-runtime /opt/rk3588-mediabox/media-runtime)
+    inserted=1
+  fi
+  out+=("$a")
+done
+exec "$real" "${out[@]}"

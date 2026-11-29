@@ -37,3 +37,12 @@ libudev-dev
 
 # Probed by mediabox-tv's TLS stack.
 libssl-dev
+
+# yutube (apps/yutube): GTK 4, WebKitGTK 6.0 and GStreamer for the application,
+# and the GStreamer base headers its RGA element (apps/yutube/gst) builds
+# against. WebKitGTK's own web extension API comes with libwebkitgtk-6.0-dev
+# (apps/yutube/navguard).
+libgtk-4-dev
+libwebkitgtk-6.0-dev
+libgstreamer1.0-dev
+libgstreamer-plugins-base1.0-dev

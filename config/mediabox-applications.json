@@ -19,5 +19,12 @@
     "summary": "Kumandayla gezilebilen web",
     "unit": "mediabox-browser.service",
     "owns_display": true
+  },
+  {
+    "id": "yutube",
+    "name": "YuTube",
+    "summary": "YouTube, kumandayla ve donanım çözücüyle",
+    "unit": "mediabox-yutube.service",
+    "owns_display": true
   }
 ]

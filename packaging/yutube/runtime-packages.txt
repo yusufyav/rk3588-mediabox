@@ -1,0 +1,39 @@
+# Debian trixie arm64 packages YuTube runs on, at the snapshot in
+# packaging/build-image/pins.env. scripts/build-yutube.sh resolves their
+# dependencies as if nothing were installed and unpacks the lot into
+# /opt/rk3588-mediabox/yutube/runtime/usr, which mediabox-yutube lays over
+# /usr for YuTube's own process tree. Nothing is installed with dpkg and the
+# appliance's /usr is not touched.
+
+# The application: GTK 4 and WebKitGTK 6.0 with its sandbox helpers.
+libgtk-4-1
+libwebkitgtk-6.0-4
+bubblewrap
+xdg-dbus-proxy
+glib-networking
+gsettings-desktop-schemas
+adwaita-icon-theme
+librsvg2-common
+fonts-dejavu-core
+
+# Media in WebKit: demuxers, parsers, Opus/AAC audio, the GL video sink.
+gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good
+gstreamer1.0-plugins-bad
+gstreamer1.0-gl
+gstreamer1.0-libav
+gstreamer1.0-alsa
+
+# The compositor: Weston, kiosk shell, DRM backend, GL renderer.
+weston
+xkb-data
+
+# Resolved as dependencies but not unpacked (a leading "!"): Mesa's drivers and
+# the LLVM they need. EGL and GLES here are Mali's (runtime-board), which is
+# not GLVND, so nothing in this tree ever loads Mesa.
+!libgl1-mesa-dri
+!mesa-libgallium
+!libglx-mesa0
+!libegl-mesa0
+!libllvm19
+!libz3-4
