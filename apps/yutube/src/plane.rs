@@ -196,6 +196,24 @@ fn modifier(m: u64) -> u64 {
         .unwrap_or(m)
 }
 
+/// A frame the window holds: its descriptor and the sink to tell when it is done with it.
+/// Given back once, whoever asks first; later asks do nothing.
+#[derive(Clone)]
+struct Held(Arc<std::sync::Mutex<Option<(OwnedFd, Arc<OwnedFd>, u64)>>>);
+
+impl Held {
+    fn new(fd: OwnedFd, sock: Arc<OwnedFd>, id: u64) -> Self {
+        Held(Arc::new(std::sync::Mutex::new(Some((fd, sock, id)))))
+    }
+    fn give_back(&self) {
+        let taken = self.0.lock().map(|mut g| g.take()).unwrap_or(None);
+        if let Some((fd, sock, id)) = taken {
+            drop(fd);
+            release(&sock, id);
+        }
+    }
+}
+
 fn release(sock: &Arc<OwnedFd>, id: u64) {
     let b = id.to_ne_bytes();
     unsafe {
@@ -244,14 +262,14 @@ fn on_msg(conn: u64, sock: Arc<OwnedFd>, m: Msg, fd: Option<OwnedFd>) {
                         .set_stride(i, m.stride[i as usize])
                         .set_offset(i, m.offset[i as usize]);
                 }
-                let id = m.id;
-                let s2 = sock.clone();
-                let r = unsafe {
-                    b.build_with_release_func(move || {
-                        drop(fd);
-                        release(&s2, id);
-                    })
-                };
+                // The frame goes back to the sink exactly once: from the texture's release function when
+                // the texture was built, from here when it was not. GTK 4.18 sets the destroy notify
+                // only once the texture exists (gdkdmabuftexture.c, gdk_dmabuf_texture_new_from_builder)
+                // and gdk4-rs leaks the closure on an error, so without this a failed import kept the
+                // MPP buffer and its descriptor for good and the sink stalled at YTP_MAX_HELD.
+                let hold = Held::new(fd, sock.clone(), m.id);
+                let h2 = hold.clone();
+                let r = unsafe { b.build_with_release_func(move || h2.give_back()) };
                 match r {
                     Ok(t) => {
                         pl.picture.set_paintable(Some(&t));
@@ -263,6 +281,7 @@ fn on_msg(conn: u64, sock: Arc<OwnedFd>, m: Msg, fd: Option<OwnedFd>) {
                         }
                     }
                     Err(e) => {
+                        hold.give_back();
                         pl.failed += 1;
                         if pl.failed == 1 || pl.failed % 300 == 0 {
                             super::log_line(serde_json::json!({"event": "plane-texture-error",
@@ -392,4 +411,58 @@ pub fn stats() -> Option<serde_json::Value> {
                 "active": pl.active, "visible": pl.offload.is_visible()})
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (Arc<OwnedFd>, OwnedFd) {
+        let mut sv = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()) }, 0);
+        unsafe { (Arc::new(OwnedFd::from_raw_fd(sv[0])), OwnedFd::from_raw_fd(sv[1])) }
+    }
+
+    fn received(peer: &OwnedFd) -> Vec<u64> {
+        let mut ids = vec![];
+        loop {
+            let mut b = [0u8; 8];
+            let n = unsafe {
+                libc::recv(peer.as_raw_fd(), b.as_mut_ptr() as *mut libc::c_void, 8, libc::MSG_DONTWAIT)
+            };
+            if n != 8 {
+                return ids;
+            }
+            ids.push(u64::from_ne_bytes(b));
+        }
+    }
+
+    fn frame_fd() -> OwnedFd {
+        OwnedFd::from(std::fs::File::open("/dev/null").unwrap())
+    }
+
+    /// A texture that was built: its release gives the frame back, once.
+    #[test]
+    fn released_once_by_the_texture() {
+        let (sock, peer) = pair();
+        let h = Held::new(frame_fd(), sock, 7);
+        let release_func = h.clone();
+        release_func.give_back();
+        h.give_back();
+        assert_eq!(received(&peer), vec![7]);
+    }
+
+    /// A failed import: GTK never calls the release function, the error path gives it back.
+    #[test]
+    fn released_by_the_error_path_when_gtk_never_calls() {
+        let (sock, peer) = pair();
+        let fd = frame_fd();
+        let raw = fd.as_raw_fd();
+        let h = Held::new(fd, sock, 9);
+        let _never_called = h.clone();
+        h.give_back();
+        assert_eq!(received(&peer), vec![9]);
+        // The descriptor is closed with it.
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1);
+    }
 }
