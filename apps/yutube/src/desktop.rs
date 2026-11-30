@@ -6182,6 +6182,8 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     empty.set_width_request(560);
     let empty_title = gtk::Label::new(Some("Bir video dosyası açın veya pencereye bırakın"));
     empty_title.add_css_class("title-2");
+    empty_title.set_wrap(true);
+    empty_title.set_justify(gtk::Justification::Center);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::Center);
     let empty_open = gtk::Button::with_label("Dosya aç…");
@@ -6264,7 +6266,12 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     // Yalnız şu an canlı yayınlar (search.list eventType=live).
     let search_live = gtk::CheckButton::with_label("Canlı");
     // Başlık çubuğu (YouTube düzeni): logo | arama | Oturum aç / hesap menüsü.
-    search_entry.set_width_chars(60);
+    // 60 characters where there is room, 20 at least: a fixed 60 made the bar alone 1142 logical
+    // pixels wide (a desktop's fonts). On a 2560x1440 panel (1280x720 logical at scale 2) the
+    // window then outgrew the screen, which Weston ends the client for (xdg_surface geometry
+    // larger than the full-screen size; tests/check-yutube-tv-fit.sh).
+    search_entry.set_width_chars(20);
+    search_entry.set_max_width_chars(60);
     search_entry.set_hexpand(false);
     search_row.set_halign(gtk::Align::Center);
     search_btn.set_label("");
@@ -6363,11 +6370,15 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     acct_head.append(&acct_title);
     acct_head.append(&acct_connect);
     acct_head.append(&acct_cancel);
-    acct_head.append(&acct_subs);
-    acct_head.append(&acct_feed);
-    acct_head.append(&acct_lists);
     acct_head.append(&acct_logout);
     acct_head.append(&acct_perms);
+    // What the account opens, on a row of its own: on one row with the title and the account
+    // actions it was 1103 logical pixels wide signed in, and the home page outgrew a 1280-wide
+    // television layout (tests/check-yutube-tv-fit.sh).
+    let acct_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    acct_actions.append(&acct_subs);
+    acct_actions.append(&acct_feed);
+    acct_actions.append(&acct_lists);
     let acct_status = gtk::Label::new(None);
     acct_status.set_xalign(0.0);
     acct_status.set_wrap(true);
@@ -6393,6 +6404,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     // Hesap beta'sı (0.7): kod korunur; geliştirici istemci kimliği yapılandırılmadıysa bölüm gizli.
     let acct_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     acct_box.append(&acct_head);
+    acct_box.append(&acct_actions);
     acct_box.append(&acct_status);
     // YouTube oynatıcı oturumu: Premium ve geçmiş, resmî oynatıcıda yalnız oturum açıkken çalışır.
     let acct_web_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -6446,6 +6458,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     follow_title.add_css_class("heading");
     follow_title.set_xalign(0.0);
     follow_title.set_hexpand(true);
+    follow_title.set_wrap(true);
     let follow_refresh = gtk::Button::with_label("Yenile");
     follow_refresh.add_css_class("suggested-action");
     let follow_import = gtk::Button::with_label("Takeout CSV içe aktar…");
@@ -6697,8 +6710,11 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     w_logo.set_markup("<span size='xx-large' foreground='#ff0033' weight='heavy'>▶</span> <span size='xx-large' weight='heavy'>YuTube</span>");
     let w_title = gtk::Label::new(Some("Videolarını izlemek için oturum aç"));
     w_title.add_css_class("title-1");
+    w_title.set_wrap(true);
+    w_title.set_justify(gtk::Justification::Center);
     let w_text = gtk::Label::new(Some("Abonelikler, oynatma listeleri, beğenilenler ve Premium oynatma Google hesabınla gelir.\nYouTube'un telemetri ve reklam istekleri YuTube'da kapalıdır."));
     w_text.set_justify(gtk::Justification::Center);
+    w_text.set_wrap(true);
     w_text.add_css_class("dim-label");
     let w_signin = gtk::Button::with_label("Oturum aç");
     w_signin.add_css_class("suggested-action");
@@ -6892,6 +6908,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     ));
     signin_label.set_xalign(0.0);
     signin_label.set_hexpand(true);
+    signin_label.set_wrap(true);
     let signin_cancel = gtk::Button::with_label("İptal");
     signin_bar.append(&signin_label);
     signin_bar.append(&signin_cancel);
@@ -7838,6 +7855,7 @@ mod autotest {
                 "follows" => follows_flow(&c).await,
                 "follows-reopen" => follows_reopen_flow(&c).await,
                 "mini-auto" => mini_auto_flow(&c).await,
+                "tv-fit" => tv_fit_flow(&c).await,
                 _ => {}
             }
             c.step("kapat", json!({}));
@@ -9429,6 +9447,39 @@ mod autotest {
         c.shot("98-youtube-giris.png");
         p.yt_signin_close("probe-done");
         sleep(1000).await;
+    }
+
+    /// The window's minimum width against the smallest television layout: a 2560x1440 panel is
+    /// 1280x720 logical at scale 2 (packaging/mediabox-display-scale), and Weston ends a client
+    /// whose window is wider than the full-screen size it was given. Measured on the Plus with an
+    /// HP X27q: 1290 logical pixels, signed in. The budget is three quarters of the width
+    /// (YUTUBE_FIT_WIDTH, default 1280): after the fix the Plus measured up to 1094 signed in, with
+    /// its own fonts and a real account's data, where this scenario measures 869 on a desktop.
+    /// Every page of the stack counts, visible or not.
+    async fn tv_fit_flow(c: &Ctx) {
+        let p = &c.p;
+        sleep(500).await;
+        let width: i32 = std::env::var("YUTUBE_FIT_WIDTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1280);
+        let Some(root) = p.ui.window.child() else {
+            return;
+        };
+        for (state, signed_in) in [("signed-out", false), ("signed-in", true)] {
+            p.ui.top_signin.set_visible(!signed_in);
+            p.ui.top_acct.set_visible(signed_in);
+            // The account row as signed in shows its actions instead of "connect".
+            p.ui.acct_connect.set_visible(!signed_in);
+            p.ui.acct_logout.set_visible(signed_in);
+            sleep(200).await;
+            let min = root.measure(gtk::Orientation::Horizontal, -1).0;
+            c.step(
+                "tv-fit",
+                json!({"state": state, "min_width": min, "width": width, "budget": width * 3 / 4,
+                    "ok": min <= width * 3 / 4}),
+            );
+        }
     }
 
     /// KONTROLLÜ: karşılama (oturum kapalı) → Oturum aç (üst) → Ana sayfa + hesap menüsü.

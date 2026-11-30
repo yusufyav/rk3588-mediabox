@@ -544,6 +544,15 @@ else
   echo "-- skipping asset checks (no $hdr)"
 fi
 
+echo "-- YuTube's window fits a 1280x720 logical television layout"
+# Needs a host build of yutube-desktop (see the script); without one it says SKIP.
+if tv_fit="$("$here/tests/check-yutube-tv-fit.sh" 2>&1)"; then
+  printf '%s\n' "$tv_fit" | grep -E '^(ok|SKIP)'
+else
+  printf 'FAIL yutube tv-fit:\n%s\n' "$tv_fit" | sed 's/^/     /'
+  failures=$((failures + 1))
+fi
+
 echo "-- the production installer compiles nothing"
 if "$here/tests/check-build-free.sh" >/dev/null 2>&1; then
   echo "ok   build-free installer"
