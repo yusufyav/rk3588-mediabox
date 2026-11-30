@@ -13,6 +13,12 @@
  *    LINEAR is retried without the modifier. KMS takes the buffer with its real, explicit
  *    modifier, which is what lets Weston put it on a plane.
  *
+ *  - Image reuse: every video frame reaches Weston as a new wl_buffer of one of MPP's few
+ *    buffers, and Weston imports each as a new EGLImage, which maps the 6 MB buffer into the
+ *    GPU's MMU again (measured on the Plus: kbase_mmu_* the largest part of Weston's CPU
+ *    while a video plays). Images of the same dma-buf (same inode, same layout) are shared,
+ *    counted, and kept for reuse after their last destroy, up to CACHE_IDLE of them.
+ *
  * Everything else goes to Mali unchanged.
  */
 #define _GNU_SOURCE
@@ -21,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -31,6 +38,8 @@ typedef const char *(*query_string_fn) (EGLDisplay, EGLint);
 typedef __eglMustCastToProperFunctionPointerType (*get_proc_fn) (const char *);
 typedef EGLBoolean (*query_mods_fn) (EGLDisplay, EGLint, EGLint, EGLuint64KHR *, EGLBoolean *, EGLint *);
 typedef EGLImageKHR (*create_image_khr_fn) (EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
+typedef EGLBoolean (*destroy_image_khr_fn) (EGLDisplay, EGLImageKHR);
+static destroy_image_khr_fn real_destroy_image_khr;
 
 static query_string_fn real_query_string;
 static get_proc_fn real_get_proc;
@@ -145,8 +154,137 @@ yt_query_mods (EGLDisplay dpy, EGLint format, EGLint max, EGLuint64KHR * mods,
   return real_query_mods (dpy, format, max, mods, external, num);
 }
 
+#define CACHE_SIZE 128
+#define CACHE_IDLE 64
+#define KEY_WORDS 40
+
+typedef struct
+{
+  EGLImageKHR img;
+  EGLDisplay dpy;
+  dev_t dev;
+  ino_t ino;
+  EGLint key[KEY_WORDS];        /* the attributes, with fds left out */
+  int refs;
+  unsigned long idle_since;
+} CacheEntry;
+
+static CacheEntry cache[CACHE_SIZE];
+static unsigned long tick, hits, misses, skipped;
+
+static void
+cache_stats (void)
+{
+  if (getenv ("YUTUBE_EGLDEV_DEBUG") && (hits + misses + skipped) % 300 == 0)
+    fprintf (stderr, "egldev: image cache hits %lu misses %lu not cacheable %lu\n", hits,
+        misses, skipped);
+}
+
+/* The dma-buf behind the image and its layout; 0 when this is not a cacheable import. */
+static int
+image_key (const EGLint * attribs, struct stat *st, EGLint key[KEY_WORDS])
+{
+  int fd = -1, k = 0;
+  memset (key, 0, sizeof (EGLint) * KEY_WORDS);
+  for (int i = 0; attribs[i] != EGL_NONE; i += 2) {
+    EGLint a = attribs[i], v = attribs[i + 1];
+    if (a == EGL_DMA_BUF_PLANE0_FD_EXT)
+      fd = v;
+    else if (a == EGL_DMA_BUF_PLANE1_FD_EXT || a == EGL_DMA_BUF_PLANE2_FD_EXT
+        || a == EGL_DMA_BUF_PLANE3_FD_EXT) {
+      /* planes from another dma-buf: not cached */
+      struct stat o, p;
+      if (fd < 0 || fstat (fd, &o) || fstat (v, &p) || o.st_ino != p.st_ino)
+        return 0;
+      continue;
+    }
+    if (k + 2 > KEY_WORDS)
+      return 0;
+    key[k++] = a;
+    key[k++] = v;
+  }
+  return fd >= 0 && fstat (fd, st) == 0;
+}
+
+static void
+cache_trim (void)
+{
+  int idle = 0;
+  for (int i = 0; i < CACHE_SIZE; i++)
+    if (cache[i].img && cache[i].refs == 0)
+      idle++;
+  while (idle > CACHE_IDLE) {
+    int old = -1;
+    for (int i = 0; i < CACHE_SIZE; i++)
+      if (cache[i].img && cache[i].refs == 0
+          && (old < 0 || cache[i].idle_since < cache[old].idle_since))
+        old = i;
+    if (old < 0)
+      return;
+    real_destroy_image_khr (cache[old].dpy, cache[old].img);
+    memset (&cache[old], 0, sizeof cache[old]);
+    idle--;
+  }
+}
+
+static EGLImageKHR create_image_uncached (EGLDisplay, EGLContext, EGLenum, EGLClientBuffer,
+    const EGLint *);
+
 static EGLImageKHR
 yt_create_image_khr (EGLDisplay dpy, EGLContext ctx, EGLenum target,
+    EGLClientBuffer buf, const EGLint * attribs)
+{
+  struct stat st;
+  EGLint key[KEY_WORDS];
+  if (target != EGL_LINUX_DMA_BUF_EXT || !attribs || !real_destroy_image_khr
+      || !image_key (attribs, &st, key)) {
+    skipped++;
+    cache_stats ();
+    return create_image_uncached (dpy, ctx, target, buf, attribs);
+  }
+  for (int i = 0; i < CACHE_SIZE; i++) {
+    CacheEntry *e = &cache[i];
+    if (e->img && e->dpy == dpy && e->dev == st.st_dev && e->ino == st.st_ino
+        && !memcmp (e->key, key, sizeof key)) {
+      e->refs++;
+      hits++;
+      cache_stats ();
+      return e->img;
+    }
+  }
+  EGLImageKHR img = create_image_uncached (dpy, ctx, target, buf, attribs);
+  misses++;
+  cache_stats ();
+  if (img == EGL_NO_IMAGE_KHR)
+    return img;
+  for (int i = 0; i < CACHE_SIZE; i++) {
+    if (!cache[i].img) {
+      cache[i] = (CacheEntry) {.img = img,.dpy = dpy,.dev = st.st_dev,.ino = st.st_ino,
+      .refs = 1 };
+      memcpy (cache[i].key, key, sizeof key);
+      break;
+    }
+  }
+  return img;
+}
+
+static EGLBoolean
+yt_destroy_image_khr (EGLDisplay dpy, EGLImageKHR img)
+{
+  for (int i = 0; i < CACHE_SIZE; i++) {
+    if (cache[i].img == img && cache[i].dpy == dpy) {
+      if (cache[i].refs > 0 && --cache[i].refs == 0) {
+        cache[i].idle_since = ++tick;
+        cache_trim ();
+      }
+      return EGL_TRUE;
+    }
+  }
+  return real_destroy_image_khr (dpy, img);
+}
+
+static EGLImageKHR
+create_image_uncached (EGLDisplay dpy, EGLContext ctx, EGLenum target,
     EGLClientBuffer buf, const EGLint * attribs)
 {
   EGLImageKHR img = real_create_image_khr (dpy, ctx, target, buf, attribs);
@@ -200,7 +338,13 @@ eglGetProcAddress (const char *name)
   }
   if (!strcmp (name, "eglCreateImageKHR")) {
     real_create_image_khr = (create_image_khr_fn) f;
+    if (!real_destroy_image_khr)
+      real_destroy_image_khr = (destroy_image_khr_fn) real_get_proc ("eglDestroyImageKHR");
     return (__eglMustCastToProperFunctionPointerType) yt_create_image_khr;
+  }
+  if (!strcmp (name, "eglDestroyImageKHR")) {
+    real_destroy_image_khr = (destroy_image_khr_fn) f;
+    return (__eglMustCastToProperFunctionPointerType) yt_destroy_image_khr;
   }
   return f;
 }

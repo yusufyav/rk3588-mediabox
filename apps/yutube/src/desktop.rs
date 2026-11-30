@@ -5348,6 +5348,12 @@ impl Player {
 
     /// Ana sayfaya dönerken oynatıcıyı kapatmadan mini görünüme al. Oynatıcı yoksa/hatalıysa false.
     fn minimize_web(self: &P) -> bool {
+        // With the video on a plane there is no mini player: leaving the watch page ends the
+        // video, as on YouTube's television app. Moved into the mini player's box, the plane's
+        // holder was never mapped again and the video stayed black (measured on the Plus).
+        if plane::enabled() {
+            return false;
+        }
         let (view, id) = match self.web.borrow().as_ref() {
             Some(ws) if ws.ready && ws.error.is_none() => (ws.view.clone(), ws.video_id.clone()),
             _ => return false,

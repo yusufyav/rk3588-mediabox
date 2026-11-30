@@ -89,8 +89,11 @@ rm -f "$RUN"/wayland-*
 # MEDIABOX_YUTUBE_WESTON_FLAGS is for acceptance runs only (e.g. --debug, which
 # lets weston-screenshooter photograph the panel); empty in the product.
 # shellcheck disable=SC2086
+# --flight-rec-scopes=log: Weston's default flight recorder also formats every DRM
+# backend message, 14 % of its CPU while a video plays on a plane (perf on the Plus).
 # Mali's EGL lacks what Weston needs to take dma-bufs from GTK (apps/yutube/egldev).
 ( LD_PRELOAD="$PREFIX/lib/egldev/libyutube-egldev.so" overlay weston --backend=drm --config="$RUN/weston.ini" --log="$STATE/weston.log" \
+    --flight-rec-scopes=log \
     ${MEDIABOX_YUTUBE_WESTON_FLAGS:-} ) &
 compositor=$!
 app=""
