@@ -34,6 +34,11 @@ pub enum Route {
     Bluetooth,
     /// Live television: the broadcast, and its overlays over it.
     Live,
+    /// YuTube's native host, experimental: a local film in a window of
+    /// the interface or the whole panel, played by a separate player over
+    /// MBV1 (`screens::yutube_lab`). Opened only on a box that asks for it
+    /// (MEDIABOX_TV_YUTUBE_LAB); nothing in the menus leads to it.
+    YutubeLab,
 }
 
 impl Route {
@@ -57,6 +62,7 @@ impl Route {
             Route::Wifi => "wifi",
             Route::Bluetooth => "bluetooth",
             Route::Live => "live",
+            Route::YutubeLab => "yutube-lab",
         }
     }
 
@@ -77,6 +83,7 @@ impl Route {
             "wifi" => Route::Wifi,
             "bluetooth" => Route::Bluetooth,
             "live" => Route::Live,
+            "yutube-lab" => Route::YutubeLab,
             _ => return None,
         })
     }

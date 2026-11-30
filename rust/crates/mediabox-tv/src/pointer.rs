@@ -69,6 +69,9 @@ pub fn route_policy(route: Route) -> Policy {
         // which is the remote's Ok there (the menu). The broadcast itself is
         // on the video plane and is no target.
         Route::Live => Policy::Navigation,
+        // YuTube's native host: its controls beside the film's window; a
+        // click is Ok on one, through the screen's own focus.
+        Route::YutubeLab => Policy::Navigation,
         // The boot screen has no control and no focus: it is drawn before
         // the box has anything to offer, and nothing on it can be chosen.
         Route::Boot => Policy::Disabled,
@@ -109,6 +112,7 @@ pub fn wheel_elsewhere(route: Route) -> WheelElsewhere {
         | Route::Bluetooth
         | Route::NowPlaying
         | Route::Live
+        | Route::YutubeLab
         | Route::Boot => WheelElsewhere::Arrows,
     }
 }
@@ -264,6 +268,8 @@ pub enum Zone {
     EditorConfirm,
     /// The diagnostics' group column.
     DiagnosticsGroups,
+    /// YuTube's native host: its controls, in focus order.
+    LabControls,
     /// The catalogue's shared frame (ui/chrome.slint): its places down the
     /// left and its search box across the top, on whichever of its screens
     /// is up.
@@ -386,6 +392,7 @@ impl Zone {
             "editor-pad" => Zone::EditorPad,
             "editor-confirm" => Zone::EditorConfirm,
             "diagnostics-groups" => Zone::DiagnosticsGroups,
+            "lab-controls" => Zone::LabControls,
             "frame-places" => Zone::FramePlaces,
             "frame-search" => Zone::FrameSearch,
             "shelves" => Zone::Shelves,
@@ -461,6 +468,7 @@ impl Zone {
                 (Some(Route::Settings), Layer::Choice)
             }
             Zone::DiagnosticsGroups => (Some(Route::Diagnostics), Layer::Screen),
+            Zone::LabControls => (Some(Route::YutubeLab), Layer::Screen),
             // Shared by several screens: which one is up decides
             // (`App::pointer_point`), and one without them refuses.
             Zone::FramePlaces | Zone::FrameSearch | Zone::Shelves | Zone::Grid => {
@@ -645,6 +653,7 @@ pub fn zone_name(zone: Zone) -> &'static str {
         Zone::EditorPad => "editor-pad",
         Zone::EditorConfirm => "editor-confirm",
         Zone::DiagnosticsGroups => "diagnostics-groups",
+        Zone::LabControls => "lab-controls",
         Zone::FramePlaces => "frame-places",
         Zone::FrameSearch => "frame-search",
         Zone::Shelves => "shelves",
@@ -1673,7 +1682,7 @@ mod tests {
     const W: f32 = 1920.0;
     const H: f32 = 1080.0;
 
-    const ALL_ZONES: [Zone; 71] = [
+    const ALL_ZONES: [Zone; 72] = [
         Zone::DetailActions,
         Zone::DetailSources,
         Zone::DetailEpisodes,
@@ -1713,6 +1722,7 @@ mod tests {
         Zone::EditorPad,
         Zone::EditorConfirm,
         Zone::DiagnosticsGroups,
+        Zone::LabControls,
         Zone::FramePlaces,
         Zone::FrameSearch,
         Zone::Shelves,
@@ -1773,6 +1783,7 @@ mod tests {
             include_str!("../ui/now_playing.slint"),
             include_str!("../ui/player.slint"),
             include_str!("../ui/live.slint"),
+            include_str!("../ui/yutube_lab.slint"),
             include_str!("../ui/quiet/home.slint"),
             include_str!("../ui/quiet/settings.slint"),
             include_str!("../ui/quiet/controls.slint"),

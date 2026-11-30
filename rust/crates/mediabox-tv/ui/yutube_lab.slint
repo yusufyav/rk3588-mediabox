@@ -1,0 +1,87 @@
+import { Theme } from "theme.slint";
+import { PointerTarget } from "pointer.slint";
+
+// YuTube's native host, experimental (src/screens/yutube_lab.rs).
+//
+// Not a design: a test bench that a box shows only when it is asked to
+// (MEDIABOX_TV_YUTUBE_LAB), to prove the shape -- the interface draws the
+// screen, a separate player's film shows through a window in it on the video
+// plane under it. The window is a hole: the ground is drawn as four
+// rectangles around it, never over it. Every size is a fraction of the panel,
+// so the same screen holds on a 1024x768 and a 3840x2160 panel.
+export component YutubeLab inherits Rectangle {
+    in property <bool> fullscreen;
+    in property <int> focused;
+    in property <string> state;
+    in property <string> clock;
+    in property <[string]> controls;
+    // The film's window, fractions of the panel.
+    in property <float> wx;
+    in property <float> wy;
+    in property <float> ww;
+    in property <float> wh;
+
+    property <length> u: min(root.width, root.height * 16 / 9) / 100;
+    property <length> left: root.width * wx;
+    property <length> top: root.height * wy;
+    property <length> right: root.width * (wx + ww);
+    property <length> bottom: root.height * (wy + wh);
+
+    if !root.fullscreen: Rectangle {
+        // The ground, around the window.
+        Rectangle { x: 0; y: 0; width: root.width; height: root.top; background: Theme.bg; }
+        Rectangle { x: 0; y: root.bottom; width: root.width; height: root.height - root.bottom; background: Theme.bg; }
+        Rectangle { x: 0; y: root.top; width: root.left; height: root.bottom - root.top; background: Theme.bg; }
+        Rectangle { x: root.right; y: root.top; width: root.width - root.right; height: root.bottom - root.top; background: Theme.bg; }
+        // The window's edge.
+        Rectangle {
+            x: root.left - 2px; y: root.top - 2px;
+            width: root.right - root.left + 4px; height: root.bottom - root.top + 4px;
+            border-width: 2px; border-color: Theme.line; background: transparent;
+        }
+
+        Text {
+            x: root.left; y: root.height * 0.05;
+            text: "YuTube";
+            font-size: root.u * 3.2; font-weight: 700; color: Theme.text;
+        }
+        Text {
+            x: root.left + root.u * 16; y: root.height * 0.05 + root.u * 1.1;
+            text: "deneysel native oynatıcı · MBV1";
+            font-size: root.u * 1.6; color: Theme.muted;
+        }
+        Text {
+            x: root.left; y: root.bottom + root.u * 1.5;
+            text: root.state + "   " + root.clock;
+            font-size: root.u * 1.8; color: Theme.text;
+        }
+        Text {
+            x: root.left; y: root.bottom + root.u * 4.5;
+            text: "OK seçer · ◀ ▶ 10 sn · Menü tam ekran · Geri çıkar";
+            font-size: root.u * 1.4; color: Theme.dim;
+        }
+
+        // The controls, down the right of the window.
+        for label[i] in root.controls: Rectangle {
+            x: root.right + root.u * 3;
+            y: root.top + i * root.u * 6.5;
+            width: root.width - root.right - root.u * 6;
+            height: root.u * 5.2;
+            border-radius: root.u * 1.2;
+            background: i == root.focused ? Theme.focus-fill : Theme.bg-card;
+            Text {
+                x: root.u * 2;
+                vertical-alignment: center;
+                height: parent.height;
+                text: label;
+                font-size: root.u * 1.9;
+                color: i == root.focused ? Theme.accent-ink : Theme.text;
+            }
+            PointerTarget {
+                zone: "lab-controls";
+                index: i;
+                radius: root.u * 1.2;
+            }
+        }
+    }
+}

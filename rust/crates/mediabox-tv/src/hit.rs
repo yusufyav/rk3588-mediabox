@@ -3018,3 +3018,87 @@ fn shots_family() {
 thread_local! {
     static SHOT_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
+
+/// YuTube's native host (src/screens/yutube_lab.rs) at every panel size
+/// the directive names: its five controls are drawn, reachable and on the
+/// panel; inside the film's window there is no target and nothing drawn --
+/// the film on the video plane under it shows through -- and outside it
+/// the ground is opaque. The window is the same fraction of every panel
+/// that `platform::set_video_area` gives the plane.
+#[test]
+fn the_yutube_lab_window_and_controls_hold_at_every_panel_size() {
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Headless { window: window.clone() })).expect("one platform");
+    let ui = MediaBoxWindow::new().expect("the interface");
+    ui.show().expect("shown");
+    let log: Rc<RefCell<Reached>> = Rc::default();
+    let pressed = log.clone();
+    ui.global::<PointerHub>().on_press(move |zone, index, down| {
+        if down {
+            pressed.borrow_mut().insert((zone.to_string(), index));
+        }
+    });
+    let [wx, wy, ww, wh] = crate::screens::yutube_lab::WINDOW;
+    ui.set_screen("yutube-lab".into());
+    ui.set_lab_x(wx);
+    ui.set_lab_y(wy);
+    ui.set_lab_w(ww);
+    ui.set_lab_h(wh);
+    ui.set_lab_state("Oynatılıyor".into());
+    ui.set_lab_clock("0:05 / 1:15".into());
+    let controls: Vec<slint::SharedString> = crate::screens::yutube_lab::CONTROLS.iter().map(|c| (*c).into()).collect();
+    ui.set_lab_controls(model(controls));
+    for (w, h) in [(1024u32, 768u32), (1280, 720), (1366, 768), (1920, 1080), (3840, 2160)] {
+        window.set_size(slint::PhysicalSize::new(w, h));
+        ui.window().set_size(slint::PhysicalSize::new(w, h));
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        slint::platform::update_timers_and_animations();
+        // The pointer, everywhere.
+        log.borrow_mut().clear();
+        let step = (w as usize / 140).max(6);
+        let mut in_window = BTreeSet::new();
+        for y in (step / 2..h as usize).step_by(step) {
+            for x in (step / 2..w as usize).step_by(step) {
+                let position = LogicalPosition::new(x as f32, y as f32);
+                let before = log.borrow().len();
+                let button = PointerEventButton::Left;
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                if fx > wx && fx < wx + ww && fy > wy && fy < wy + wh && log.borrow().len() > before {
+                    in_window.insert((x, y));
+                }
+            }
+        }
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        let reached = log.borrow().clone();
+        for index in 0..5 {
+            assert!(has(&reached, "lab-controls", index), "{w}x{h}: control {index} unreachable: {reached:?}");
+        }
+        assert!(in_window.is_empty(), "{w}x{h}: a target inside the film's window at {in_window:?}");
+        // What is drawn: nothing in the window, the ground around it.
+        let mut buffer = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+        window.request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, w as usize);
+        });
+        let at = |fx: f32, fy: f32| buffer[(fy * h as f32) as usize * w as usize + (fx * w as f32) as usize];
+        assert_eq!(at(wx + ww / 2.0, wy + wh / 2.0).alpha, 0, "{w}x{h}: the window is drawn over");
+        assert_eq!(at(wx + 0.01, wy + 0.01).alpha, 0, "{w}x{h}: the window's corner is drawn over");
+        assert_eq!(at(0.01, 0.5).alpha, 255, "{w}x{h}: the ground left of the window is not opaque");
+        assert_eq!(at(0.5, 0.97).alpha, 255, "{w}x{h}: the ground under the window is not opaque");
+    }
+    // Full screen: the screen draws nothing at all.
+    ui.set_lab_fullscreen(true);
+    let (w, h) = (1920u32, 1080u32);
+    window.set_size(slint::PhysicalSize::new(w, h));
+    ui.window().set_size(slint::PhysicalSize::new(w, h));
+    let mut buffer = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, w as usize);
+    });
+    assert!(buffer.iter().all(|pixel| pixel.alpha == 0), "full screen draws over the film");
+}

@@ -918,7 +918,8 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
         }
         if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLOUT) != 0 || s.sink.has_pending() {
             let (width, height) = s.panel;
-            let into = crate::video::Rect { x: 0, y: 0, width, height };
+            // The whole panel, or the window a screen gave the film.
+            let into = video_area(width, height);
             let state = &mut *s;
             state.sink.pump(&kms, crtc, &state.video, into);
             VIDEO.store(state.sink.showing() || state.sink.has_pending(), std::sync::atomic::Ordering::Relaxed);
@@ -1189,6 +1190,66 @@ pub fn video_arrived() -> Option<std::time::Instant> {
 /// The interface is still drawn underneath it — the film is a window of this
 /// process, not another application — but the plane sits above the primary, so
 /// while this is true the panel is showing the film and not the catalogue.
+/// Where on the panel a film is fitted, as fractions of the panel (x, y,
+/// width, height); `None`, the whole panel -- every film and channel until
+/// a screen asks for a window. Fractions, not pixels: the same window on a
+/// 1024x768 and a 3840x2160 panel. Read by the presentation thread at each
+/// pump, so a frame imported after a change goes to the new place.
+static VIDEO_AREA: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
+
+pub fn set_video_area(area: Option<[f32; 4]>) {
+    *VIDEO_AREA.lock().unwrap_or_else(|e| e.into_inner()) = area;
+}
+
+/// The panel rectangle a film is fitted into, for a panel `width` x `height`.
+pub fn video_area(width: u32, height: u32) -> crate::video::Rect {
+    let area = *VIDEO_AREA.lock().unwrap_or_else(|e| e.into_inner());
+    area_in(area, width, height)
+}
+
+fn area_in(area: Option<[f32; 4]>, width: u32, height: u32) -> crate::video::Rect {
+    let Some([x, y, w, h]) = area else {
+        return crate::video::Rect { x: 0, y: 0, width, height };
+    };
+    let clamp = |v: f32| v.clamp(0.0, 1.0);
+    let (x, y) = (clamp(x), clamp(y));
+    let (w, h) = (clamp(w).min(1.0 - x), clamp(h).min(1.0 - y));
+    crate::video::Rect {
+        x: (x * width as f32).round() as i32,
+        y: (y * height as f32).round() as i32,
+        // Even, and never empty: the scaler takes no zero-sized window.
+        width: (((w * width as f32).round() as u32) & !1).max(2),
+        height: (((h * height as f32).round() as u32) & !1).max(2),
+    }
+}
+
+#[cfg(test)]
+mod video_area_tests {
+    use super::area_in;
+    use crate::video::Rect;
+
+    #[test]
+    fn no_area_is_the_whole_panel() {
+        assert_eq!(area_in(None, 2560, 1440), Rect { x: 0, y: 0, width: 2560, height: 1440 });
+    }
+
+    #[test]
+    fn a_window_is_the_same_fraction_of_any_panel() {
+        let window = Some([0.05, 0.16, 0.60, 0.60]);
+        assert_eq!(area_in(window, 1920, 1080), Rect { x: 96, y: 173, width: 1152, height: 648 });
+        assert_eq!(area_in(window, 3840, 2160), Rect { x: 192, y: 346, width: 2304, height: 1296 });
+        assert_eq!(area_in(window, 1024, 768), Rect { x: 51, y: 123, width: 614, height: 460 });
+        assert_eq!(area_in(window, 1366, 768), Rect { x: 68, y: 123, width: 820, height: 460 });
+    }
+
+    #[test]
+    fn a_window_never_leaves_the_panel() {
+        let r = area_in(Some([0.9, 0.9, 0.5, 0.5]), 1280, 720);
+        assert!(r.x as u32 + r.width <= 1280 && r.y as u32 + r.height <= 720, "{r:?}");
+        assert_eq!(area_in(Some([-1.0, 0.0, 0.0, 2.0]), 1280, 720).width, 2);
+    }
+}
+
 pub fn video_showing() -> bool {
     VIDEO.load(std::sync::atomic::Ordering::Relaxed)
 }

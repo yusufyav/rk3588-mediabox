@@ -375,6 +375,9 @@ struct App {
     here: Option<Playing>,
     /// Live television, while its screen is open (`screens::live`).
     live: Option<screens::live::Live>,
+    /// YuTube's native host, experimental, while its screen is open
+    /// (`screens::yutube_lab`).
+    yutube_lab: Option<screens::yutube_lab::Lab>,
     /// What live television keeps between sessions.
     live_kept: LiveKept,
     /// When the channels and the guide were last asked for.
@@ -481,6 +484,19 @@ impl App {
             self.act_on_live(action);
             return;
         }
+        // YuTube's native host reads its keys the same way, before the
+        // routing table; Home, Power and the volume stay the box's.
+        if self.route() == Route::YutubeLab
+            && self.yutube_lab.is_some()
+            && self.sheet.is_none()
+            && !matches!(
+                action,
+                InputAction::Home | InputAction::Power | InputAction::VolumeUp | InputAction::VolumeDown | InputAction::Mute
+            )
+        {
+            self.act_on_yutube_lab(action);
+            return;
+        }
         let intent = actions::intent_for(self.route(), self.modal(), action);
 
         // A film is watched, not operated: the controls are down until somebody
@@ -507,6 +523,9 @@ impl App {
             // film that went on playing, and every key after it went to a
             // home screen nobody could see.
             Intent::GoHome => {
+                if self.yutube_lab.is_some() {
+                    self.leave_yutube_lab();
+                }
                 if self.live.is_some() {
                     self.leave_live();
                 } else if self.here.is_some() {
@@ -540,6 +559,7 @@ impl App {
                 Route::Wifi => self.act_on_wifi(intent),
                 Route::Bluetooth => self.act_on_bluetooth(intent),
                 Route::Live => {}
+                Route::YutubeLab => {}
             },
         }
     }
@@ -649,6 +669,13 @@ impl App {
             return;
         }
         match self.route() {
+            // YuTube's native host, on a box that names its player
+            // (`screens::yutube_lab::ENV`): Y on the home screen.
+            Route::Home if (c == 'y' || c == 'Y') && std::env::var_os(screens::yutube_lab::ENV).is_some() => {
+                self.open_yutube_lab();
+            }
+            // F is the full screen, as in a browser's player.
+            Route::YutubeLab if c == 'f' || c == 'F' => self.yutube_lab_effect(|lab| lab.activate(3)),
             Route::Search => {
                 if self.search.typed(c) == screens::search::Press::Edited {
                     self.suggest_soon();
@@ -1458,6 +1485,12 @@ impl App {
             Zone::EditorPad => self.settings.point_editor(EditorTarget::Pad(row, col)),
             Zone::EditorConfirm => self.settings.point_editor(EditorTarget::Confirm(index)),
             Zone::DiagnosticsGroups => self.diagnostics.point(index),
+            Zone::LabControls => match self.yutube_lab.as_mut() {
+                Some(lab) if !lab.fullscreen && index < screens::yutube_lab::CONTROLS.len() => {
+                    pointer::Aim::set(&mut lab.focus, index, true)
+                }
+                _ => pointer::Aim::Refused,
+            },
             Zone::FramePlaces => self.catalog_point(screens::CatalogTarget::Place(index)),
             Zone::FrameSearch => self.catalog_point(screens::CatalogTarget::SearchBox),
             Zone::Shelves => self.catalog_point(screens::CatalogTarget::Shelf(row, col)),
@@ -4120,6 +4153,91 @@ impl App {
         }
     }
 
+    // ------------------------------------------------- YuTube's native host
+
+    /// Open YuTube's native host: the player named in
+    /// `screens::yutube_lab::ENV` starts, its frames go to the video plane
+    /// fitted into the screen's window, and the screen is Slint over it.
+    fn open_yutube_lab(&mut self) {
+        let Some(command) = std::env::var(screens::yutube_lab::ENV).ok().filter(|c| !c.trim().is_empty()) else {
+            return;
+        };
+        if self.yutube_lab.is_some() || self.here.is_some() || self.live.is_some() {
+            return;
+        }
+        // The status lines repaint the screen from the reader thread.
+        let changed = || {
+            let _ = slint::invoke_from_event_loop(|| {
+                with_app(|app| {
+                    if app.route() == Route::YutubeLab {
+                        app.paint();
+                    }
+                })
+            });
+        };
+        match screens::yutube_lab::Lab::open(&command, changed) {
+            Ok(lab) => {
+                platform::set_video_area(lab.area());
+                eprintln!("mediabox-tv.yutube-lab opened: {command}");
+                self.yutube_lab = Some(lab);
+                self.open(Route::YutubeLab);
+            }
+            Err(error) => eprintln!("mediabox-tv.yutube-lab the player did not start: {error}"),
+        }
+    }
+
+    /// Leave it: the player is told to quit (its STOP takes the film off the
+    /// plane) and the film goes back to the whole panel for whatever plays
+    /// next.
+    fn leave_yutube_lab(&mut self) {
+        if let Some(lab) = self.yutube_lab.take() {
+            lab.close();
+        }
+        // The film goes off with the player's STOP, a moment later: not a
+        // film to adopt meanwhile (`watch_the_film`).
+        self.left_film = Some(Instant::now());
+        platform::set_video_area(None);
+        if self.route() == Route::YutubeLab {
+            self.back();
+        } else {
+            self.paint();
+        }
+    }
+
+    fn act_on_yutube_lab(&mut self, action: InputAction) {
+        self.yutube_lab_effect(|lab| lab.key(action));
+    }
+
+    fn yutube_lab_effect(&mut self, what: impl FnOnce(&mut screens::yutube_lab::Lab) -> screens::yutube_lab::Effect) {
+        use screens::yutube_lab::Effect;
+        let Some(lab) = self.yutube_lab.as_mut() else { return };
+        match what(lab) {
+            Effect::Nothing => {}
+            Effect::Paint => {
+                platform::set_video_area(lab.area());
+                self.paint();
+            }
+            Effect::Leave => self.leave_yutube_lab(),
+        }
+    }
+
+    fn paint_yutube_lab(&mut self, window: &MediaBoxWindow) {
+        use screens::yutube_lab as lab;
+        let Some(open) = self.yutube_lab.as_ref() else { return };
+        let status = open.status();
+        let [x, y, w, h] = lab::WINDOW;
+        window.set_lab_fullscreen(open.fullscreen);
+        window.set_lab_focus(open.focus as i32);
+        window.set_lab_state(lab::state_text(&status).into());
+        window.set_lab_clock(lab::clock(&status).into());
+        window.set_lab_x(x);
+        window.set_lab_y(y);
+        window.set_lab_w(w);
+        window.set_lab_h(h);
+        let controls: Vec<slint::SharedString> = lab::CONTROLS.iter().map(|c| (*c).into()).collect();
+        window.set_lab_controls(slint::ModelRc::new(slint::VecModel::from(controls)));
+    }
+
     fn controls_open(&self) -> bool {
         self.here
             .as_ref()
@@ -4416,6 +4534,11 @@ impl App {
         if self.here.is_none() {
             let just_left = self.left_film.is_some_and(|at| at.elapsed() < LEFT_FILM_QUIET);
             if self.handing_over || just_left || !platform::video_showing() {
+                return;
+            }
+            // YuTube's native host started the film on the plane and is its
+            // controls: nothing to adopt.
+            if self.yutube_lab.is_some() {
                 return;
             }
             // Pictures on the plane under Canlı TV: a channel the control plane
@@ -7360,6 +7483,7 @@ impl App {
             Route::Wifi => self.paint_wifi(&window),
             Route::Bluetooth => self.paint_bluetooth(&window),
             Route::Live => {}
+            Route::YutubeLab => self.paint_yutube_lab(&window),
         }
     }
 
@@ -9262,6 +9386,7 @@ impl App {
             space_down: false,
             here: None,
             live: None,
+            yutube_lab: None,
             live_kept: files.live_kept,
             live_asked: None,
             live_setup_asked: None,

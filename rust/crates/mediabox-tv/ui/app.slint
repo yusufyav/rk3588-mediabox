@@ -27,6 +27,7 @@ import { Account } from "account.slint";
 import { WifiScreen, BluetoothScreen, WifiRow } from "wireless.slint";
 import { Diagnostics } from "diagnostics.slint";
 import { LiveTv, LiveCard, LiveMenuRow, LiveKeypadRow, LiveGuideCell, LiveGuideRow, LiveTime, LivePanelRow, LiveMonitorRow } from "live.slint";
+import { YutubeLab } from "yutube_lab.slint";
 import { AccountChip } from "chrome.slint";
 import { PointerHub, PointerPan, PointerArrow } from "pointer.slint";
 export { AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace }
@@ -98,7 +99,7 @@ export component MediaBoxWindow inherits Window {
     // desktop to look at a layout. It is the design's own size for that reason.
     preferred-width: 1920px;
     preferred-height: 1080px;
-    background: screen == "film" || screen == "live" ? #00000000 : Theme.bg;
+    background: screen == "film" || screen == "live" || screen == "yutube-lab" ? #00000000 : Theme.bg;
     default-font-size: Metrics.root-font;
     // Installed on the appliance from Debian's own archive rather than carried
     // in this repository: Slint reads the system's fonts, and a typeface is not
@@ -347,6 +348,16 @@ export component MediaBoxWindow inherits Window {
 
     // ---- live television (screens/live.rs)
     in property <string> live-message;
+    // YuTube's native host, experimental (src/screens/yutube_lab.rs).
+    in property <bool> lab-fullscreen;
+    in property <int> lab-focus;
+    in property <string> lab-state;
+    in property <string> lab-clock;
+    in property <[string]> lab-controls;
+    in property <float> lab-x;
+    in property <float> lab-y;
+    in property <float> lab-w;
+    in property <float> lab-h;
     in property <bool> live-dark;
     in property <[LiveMonitorRow]> live-monitor-rows;
     in property <bool> live-banner-shown;
@@ -925,7 +936,7 @@ export component MediaBoxWindow inherits Window {
         // clock in the corner, in the settings language.
         // The catalogue carries the reference's own chrome instead: its
         // places down the left and its search box across the top.
-        if screen != "boot" && screen != "film" && screen != "live" && screen != "detail" && screen != "media"
+        if screen != "boot" && screen != "film" && screen != "live" && screen != "yutube-lab" && screen != "detail" && screen != "media"
             && screen != "discover" && screen != "search" && screen != "library"
             && screen != "settings" && screen != "diagnostics" && screen != "media-settings"
             // The radios' lists sit in the settings' own frame; only the
@@ -1042,6 +1053,19 @@ export component MediaBoxWindow inherits Window {
             picture-caption-y: root.np-picture-caption-y;
             picture-caption-w: root.np-picture-caption-w;
             picture-caption-h: root.np-picture-caption-h;
+        }
+        if screen == "yutube-lab": YutubeLab {
+            width: 100%;
+            height: 100%;
+            fullscreen: root.lab-fullscreen;
+            focused: root.lab-focus;
+            state: root.lab-state;
+            clock: root.lab-clock;
+            controls: root.lab-controls;
+            wx: root.lab-x;
+            wy: root.lab-y;
+            ww: root.lab-w;
+            wh: root.lab-h;
         }
         if screen == "live": LiveTv {
             width: 100%;

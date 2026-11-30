@@ -22,6 +22,7 @@ pub mod search;
 pub mod settings;
 pub mod shelves;
 pub mod wireless;
+pub mod yutube_lab;
 
 /// The clock a timed question counts by -- a trial's countdown and the
 /// guard before its answer is taken. The product reads the monotonic clock;
