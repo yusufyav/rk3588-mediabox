@@ -56,6 +56,14 @@ pub struct SessionConfig {
     /// How long one `sendmsg` may block (SO_SNDTIMEO): an interface that has
     /// stopped reading must not hang the player's streaming thread.
     pub send_timeout: Duration,
+    /// How long frames still held are kept after the interface closed its
+    /// end before they go back to the decoder. A closed socket is not proof
+    /// that the panel stopped scanning them out: the interface's DRM file
+    /// can outlive its process (mediabox-tv-ui keeps it in systemd's fd store
+    /// across a restart), and its framebuffers with it until the next
+    /// instance or the kernel takes them off. Bounded, so a player that goes
+    /// on is not left without buffers for good.
+    pub gone_grace: Duration,
 }
 
 impl Default for SessionConfig {
@@ -65,6 +73,7 @@ impl Default for SessionConfig {
             full_wait: Duration::from_millis(40),
             stop_wait: Duration::from_millis(500),
             send_timeout: Duration::from_millis(200),
+            gone_grace: Duration::from_millis(1000),
         }
     }
 }
@@ -181,7 +190,8 @@ impl<T: Send + 'static> Session<T> {
             released: Condvar::new(),
         });
         let theirs = Arc::clone(&shared);
-        std::thread::Builder::new().name("mbv1-release".into()).spawn(move || read_releases(reader, theirs))?;
+        let grace = config.gone_grace;
+        std::thread::Builder::new().name("mbv1-release".into()).spawn(move || read_releases(reader, theirs, grace))?;
         Ok(Self { stream, shared, config })
     }
 
@@ -298,6 +308,33 @@ impl<T: Send + 'static> Session<T> {
         state.held.len()
     }
 
+    /// A seek or a flush: end the current generation and take its frames off
+    /// the interface (`STOP`), without waiting for them to come back -- the
+    /// caller is the application thread in a seek. Frames of the ended
+    /// generation still being submitted are refused (`Submit::Stale`); the
+    /// ones the interface had waiting for their vblank are given back by its
+    /// STOP and never shown. The next stream calls `begin`.
+    ///
+    /// The wire has no message that drops waiting frames but keeps the last
+    /// one up, so the panel shows the veil (black) until the first frame
+    /// after the seek; a FLUSH kind is proposed in the Phase 04 report.
+    pub fn interrupt(&self) {
+        let mut state = self.shared.lock();
+        state.generation = 0;
+        if state.gone || state.closed || state.stopped {
+            return;
+        }
+        state.stats.stops += 1;
+        match transport::send(self.stream.as_fd(), wire::control(Kind::Stop).as_bytes(), &[]) {
+            Ok(()) => state.stopped = true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                state.gone = true;
+                self.shared.released.notify_all();
+            }
+        }
+    }
+
     /// From here on nothing is sent; frames already sent stay held until
     /// released.
     pub fn close(&self) {
@@ -351,7 +388,7 @@ impl<T: Send + 'static> Drop for Session<T> {
 /// The release reader: one per connection, alive until the interface closes
 /// its end. Gives each held buffer back on its RELEASE, and all of them when
 /// the interface goes.
-fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>) {
+fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>, grace: Duration) {
     let mut reply = [0u8; REPLY];
     loop {
         if reader.read_exact(&mut reply).is_err() {
@@ -371,11 +408,19 @@ fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>) {
             Err(_) => state.stats.bad_replies += 1,
         }
     }
+    // Gone: nothing more is sent, and whoever waits for a release is told.
     let mut state = shared.lock();
     state.gone = true;
+    shared.released.notify_all();
+    if state.held.is_empty() {
+        return;
+    }
+    drop(state);
+    // Held a while longer (`SessionConfig::gone_grace`): the socket closing
+    // is not the panel letting go of them.
+    std::thread::sleep(grace);
+    let mut state = shared.lock();
     state.stats.dropped_with_interface += state.held.len() as u64;
-    // Gone, the interface has closed its side: nothing of this player is
-    // scanned out any more.
     state.held.clear();
     shared.released.notify_all();
 }

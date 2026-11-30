@@ -35,6 +35,7 @@ fn config() -> SessionConfig {
         full_wait: Duration::from_millis(30),
         stop_wait: Duration::from_millis(300),
         send_timeout: Duration::from_millis(100),
+        gone_grace: Duration::from_millis(80),
     }
 }
 
@@ -235,7 +236,9 @@ fn the_interface_going_gives_everything_back_and_ends_the_session() {
     }
     drop(interface);
     settle(|| session.is_gone());
-    assert_eq!(back.load(Ordering::SeqCst), 3);
+    // Not at once: the socket closing is not the panel letting go.
+    assert_eq!(back.load(Ordering::SeqCst), 0);
+    settle(|| back.load(Ordering::SeqCst) == 3);
     assert_eq!(session.stats().dropped_with_interface, 3);
     let Submit::Gone(_) = session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap() else { panic!() };
     assert_eq!(session.stop(), 0);
@@ -313,4 +316,55 @@ fn a_stop_then_the_session_dropped_says_stop_once() {
     // Only the end of the stream follows: no second STOP.
     let mut bytes = [0u8; TIMED];
     assert!(matches!(recv(interface.stream.as_fd(), &mut bytes).unwrap(), Received::Closed));
+}
+
+#[test]
+fn frames_held_when_the_interface_goes_are_kept_for_the_grace_then_given_back() {
+    let (session, interface, back) = pair();
+    let fd = memfd("f", 4096);
+    let generation = session.begin();
+    session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap();
+    let gone_at = Instant::now();
+    drop(interface);
+    settle(|| session.is_gone());
+    // Nothing more is sent at once...
+    assert!(matches!(session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap(), Submit::Gone(_)));
+    assert_eq!(back.load(Ordering::SeqCst), 1, "only the refused one is back");
+    settle(|| back.load(Ordering::SeqCst) == 2);
+    // ...but the held frame went back only after the grace.
+    assert!(gone_at.elapsed() >= Duration::from_millis(75));
+}
+
+#[test]
+fn an_interrupt_ends_the_generation_says_stop_and_does_not_wait() {
+    let (session, interface, back) = pair();
+    let fd = memfd("f", 4096);
+    let before = session.begin();
+    for _ in 0..2 {
+        session.submit(before, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap();
+        interface.read();
+    }
+    let started = Instant::now();
+    session.interrupt();
+    assert!(started.elapsed() < Duration::from_millis(20), "it waited");
+    assert_eq!(interface.read().0, Message::Stop);
+    // A frame of the stream before the seek, still on its way: never sent.
+    let Submit::Stale(_) = session.submit(before, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap() else { panic!() };
+    // The interface gives the two back for its STOP; the session keeps them
+    // until then.
+    assert_eq!(session.held(), 2);
+    interface.release(1);
+    interface.release(2);
+    settle(|| session.held() == 0);
+    // The stream after the seek goes.
+    let after = session.begin();
+    let Submit::Sent(3) = session.submit(after, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap() else { panic!() };
+    assert!(matches!(interface.read().0, Message::Frame(_)));
+    // A second interrupt with no frame since says STOP once only.
+    session.interrupt();
+    assert_eq!(interface.read().0, Message::Stop);
+    session.interrupt();
+    interface.stream.set_nonblocking(true).unwrap();
+    let mut bytes = [0u8; TIMED];
+    assert!(matches!(recv(interface.stream.as_fd(), &mut bytes).unwrap(), Received::Nothing));
 }
