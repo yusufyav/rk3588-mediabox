@@ -424,3 +424,66 @@ fn a_pipeline_run_again_on_the_same_interface_is_a_new_session_each_time() {
     assert_eq!(seen.iter().filter(|s| **s == Seen::Stop).count(), 3);
     interface.shut();
 }
+
+#[test]
+fn a_seek_takes_the_frames_before_it_off_and_only_frames_after_it_follow() {
+    init();
+    let interface = Interface::start("seek", true);
+    let pipeline = gst::Pipeline::new();
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "NV12")
+        .field("width", W as i32)
+        .field("height", H as i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .field("colorimetry", "bt709")
+        .build();
+    // A seekable source: the seek reaches it as seek-data, after the flush.
+    let seeked = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&seeked);
+    let src = gst_app::AppSrc::builder()
+        .caps(&caps)
+        .format(gst::Format::Time)
+        .stream_type(gst_app::AppStreamType::Seekable)
+        .callbacks(gst_app::AppSrcCallbacks::builder().seek_data(move |_, _| {
+            told.store(true, Ordering::SeqCst);
+            true
+        }).build())
+        .build();
+    let sink = gst::ElementFactory::make("mediaboxmbv1sink")
+        .property("socket", interface.path.to_str().unwrap())
+        .property("sync", false)
+        .build()
+        .unwrap();
+    pipeline.add_many([src.upcast_ref(), &sink]).unwrap();
+    src.link(&sink).unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    for n in 0..5 {
+        src.push_buffer(dmabuf_frame(n)).unwrap();
+    }
+    interface.wait_for(|seen| seen.iter().filter(|s| matches!(s, Seen::Frame(..))).count() >= 5);
+    let before = interface.frames().len();
+
+    pipeline.seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::from_seconds(30)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !seeked.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the seek never reached the source");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for n in 1800..1805 {
+        src.push_buffer(dmabuf_frame(n)).unwrap();
+    }
+    interface.wait_for(|seen| seen.iter().filter(|s| matches!(s, Seen::Frame(..))).count() >= before + 5);
+
+    let seen = interface.seen();
+    let stop = seen.iter().position(|s| *s == Seen::Stop).expect("the seek said STOP");
+    let frames_before_stop = seen[..stop].iter().filter(|s| matches!(s, Seen::Frame(..))).count();
+    let after: Vec<&Seen> = seen[stop + 1..].iter().collect();
+    // Every frame sent before the seek came before its STOP; after it, the
+    // curve again (the interface forgot it with the STOP) and the new frames.
+    assert_eq!(frames_before_stop, before);
+    assert!(matches!(after[0], Seen::Hdr(_)), "{after:?}");
+    assert!(after.iter().filter(|s| matches!(s, Seen::Frame(..))).count() >= 5);
+    assert_eq!(sink.property::<gst::Structure>("mbv1-stats").get::<u64>("flushes").unwrap(), 1);
+    pipeline.set_state(gst::State::Null).unwrap();
+    interface.shut();
+}

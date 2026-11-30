@@ -93,6 +93,8 @@ struct State {
     said_not_dmabuf: bool,
     said_full: bool,
     last_try: Option<Instant>,
+    /// FLUSH_STARTs seen (seeks).
+    flushes: u64,
     counters: Counters,
     trace: Option<Trace>,
 }
@@ -174,6 +176,7 @@ impl Imp {
             .field("no-interface", c.no_interface)
             .field("reconnects", c.reconnects)
             .field("lost", c.lost)
+            .field("flushes", state.flushes)
             .field("held", session.held as u64)
             .field("released", session.released)
             .field("unknown-releases", session.unknown_releases)
@@ -444,6 +447,40 @@ impl BaseSinkImpl for Imp {
             let _ = trace.0.flush();
         }
         Ok(())
+    }
+
+    /// A seek or a flush: the frames sent for the stream before it must not
+    /// be shown after it. FLUSH_START ends the session's generation and takes
+    /// the waiting frames off the interface (`Session::interrupt`, no wait --
+    /// this is the seeking thread); a frame of the old stream still in
+    /// `show_frame` is then refused as stale. FLUSH_STOP opens the next
+    /// generation, on the streaming thread, before the first buffer after it.
+    fn event(&self, event: gst::Event) -> bool {
+        match event.view() {
+            gst::EventView::FlushStart(_) => {
+                let session = {
+                    let mut state = lock(&self.state);
+                    state.flushes += 1;
+                    // The interface forgets the curve with its STOP.
+                    state.hdr_sent = None;
+                    if let Some(trace) = state.trace.as_mut() {
+                        trace.event('F', 0, None, None);
+                    }
+                    state.session.clone()
+                };
+                if let Some(session) = session {
+                    session.interrupt();
+                }
+            }
+            gst::EventView::FlushStop(_) => {
+                let mut state = lock(&self.state);
+                if let Some(session) = state.session.clone() {
+                    state.generation = Some(session.begin());
+                }
+            }
+            _ => {}
+        }
+        self.parent_event(event)
     }
 
     fn set_caps(&self, caps: &gst::Caps) -> Result<(), gst::LoggableError> {
