@@ -1,0 +1,43 @@
+# mediaboxmbv1sink: a GStreamer video sink that puts a decoder's dma-buf
+# frames on the MediaBox interface's video plane over MBV1, as mpv's
+# vo_mediabox and live television's player do. Rust in place of a C sink
+# (apps/yutube/gst/gstyutubeplane.c); opt-in and experimental: nothing in the
+# product loads it yet.
+#
+# Its own workspace, for the reason mediabox-live has one: GStreamer's
+# binding tree must never be able to move a lockfile entry under
+# mediaboxd-rs.
+[workspace]
+
+[package]
+name = "mediabox-gst-mbv1"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "gstmediaboxmbv1"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# v1_24: what the appliance's GStreamer (Debian trixie 1.26.2, and the
+# 1.26.11 runtime) has, and nothing newer is called.
+gst = { package = "gstreamer", version = "0.25", features = ["v1_24"] }
+gst-base = { package = "gstreamer-base", version = "0.25", features = ["v1_24"] }
+gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_24"] }
+gst-allocators = { package = "gstreamer-allocators", version = "0.25", features = ["v1_24"] }
+mediabox-mbv1 = { path = "../mediabox-mbv1" }
+libc = "0.2.189"
+
+[dev-dependencies]
+gst-app = { package = "gstreamer-app", version = "0.25", features = ["v1_24"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# gstreamer-rs catches a panic in an element and posts it as the element's
+# error; with "abort" it would take the whole player down.
+panic = "unwind"
+strip = true

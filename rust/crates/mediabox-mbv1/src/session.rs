@@ -122,6 +122,8 @@ struct State<T> {
     generation: u64,
     last_generation: u64,
     next_id: u64,
+    /// A STOP went and no frame since: the picture is already off.
+    stopped: bool,
     stats: SessionStats,
 }
 
@@ -173,6 +175,7 @@ impl<T: Send + 'static> Session<T> {
                 generation: 0,
                 last_generation: 0,
                 next_id: 1,
+                stopped: false,
                 stats: SessionStats::default(),
             }),
             released: Condvar::new(),
@@ -248,6 +251,7 @@ impl<T: Send + 'static> Session<T> {
             }
         }
         state.next_id += 1;
+        state.stopped = false;
         state.stats.sent += 1;
         state.held.push(Held { id: frame.id, _buffer: buffer });
         Ok(Submit::Sent(frame.id))
@@ -288,6 +292,7 @@ impl<T: Send + 'static> Session<T> {
             }
             return state.held.len();
         }
+        state.stopped = true;
         let deadline = Instant::now() + self.config.stop_wait;
         let state = self.shared.wait_until(state, deadline, |state| state.held.is_empty());
         state.held.len()
@@ -324,18 +329,18 @@ impl<T: Send + 'static> Session<T> {
 }
 
 impl<T: Send + 'static> Drop for Session<T> {
-    /// `STOP` unless the interface has gone, then close the writing side.
+    /// `STOP` unless the interface has gone or a `stop` said it already, then close the writing side.
     /// Held frames stay with the release reader (module notes, CR-10); it
     /// ends when the interface closes the connection, as it does on reading
     /// the end of this side.
     fn drop(&mut self) {
-        let gone = {
+        let said = {
             let mut state = self.shared.lock();
             state.closed = true;
             state.generation = 0;
-            state.gone
+            state.gone || state.stopped
         };
-        if !gone {
+        if !said {
             let _ = transport::send(self.stream.as_fd(), wire::control(Kind::Stop).as_bytes(), &[]);
             let _ = self.drain(self.config.stop_wait);
         }

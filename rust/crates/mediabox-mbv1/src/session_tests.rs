@@ -299,3 +299,18 @@ fn a_frame_with_no_descriptors_or_too_many_is_refused() {
     assert!(session.submit(generation, frame(), &five, Buffer(back.clone())).is_err());
     assert_eq!(session.stats().sent, 0);
 }
+
+#[test]
+fn a_stop_then_the_session_dropped_says_stop_once() {
+    let (session, interface, _back) = pair();
+    let stopper = std::thread::spawn(move || {
+        assert_eq!(interface.read().0, Message::Stop);
+        interface
+    });
+    session.stop();
+    let interface = stopper.join().unwrap();
+    drop(session);
+    // Only the end of the stream follows: no second STOP.
+    let mut bytes = [0u8; TIMED];
+    assert!(matches!(recv(interface.stream.as_fd(), &mut bytes).unwrap(), Received::Closed));
+}
