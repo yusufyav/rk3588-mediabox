@@ -205,6 +205,14 @@ struct StageState {
     /// with the film frame due then, or alone -- so the interface never
     /// commits and never waits on a CRTC the film keeps busy.
     ui_next: Option<(control::plane::Handle, control::framebuffer::Handle, u64)>,
+    /// Where the layout put the film when the interface drew `ui_next`, and
+    /// when it drew the frame on the panel: the film is placed by the
+    /// interface frame it goes up with (`film_area`), so the picture and
+    /// what is drawn around it move at the same vblank. And since when the
+    /// layout has been ahead of both with no frame drawn for it.
+    ui_next_area: Option<crate::video::Area>,
+    ui_area: Option<crate::video::Area>,
+    layout_ahead: Option<std::time::Instant>,
     /// The number of the interface's last frame handed over, and of the last
     /// one whose flip has been read.
     ui_seq: u64,
@@ -565,6 +573,16 @@ fn commit_on_stage(
     if ui.is_none() && staged.is_none() {
         return Ok(false);
     }
+    // A film frame scrolled wholly out of view, the plane already off: the
+    // request then names no CRTC, and a commit asking for a flip event
+    // with no CRTC in it is refused (EINVAL; measured on the Plus, every
+    // frame of a film scrolled away was lost). The CRTC's ACTIVE, as it
+    // is, brings it in: no modeset, and the flip event comes.
+    if ui.is_none() && matches!(staged, Some(crate::video::Staged::Film(_) | crate::video::Staged::Restage(_))) && s.sink.staged_hidden() {
+        if let Some(active) = find_property(kms, crtc, "ACTIVE") {
+            request.add_property(crtc, active, Value::Boolean(true));
+        }
+    }
     let flags = control::AtomicCommitFlags::NONBLOCK | control::AtomicCommitFlags::PAGE_FLIP_EVENT;
     let committed = kms.atomic_commit(flags, request);
     let mut film = None;
@@ -870,6 +888,11 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
             if !idle && s.ui_next.is_some() {
                 timeout = timeout.min(ui_wait(&s, UI_MARGIN));
             }
+            // A layout no interface frame has been drawn for is taken alone
+            // when that frame is late (`film_area`).
+            if let Some(since) = s.layout_ahead {
+                timeout = timeout.min(LAYOUT_WAIT.saturating_sub(since.elapsed()).max(Duration::from_millis(1)));
+            }
             // A flip overdue is looked for on the planes (`recover_flip`).
             if let Some(inflight) = s.inflight {
                 let period = Duration::from_nanos(s.period_ns.max(1));
@@ -916,12 +939,15 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
         if pollfds[1].revents & libc::POLLIN != 0 {
             read_display_events(&kms, crtc, &mut s);
         }
+        // Where the film goes this pass: the whole panel, or the place a
+        // screen gave it, as the interface frame it goes up with was drawn
+        // for (`film_area`) -- a frame already up is placed again too.
+        let (width, height) = s.panel;
+        let area = film_area(&mut s, video_area(width, height));
+        s.sink.set_area(area);
         if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLOUT) != 0 || s.sink.has_pending() {
-            let (width, height) = s.panel;
-            // The whole panel, or the window a screen gave the film.
-            let into = video_area(width, height);
             let state = &mut *s;
-            state.sink.pump(&kms, crtc, &state.video, into);
+            state.sink.pump(&kms, crtc, &state.video, area);
             VIDEO.store(state.sink.showing() || state.sink.has_pending(), std::sync::atomic::Ordering::Relaxed);
             VISIBLE.store(state.sink.picture_visible(), std::sync::atomic::Ordering::Relaxed);
             *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()) = state.sink.last_arrival();
@@ -936,11 +962,13 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
         }
         ask_vblank_on_stage(&kms, crtc, &mut s);
         if !s.waiting_for_flip && s.ui_on_panel && !s.hold {
-            let film = s.sink.has_pending() || s.sink.wants_veil();
+            let film = s.sink.has_pending() || s.sink.wants_veil() || s.sink.needs_restage();
             let ui = s.ui_next.is_some() && (film || ui_wait(&s, UI_MARGIN).is_zero());
             if film || ui {
                 let frame = if ui { s.ui_next.take() } else { None };
                 match commit_on_stage(&kms, crtc, &mut s, frame) {
+                    // The interface frame went up: the film's place is now its.
+                    Ok(_) if frame.is_some() => s.ui_area = s.ui_next_area.take().or(s.ui_area),
                     Ok(_) => {}
                     Err(CommitError::Busy) => {
                         // A commit of ours the kernel still holds, its flip
@@ -1185,71 +1213,134 @@ pub fn video_arrived() -> Option<std::time::Instant> {
     *ARRIVED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where the interface's layout puts the film, in fractions of the window
+/// (x, y, width, height), and the part of the window it may be seen in.
+///
+/// The coordinate contract (Directive 05, 9.2): a screen measures its video
+/// element in Slint's logical pixels; divided by the window's logical size
+/// that is a fraction, which is the same fraction of the panel's physical
+/// pixels -- the CRTC's coordinates -- whatever the display scale (the
+/// window is the whole panel at an integer scale, `tv-lays-out-at-integer-
+/// scale`). No 1080p, 1440p or 2160p is assumed anywhere on the way.
+/// `area` may reach past the window (a picture scrolled partly out of
+/// view); `clip`, None for the whole window, is the viewport it is cut to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct VideoSurface {
+    pub area: [f32; 4],
+    pub clip: Option<[f32; 4]>,
+}
+
+/// `None`: the whole panel, every film and channel until a screen gives the
+/// film a place. Read by the presentation thread at every pass, so a commit
+/// puts the film where the layout is at that moment.
+static VIDEO_SURFACE: std::sync::Mutex<Option<VideoSurface>> = std::sync::Mutex::new(None);
+
+/// How long the film waits for the interface's frame of a new layout before
+/// it is placed by the layout alone: a little over two vblanks at 60 Hz.
+const LAYOUT_WAIT: Duration = Duration::from_millis(40);
+
+/// Where the film goes in this pass's commit: where the layout put it when
+/// the interface drew the frame that goes up with it (`ui_next`), or the
+/// frame already on the panel -- so both move at one vblank. Measured on
+/// the Plus at 144 Hz before this, the film placed by the layout as read:
+/// 73 of 513 restages of a paused film went with the interface's frame,
+/// the rest a vblank ahead of it. A layout no frame is drawn for is taken
+/// as it is after `LAYOUT_WAIT`.
+fn film_area(s: &mut StageState, latest: crate::video::Area) -> crate::video::Area {
+    let drawn = s.ui_next_area.or(s.ui_area).unwrap_or(latest);
+    if drawn == latest {
+        s.layout_ahead = None;
+        return drawn;
+    }
+    let since = *s.layout_ahead.get_or_insert_with(std::time::Instant::now);
+    if since.elapsed() >= LAYOUT_WAIT {
+        s.layout_ahead = None;
+        return latest;
+    }
+    drawn
+}
+
+/// Set by the interface before it draws the frame of that layout: the
+/// handing over of that frame wakes the presenter, whose commit then carries
+/// the interface's frame and the film's new place together, one vblank
+/// (`video::Sink::stage_restage`). No wake of its own here: one would let
+/// the picture move a vblank before what is drawn around it.
+pub fn set_video_surface(surface: Option<VideoSurface>) {
+    let mut now = VIDEO_SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    if *now != surface {
+        // The frame trace's `L`: when the layout moved the film, for the
+        // latency to its commit (`G` or `c`) and flip (`V`).
+        crate::video::trace::event('L', 0, 0);
+        *now = surface;
+    }
+}
+
+/// Where the film goes on a panel `width` x `height`.
+pub fn video_area(width: u32, height: u32) -> crate::video::Area {
+    let surface = *VIDEO_SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    surface_in(surface, width, height)
+}
+
+fn surface_in(surface: Option<VideoSurface>, width: u32, height: u32) -> crate::video::Area {
+    use crate::video::{Area, Rect};
+    let Some(surface) = surface else {
+        return Area::panel(width, height);
+    };
+    let px = |v: f32, of: u32| (f64::from(v) * f64::from(of)).round();
+    let rect = |[x, y, w, h]: [f32; 4]| {
+        let x0 = px(x, width) as i64;
+        let y0 = px(y, height) as i64;
+        // Even, and never empty: the scaler takes no zero-sized window.
+        let w = ((px(x + w.max(0.0), width) as i64 - x0).max(2) as u32) & !1;
+        let h = ((px(y + h.max(0.0), height) as i64 - y0).max(2) as u32) & !1;
+        Rect { x: x0.clamp(-(1 << 20), 1 << 20) as i32, y: y0.clamp(-(1 << 20), 1 << 20) as i32, width: w.min(1 << 20), height: h.min(1 << 20) }
+    };
+    let whole = Rect { x: 0, y: 0, width, height };
+    let clip = surface.clip.map(rect).and_then(|c| c.intersect(&whole)).unwrap_or(whole);
+    Area { into: rect(surface.area), clip, panel: (width, height) }
+}
+
+#[cfg(test)]
+mod video_area_tests {
+    use super::{surface_in, VideoSurface};
+    use crate::video::{Area, Rect};
+
+    fn window(area: [f32; 4]) -> Option<VideoSurface> {
+        Some(VideoSurface { area, clip: None })
+    }
+
+    #[test]
+    fn no_surface_is_the_whole_panel() {
+        assert_eq!(surface_in(None, 2560, 1440), Area::panel(2560, 1440));
+    }
+
+    #[test]
+    fn a_window_is_the_same_fraction_of_any_panel() {
+        let w = window([0.05, 0.16, 0.60, 0.60]);
+        assert_eq!(surface_in(w, 1920, 1080).into, Rect { x: 96, y: 173, width: 1152, height: 648 });
+        assert_eq!(surface_in(w, 3840, 2160).into, Rect { x: 192, y: 346, width: 2304, height: 1296 });
+        assert_eq!(surface_in(w, 1024, 768).into, Rect { x: 51, y: 123, width: 614, height: 460 });
+        assert_eq!(surface_in(w, 1366, 768).into, Rect { x: 68, y: 123, width: 820, height: 460 });
+        assert_eq!(surface_in(w, 1280, 720).clip, Rect { x: 0, y: 0, width: 1280, height: 720 });
+    }
+
+    #[test]
+    fn a_surface_may_reach_past_the_panel_and_is_clipped_to_it() {
+        let a = surface_in(window([0.9, 0.9, 0.5, 0.5]), 1280, 720);
+        assert_eq!(a.into, Rect { x: 1152, y: 648, width: 640, height: 360 });
+        assert_eq!(a.clip, Rect { x: 0, y: 0, width: 1280, height: 720 });
+        let a = surface_in(Some(VideoSurface { area: [0.1, -0.2, 0.5, 0.5], clip: Some([0.0, 0.1, 1.0, 0.9]) }), 1920, 1080);
+        assert_eq!(a.into.y, -216);
+        assert_eq!(a.clip, Rect { x: 0, y: 108, width: 1920, height: 972 });
+        assert_eq!(surface_in(window([-1.0, 0.0, 0.0, 2.0]), 1280, 720).into.width, 2);
+    }
+}
+
 /// Whether a film is on the video plane at this moment.
 ///
 /// The interface is still drawn underneath it — the film is a window of this
 /// process, not another application — but the plane sits above the primary, so
 /// while this is true the panel is showing the film and not the catalogue.
-/// Where on the panel a film is fitted, as fractions of the panel (x, y,
-/// width, height); `None`, the whole panel -- every film and channel until
-/// a screen asks for a window. Fractions, not pixels: the same window on a
-/// 1024x768 and a 3840x2160 panel. Read by the presentation thread at each
-/// pump, so a frame imported after a change goes to the new place.
-static VIDEO_AREA: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
-
-pub fn set_video_area(area: Option<[f32; 4]>) {
-    *VIDEO_AREA.lock().unwrap_or_else(|e| e.into_inner()) = area;
-}
-
-/// The panel rectangle a film is fitted into, for a panel `width` x `height`.
-pub fn video_area(width: u32, height: u32) -> crate::video::Rect {
-    let area = *VIDEO_AREA.lock().unwrap_or_else(|e| e.into_inner());
-    area_in(area, width, height)
-}
-
-fn area_in(area: Option<[f32; 4]>, width: u32, height: u32) -> crate::video::Rect {
-    let Some([x, y, w, h]) = area else {
-        return crate::video::Rect { x: 0, y: 0, width, height };
-    };
-    let clamp = |v: f32| v.clamp(0.0, 1.0);
-    let (x, y) = (clamp(x), clamp(y));
-    let (w, h) = (clamp(w).min(1.0 - x), clamp(h).min(1.0 - y));
-    crate::video::Rect {
-        x: (x * width as f32).round() as i32,
-        y: (y * height as f32).round() as i32,
-        // Even, and never empty: the scaler takes no zero-sized window.
-        width: (((w * width as f32).round() as u32) & !1).max(2),
-        height: (((h * height as f32).round() as u32) & !1).max(2),
-    }
-}
-
-#[cfg(test)]
-mod video_area_tests {
-    use super::area_in;
-    use crate::video::Rect;
-
-    #[test]
-    fn no_area_is_the_whole_panel() {
-        assert_eq!(area_in(None, 2560, 1440), Rect { x: 0, y: 0, width: 2560, height: 1440 });
-    }
-
-    #[test]
-    fn a_window_is_the_same_fraction_of_any_panel() {
-        let window = Some([0.05, 0.16, 0.60, 0.60]);
-        assert_eq!(area_in(window, 1920, 1080), Rect { x: 96, y: 173, width: 1152, height: 648 });
-        assert_eq!(area_in(window, 3840, 2160), Rect { x: 192, y: 346, width: 2304, height: 1296 });
-        assert_eq!(area_in(window, 1024, 768), Rect { x: 51, y: 123, width: 614, height: 460 });
-        assert_eq!(area_in(window, 1366, 768), Rect { x: 68, y: 123, width: 820, height: 460 });
-    }
-
-    #[test]
-    fn a_window_never_leaves_the_panel() {
-        let r = area_in(Some([0.9, 0.9, 0.5, 0.5]), 1280, 720);
-        assert!(r.x as u32 + r.width <= 1280 && r.y as u32 + r.height <= 720, "{r:?}");
-        assert_eq!(area_in(Some([-1.0, 0.0, 0.0, 2.0]), 1280, 720).width, 2);
-    }
-}
-
 pub fn video_showing() -> bool {
     VIDEO.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1672,6 +1763,9 @@ impl SplitDisplay {
                     (width.into(), height.into())
                 },
                 ui_on_panel: false,
+                ui_next_area: None,
+                ui_area: None,
+                layout_ahead: None,
                 released: false,
                 subtitle_seen: 0,
                 hdr_seen: None,
@@ -2127,6 +2221,10 @@ impl SplitDisplay {
                 s.ui_seq += 1;
                 let seq = s.ui_seq;
                 s.ui_next = Some((plane, frame.framebuffer, seq));
+                // Drawn on this thread after the layout was read for it
+                // (`set_video_surface`, before rendering): of this layout.
+                let (width, height) = s.panel;
+                s.ui_next_area = Some(video_area(width, height));
                 seq
             };
             // The presenter puts it up, with the film's frame of its vblank.
@@ -4823,4 +4921,10 @@ mod wire_tests {
         let period = period_of(&wire) as f64;
         assert!((period / 20e6 - 1.0 - 11.4e-6).abs() < 1e-6, "{period}");
     }
+}
+
+/// `surface_in` for the interface's own tests (src/hit.rs).
+#[cfg(test)]
+pub fn surface_in_for_tests(surface: Option<VideoSurface>, width: u32, height: u32) -> crate::video::Area {
+    surface_in(surface, width, height)
 }

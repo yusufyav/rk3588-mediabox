@@ -428,6 +428,11 @@ pub enum Staged {
     Film(usize),
     /// The veil, on `planes[index]`.
     Veil(usize),
+    /// The frame already on the panel, on `planes[index]`, placed again:
+    /// the layout moved while no new frame came (paused, ended, between
+    /// frames). The same framebuffer, new rectangles; the player is not
+    /// asked for anything.
+    Restage(usize),
 }
 
 /// A black UHD NV12 frame in a buffer of the display's own, for the veil.
@@ -510,6 +515,110 @@ pub struct Rect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Rect {
+    /// The part of `self` inside `other`; None when they do not meet.
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let x0 = i64::from(self.x).max(i64::from(other.x));
+        let y0 = i64::from(self.y).max(i64::from(other.y));
+        let x1 = (i64::from(self.x) + i64::from(self.width)).min(i64::from(other.x) + i64::from(other.width));
+        let y1 = (i64::from(self.y) + i64::from(self.height)).min(i64::from(other.y) + i64::from(other.height));
+        (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+    }
+}
+
+/// Where the interface's layout puts the film this moment, in the panel's
+/// own pixels (CRTC coordinates): the box the film is fitted into (`into`,
+/// which may reach past the panel or be scrolled partly out of view) and
+/// the part of the panel it may be seen in (`clip`: the viewport, never
+/// larger than the panel). Read at every commit, so the plane follows the
+/// layout without the player being asked for anything (Directive 05, 9.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Area {
+    pub into: Rect,
+    pub clip: Rect,
+    /// The panel's own size, the CRTC's mode.
+    pub panel: (u32, u32),
+}
+
+impl Area {
+    /// The whole panel: every film and channel until a screen gives the
+    /// film a place of its own.
+    pub fn panel(width: u32, height: u32) -> Self {
+        let whole = Rect { x: 0, y: 0, width, height };
+        Area { into: whole, clip: whole, panel: (width, height) }
+    }
+}
+
+/// What the plane is given for one frame: the part of the frame to read
+/// (SRC_*, whole pixels) and where it goes (CRTC_*). Only the part of the
+/// picture inside the clip is ever handed to the scaler, so a film half out
+/// of view is cropped at its source, not drawn off the panel's edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Placement {
+    pub src: [u32; 4],
+    pub dst: Rect,
+}
+
+/// The placement of a `width` x `height` frame shown at the aspect
+/// `display` in `area`; None when no part of it is in view.
+///
+/// The picture is fitted into `area.into` (`fit`), then cut to
+/// `area.clip`; the source rectangle is cut by the same fractions, rounded
+/// to even pixels (4:2:0 and 4:2:2 chroma: a crop on an odd line or column
+/// would shift the colour against the light), never empty.
+pub fn place(display: (u32, u32), width: u32, height: u32, area: Area) -> Option<Placement> {
+    let full = fit_size(display, width, height, area.into);
+    let seen = full.intersect(&area.clip)?;
+    if seen == full {
+        return Some(Placement { src: [0, 0, width, height], dst: full });
+    }
+    // A panel offset into the picture → the same fraction of the frame.
+    let to_frame = |offset: i64, picture: u32, frame: u32| -> u32 {
+        ((offset as f64) * f64::from(frame) / f64::from(picture)).round() as u32
+    };
+    let (left, top) = (i64::from(seen.x - full.x), i64::from(seen.y - full.y));
+    let x0 = to_frame(left, full.width, width) & !1;
+    let y0 = to_frame(top, full.height, height) & !1;
+    let x1 = to_frame(left + i64::from(seen.width), full.width, width).min(width);
+    let y1 = to_frame(top + i64::from(seen.height), full.height, height).min(height);
+    let w = (x1.saturating_sub(x0) & !1).max(2).min(width - x0);
+    let h = (y1.saturating_sub(y0) & !1).max(2).min(height - y0);
+    Some(Placement { src: [x0, y0, w, h], dst: seen })
+}
+
+/// Whether the display controller takes `placement` of this frame on
+/// `plane`, asked with `TEST_ONLY` -- only for a placement cut by the
+/// viewport: a whole frame fitted on the panel is what every film is, and
+/// costs no ioctl. Err with the placement when it is refused.
+///
+/// Measured on the Plus (VOP2, Esmart window, 2026-11-30): a picture
+/// scrolled under the page's edge until a few lines are left is refused
+/// with EINVAL, and every frame of the film was then lost -- 113 vblanks
+/// in a row. A strip that small is hidden instead; the film goes on.
+fn hardware_takes<D: ControlDevice>(
+    device: &D,
+    crtc: control::crtc::Handle,
+    plane: &VideoPlane,
+    imported: &Imported<D>,
+    info: &FrameInfo,
+    placement: Option<Placement>,
+) -> Result<Option<Placement>, Placement> {
+    let Some(p) = placement else { return Ok(None) };
+    if p.src == [0, 0, info.width, info.height] {
+        return Ok(Some(p));
+    }
+    let mut test = control::atomic::AtomicModeReq::new();
+    if !plane.stage(&mut test, crtc, imported, info, p) {
+        return Ok(Some(p));
+    }
+    match device.atomic_commit(control::AtomicCommitFlags::TEST_ONLY, test) {
+        // Only the plane's own refusal: anything else (busy) is not about
+        // the placement, and the real commit says what it says.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ERANGE)) => Err(p),
+        _ => Ok(Some(p)),
+    }
 }
 
 /// The plane, once it has been found.
@@ -758,15 +867,16 @@ impl VideoPlane {
         crtc: control::crtc::Handle,
         imported: &Imported<D>,
         frame: &FrameInfo,
-        dst: Rect,
+        placement: Placement,
     ) -> bool {
         use control::property::Value;
         let Some(props) = self.props else { return false };
+        let dst = placement.dst;
         request.add_property(self.plane, props.fb, Value::Framebuffer(Some(imported.framebuffer)));
         request.add_property(self.plane, props.crtc, Value::CRTC(Some(crtc)));
-        let src = [0, 0, u64::from(frame.width) << 16, u64::from(frame.height) << 16];
-        for (handle, value) in props.src.iter().zip(src) {
-            request.add_property(self.plane, *handle, Value::UnsignedRange(value));
+        // 16.16 fixed point; the part of the frame in view (`place`).
+        for (handle, value) in props.src.iter().zip(placement.src) {
+            request.add_property(self.plane, *handle, Value::UnsignedRange(u64::from(value) << 16));
         }
         request.add_property(self.plane, props.dst[0], Value::SignedRange(dst.x.into()));
         request.add_property(self.plane, props.dst[1], Value::SignedRange(dst.y.into()));
@@ -1377,8 +1487,9 @@ struct Pending<D: ControlDevice> {
     arrived_ns: u64,
     imported: Imported<D>,
     info: FrameInfo,
-    dst: Rect,
-    panel: (u32, u32),
+    /// The aspect the decoder asked for (`fit`); where the frame goes is
+    /// decided when it is committed, from the layout of that moment.
+    display: (u32, u32),
 }
 
 /// The film on the panel: the socket, the plane it settled on, and the frames
@@ -1469,6 +1580,27 @@ pub struct Sink<D: ControlDevice + Clone> {
     restaged_once: bool,
     /// Reads a plane's properties back (`read_plane`; a test's own in tests).
     plane_reader: fn(&D, &VideoPlane) -> Option<PlaneReadout>,
+    /// Where the layout puts the film now (`set_area`), and where the frame
+    /// last committed went: None while it is wholly out of view.
+    area: Area,
+    on_plane: Option<Placement>,
+    /// What the layout asked for the frame last committed (`on_plane` is
+    /// what the plane was given: None for a sliver it will not show), and
+    /// what the commit being made carries.
+    asked: Option<Placement>,
+    staged_placement: Option<Placement>,
+    /// Cut placements the display controller refused (`hardware_takes`):
+    /// how many frames went hidden for it, and the shapes said once.
+    slivers_hidden: u64,
+    sliver_logged: std::collections::HashSet<(u32, u32)>,
+    /// The frame last committed, as `place` needs it: for a restage.
+    shown_frame: Option<(FrameInfo, (u32, u32))>,
+    /// An area the plane refused once: not asked again until it changes.
+    restage_refused: Option<Area>,
+    /// How many times the frame on the panel was placed again, and how
+    /// many layout changes came (`geometry_stats`).
+    restages: u64,
+    area_changes: u64,
 }
 
 /// Whether the film's picture is seen, by the plane's own state after a
@@ -1523,6 +1655,16 @@ impl<D: ControlDevice + Clone> Sink<D> {
             verify_armed: false,
             restaged_once: false,
             plane_reader: read_plane::<D>,
+            area: Area::panel(3840, 2160),
+            on_plane: None,
+            asked: None,
+            staged_placement: None,
+            slivers_hidden: 0,
+            sliver_logged: std::collections::HashSet::new(),
+            shown_frame: None,
+            restage_refused: None,
+            restages: 0,
+            area_changes: 0,
         })
     }
 
@@ -1685,7 +1827,130 @@ impl<D: ControlDevice + Clone> Sink<D> {
         {
             return Some(Staged::Veil(index));
         }
-        self.stage(device, crtc, planes, request).map(Staged::Film)
+        if let Some(index) = self.stage(device, crtc, planes, request) {
+            return Some(Staged::Film(index));
+        }
+        self.stage_restage(device, crtc, planes, request).map(Staged::Restage)
+    }
+
+    /// Where the layout puts the film from now on. Frames still waiting go
+    /// there when they are committed; the frame already on the panel is
+    /// placed again at the next commit if no newer one comes first
+    /// (`needs_restage`).
+    pub fn set_area(&mut self, area: Area) {
+        if area != self.area {
+            self.area = area;
+            self.area_changes += 1;
+        }
+    }
+
+    fn placement_of(&self, info: &FrameInfo, display: (u32, u32)) -> Option<Placement> {
+        place(display, info.width, info.height, self.area)
+    }
+
+    /// The frame on the panel is not where the layout now puts it, and no
+    /// newer frame is due to be committed in its place.
+    pub fn needs_restage(&self) -> bool {
+        let Some((info, display)) = &self.shown_frame else { return false };
+        self.on
+            && self.chosen.is_some()
+            && !self.shown.is_empty()
+            && self.restage_refused != Some(self.area)
+            && self.due_now().is_none()
+            && self.placement_of(info, *display) != self.asked
+    }
+
+    /// Adds the frame on the panel, placed where the layout puts it now, to
+    /// `request`: the same framebuffer, new SRC and CRTC rectangles -- in
+    /// the commit that carries the interface's own frame of this layout
+    /// when there is one, so the picture and what is drawn around it move
+    /// at the same vblank. Nothing is asked of the decoder.
+    fn stage_restage(&mut self, device: &D, crtc: control::crtc::Handle, planes: &[VideoPlane], request: &mut control::atomic::AtomicModeReq) -> Option<usize> {
+        if !self.needs_restage() {
+            return None;
+        }
+        let index = self.chosen?;
+        let (info, display) = self.shown_frame?;
+        let placement = self.placement_of(&info, display);
+        let (_, imported) = self.shown.back()?;
+        let placement = match hardware_takes(device, crtc, &planes[index], imported, &info, placement) {
+            Ok(placement) => placement,
+            Err(refused) => {
+                self.sliver_refused(refused);
+                None
+            }
+        };
+        self.staged_placement = placement;
+        let (_, imported) = self.shown.back()?;
+        // Back in view after the plane was off: every property again, as
+        // at the start of a presentation.
+        if self.restage && placement.is_some() {
+            planes[index].applied.set(None);
+            planes[index].sunk.set(false);
+        }
+        match placement {
+            Some(placement) => {
+                if !planes[index].stage(request, crtc, imported, &info, placement) {
+                    return None;
+                }
+            }
+            None => planes[index].stage_off(request),
+        }
+        Some(index)
+    }
+
+    /// The restage's commit was made, or refused.
+    fn restaged(&mut self, planes: &[VideoPlane], index: usize, made: Result<(), &str>) {
+        let Some((info, display)) = self.shown_frame else { return };
+        let placement = self.staged_placement.take();
+        match made {
+            Ok(()) => {
+                self.restages += 1;
+                self.asked = self.placement_of(&info, display);
+                self.restage_refused = None;
+                if placement.is_some() {
+                    planes[index].staged(info.colour);
+                    if std::mem::take(&mut self.restage) {
+                        self.verify_armed = true;
+                    }
+                } else {
+                    self.restage = true;
+                }
+                self.on_plane = placement;
+                let picture = placement.map(|p| p.dst);
+                if self.picture.map(|(p, _)| p) != picture {
+                    self.picture = picture.map(|p| (p, self.area.panel));
+                    self.subtitle_changes += 1;
+                }
+                let dst = placement.map_or(Rect { x: 0, y: 0, width: 0, height: 0 }, |p| p.dst);
+                trace::event('G', self.shown.back().map_or(0, |(id, _)| *id), u64::from(dst.width) << 32 | u64::from(dst.height));
+                mediabox_core::timeline!("restage", "pid={} dst={}x{}+{}+{}", self.server.peer(), dst.width, dst.height, dst.x, dst.y);
+            }
+            Err(error) => {
+                eprintln!("mediabox-tv.video the plane refused the film's new place {:?}: {error}", self.area);
+                self.restage_refused = Some(self.area);
+            }
+        }
+    }
+
+    /// The commit being made carries the film frame with the plane off
+    /// (wholly out of view).
+    pub fn staged_hidden(&self) -> bool {
+        self.chosen.is_some() && self.staged_placement.is_none()
+    }
+
+    /// A cut placement the display controller refused, in a restage.
+    fn sliver_refused(&mut self, refused: Placement) {
+        self.slivers_hidden += 1;
+        if self.sliver_logged.insert((refused.src[3], refused.dst.height)) {
+            eprintln!("mediabox-tv.video the display controller will not show {refused:?}: hidden while it is that small");
+        }
+    }
+
+    /// Layout changes seen, and how many of them placed the frame on the
+    /// panel again without a new frame.
+    pub fn geometry_stats(&self) -> (u64, u64) {
+        (self.area_changes, self.restages)
     }
 
     /// The commit carrying `staged` was made (`Ok`) or refused. The film's
@@ -1703,6 +1968,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
             }
             (Staged::Veil(_), Err(error)) => {
                 self.veil_refused(error);
+                None
+            }
+            (Staged::Restage(index), made) => {
+                self.restaged(planes, index, made);
                 None
             }
         }
@@ -1789,16 +2058,18 @@ impl<D: ControlDevice + Clone> Sink<D> {
 
     /// Reads whatever is waiting and puts it on the panel.
     ///
-    /// `into` is the whole area the film may use, in the panel's own pixels;
-    /// the frame is fitted inside it at the aspect the decoder asked for and
-    /// the display controller's own scaler does the rest.
+    /// `area` is where the layout puts the film now (`Area`), in the panel's
+    /// own pixels; each frame is fitted into it at the aspect the decoder
+    /// asked for when it is committed, and the display controller's own
+    /// scaler does the rest.
     pub fn pump(
         &mut self,
         device: &D,
         crtc: control::crtc::Handle,
         planes: &[VideoPlane],
-        into: Rect,
+        area: Area,
     ) {
+        self.set_area(area);
         for message in self.server.pump() {
             match message {
                 Incoming::Hdr(hdr) => self.hdr = Some(hdr),
@@ -1819,7 +2090,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
                     due_ns,
                 } => {
                     self.no_picture = false;
-                    self.present(device, crtc, planes, &frame, display, into, id, &fds, due_ns);
+                    self.present(device, crtc, planes, &frame, display, id, &fds, due_ns);
                 }
             }
         }
@@ -1833,13 +2104,11 @@ impl<D: ControlDevice + Clone> Sink<D> {
         planes: &[VideoPlane],
         frame: &Frame,
         display: (u32, u32),
-        into: Rect,
         id: u64,
         fds: &[OwnedFd],
         due_ns: Option<u64>,
     ) {
         let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
-        let dst = fit(display, frame, into);
 
         // The framebuffer does not depend on the plane, only on the plane
         // taking the format; which plane the port drives is settled when the
@@ -1860,7 +2129,6 @@ impl<D: ControlDevice + Clone> Sink<D> {
                         colour: frame.colour,
                     };
                     self.arrived = Some(std::time::Instant::now());
-                    let panel = (into.width, into.height);
                     let mut replaced = 0;
                     if due_ns.is_none() {
                         while let Some(old) = self.pending.pop_front() {
@@ -1876,7 +2144,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
                         }
                     }
                     let arrived_ns = monotonic_ns();
-                    self.pending.push_back(Pending { id, due_ns, arrived_ns, imported, info, dst, panel });
+                    self.pending.push_back(Pending { id, due_ns, arrived_ns, imported, info, display });
                     self.settle_snap();
                     // How far ahead of its vblank's commit deadline it came:
                     // the player's margin, as the presenter receives it.
@@ -2216,13 +2484,17 @@ impl<D: ControlDevice + Clone> Sink<D> {
             }
         }
         let pending = self.pending.front()?;
+        // Where it goes: the layout of this commit, not of its arrival.
+        let placement = self.placement_of(&pending.info, pending.display);
+        let (width, height) = (pending.info.width, pending.info.height);
+        let probe = placement.unwrap_or(Placement { src: [0, 0, width, height], dst: fit_size(pending.display, width, height, self.area.clip) });
         if self.chosen.is_none() {
             for (index, plane) in planes.iter().enumerate() {
                 if !plane.accepts(pending.info.fourcc) {
                     continue;
                 }
                 let mut test = control::atomic::AtomicModeReq::new();
-                if !plane.stage(&mut test, crtc, &pending.imported, &pending.info, pending.dst) {
+                if !plane.stage(&mut test, crtc, &pending.imported, &pending.info, probe) {
                     continue;
                 }
                 if let Some(veiled) = self.veiled.filter(|&veiled| veiled != index) {
@@ -2236,10 +2508,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
                         pending.info.fourcc,
                         pending.info.width,
                         pending.info.height,
-                        pending.dst.width,
-                        pending.dst.height,
-                        pending.dst.x,
-                        pending.dst.y
+                        probe.dst.width,
+                        probe.dst.height,
+                        probe.dst.x,
+                        probe.dst.y
                     );
                     self.chosen = Some(index);
                     break;
@@ -2264,8 +2536,27 @@ impl<D: ControlDevice + Clone> Sink<D> {
             planes[index].applied.set(None);
             planes[index].sunk.set(false);
         }
-        if !planes[index].stage(request, crtc, &pending.imported, &pending.info, pending.dst) {
-            return None;
+        let placement = match hardware_takes(device, crtc, &planes[index], &pending.imported, &pending.info, placement) {
+            Ok(placement) => placement,
+            Err(refused) => {
+                self.slivers_hidden += 1;
+                if self.sliver_logged.insert((refused.src[3], refused.dst.height)) {
+                    eprintln!("mediabox-tv.video the display controller will not show {refused:?}: hidden while it is that small");
+                }
+                None
+            }
+        };
+        self.staged_placement = placement;
+        match placement {
+            Some(placement) => {
+                if !planes[index].stage(request, crtc, &pending.imported, &pending.info, placement) {
+                    return None;
+                }
+            }
+            // Wholly out of view (scrolled away), or a sliver the display
+            // controller will not scan (`hardware_takes`): the plane off, the
+            // frame kept as the one on the panel for when it comes back.
+            None => planes[index].stage_off(request),
         }
         // The veil gives way to the film in the film's own commit: one 4K
         // video plane before it and after it (`yuv_4k`).
@@ -2295,11 +2586,21 @@ impl<D: ControlDevice + Clone> Sink<D> {
             );
             crate::monitor::reconfigured();
         }
-        planes[index].staged(pending.info.colour);
-        // A frame that wrote the whole state, or the picture not yet seen:
-        // its flip is checked against the plane (`verify_flip`).
-        if std::mem::take(&mut self.restage) || self.visibility == Visibility::Unverified {
-            self.verify_armed = true;
+        self.asked = self.placement_of(&pending.info, pending.display);
+        let placement = self.staged_placement.take();
+        self.on_plane = placement;
+        self.shown_frame = Some((pending.info, pending.display));
+        if placement.is_some() {
+            planes[index].staged(pending.info.colour);
+            // A frame that wrote the whole state, or the picture not yet
+            // seen: its flip is checked against the plane (`verify_flip`).
+            if std::mem::take(&mut self.restage) || self.visibility == Visibility::Unverified {
+                self.verify_armed = true;
+            }
+        } else {
+            // Out of view, the plane off: when it is back in view its
+            // first commit writes the whole state again.
+            self.restage = true;
         }
         if let Some(veiled) = self.veiled.take() {
             let info = &pending.info;
@@ -2316,8 +2617,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 planes[veiled].sunk.set(false);
             }
         }
-        if !self.on || self.picture.map(|(picture, _)| picture) != Some(pending.dst) {
-            self.picture = Some((pending.dst, pending.panel));
+        let panel = self.area.panel;
+        let picture = placement.map(|p| p.dst);
+        if !self.on || self.picture.map(|(picture, _)| picture) != picture {
+            self.picture = picture.map(|picture| (picture, panel));
             self.subtitle_changes += 1;
         }
         self.on = true;
@@ -2352,7 +2655,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
             );
             crate::monitor::presenter_dropped(crate::monitor::Drop::Other);
             if !self.refused {
-                eprintln!("mediabox-tv.video the frame's commit was refused: {error}");
+                eprintln!(
+                    "mediabox-tv.video the frame's commit was refused: {error} (placed {:?}, area {:?}, restage {}, hidden before {})",
+                    self.staged_placement, self.area, self.restage, self.on_plane.is_none()
+                );
                 self.refused = true;
             }
             self.server.release(pending.id);
@@ -2409,13 +2715,17 @@ impl<D: ControlDevice + Clone> Sink<D> {
             self.server.release(id);
         }
         if self.on {
+            let (changes, restages) = self.geometry_stats();
             eprintln!(
-                "mediabox-tv.video plane released after {} frames",
+                "mediabox-tv.video plane released after {} frames ({changes} layout changes, {restages} restages of the frame on the panel)",
                 self.frames
             );
         }
         self.on = false;
         self.frames = 0;
+        self.shown_frame = None;
+        self.on_plane = None;
+        self.restage_refused = None;
         self.new_presentation();
     }
 }
@@ -2536,11 +2846,16 @@ fn due_index(dues: &[Option<u64>], next: Option<(u64, u64)>) -> Option<usize> {
 /// displayed at 2.39:1 as often as not, and the decoder is the one that knows.
 /// `display` is what mpv calls d_w/d_h; a decoder that does not say falls back
 /// to the stored size.
+#[cfg(test)]
 fn fit(display: (u32, u32), frame: &Frame, into: Rect) -> Rect {
+    fit_size(display, frame.width, frame.height, into)
+}
+
+fn fit_size(display: (u32, u32), frame_width: u32, frame_height: u32, into: Rect) -> Rect {
     let (mut want_w, mut want_h) = display;
     if want_w == 0 || want_h == 0 {
-        want_w = frame.width;
-        want_h = frame.height;
+        want_w = frame_width;
+        want_h = frame_height;
     }
     if want_w == 0 || want_h == 0 || into.width == 0 || into.height == 0 {
         return into;
@@ -2620,6 +2935,9 @@ mod tests {
             /// Every real commit: (object, property) -> value.
             pub commits: Vec<Props>,
             pub refuse_test: bool,
+            /// TEST_ONLY refused for a plane whose SRC_H is below this: VOP2
+            /// and a sliver of a film.
+            pub min_src_h: u64,
             pub fbs: BTreeSet<u32>,
             pub gems: BTreeSet<u32>,
             pub hidden: Vec<u32>,
@@ -2648,7 +2966,8 @@ mod tests {
             fn atomic_commit(&self, flags: control::AtomicCommitFlags, req: control::atomic::AtomicModeReq) -> io::Result<()> {
                 let mut log = self.log.borrow_mut();
                 if flags.contains(control::AtomicCommitFlags::TEST_ONLY) {
-                    return if log.refuse_test { Err(io::Error::from_raw_os_error(libc::EINVAL)) } else { Ok(()) };
+                    let sliver = parse(&req).iter().any(|(&(object, property), &value)| property == object * 100 + 6 && value >> 16 < log.min_src_h);
+                    return if log.refuse_test || sliver { Err(io::Error::from_raw_os_error(libc::EINVAL)) } else { Ok(()) };
                 }
                 let props = parse(&req);
                 for (&(object, property), &value) in &props {
@@ -2796,6 +3115,7 @@ mod tests {
             client: Option<UnixStream>,
             path: PathBuf,
             next_id: u64,
+            area: Area,
         }
 
         impl Rig {
@@ -2815,7 +3135,7 @@ mod tests {
                         log.state.insert((id, id * 100 + property), value);
                     }
                 }
-                Self { sink, kms, planes, client: None, path, next_id: 0 }
+                Self { sink, kms, planes, client: None, path, next_id: 0, area: Area::panel(3840, 2160) }
             }
             pub fn failing_maker(&mut self) {
                 self.sink.veil_maker = failing_veil;
@@ -2824,8 +3144,13 @@ mod tests {
                 control::from_u32(89).unwrap()
             }
             pub fn pump(&mut self) {
-                let into = Rect { x: 0, y: 0, width: 3840, height: 2160 };
-                self.sink.pump(&self.kms, Self::crtc(), &self.planes, into);
+                let area = self.area;
+                self.sink.pump(&self.kms, Self::crtc(), &self.planes, area);
+            }
+            /// The layout moves the film (`platform::video_area`, read every pass).
+            pub fn place(&mut self, area: Area) {
+                self.area = area;
+                self.sink.set_area(area);
             }
             pub fn connect(&mut self) {
                 self.client = Some(UnixStream::connect(&self.path).unwrap());
@@ -2953,6 +3278,166 @@ mod tests {
 
         fn one_plane(name: &str) -> Rig {
             Rig::new(name, vec![plane(73, &[DrmFourcc::Nv12, DrmFourcc::Nv15], true)])
+        }
+
+        /// SRC_* and CRTC_* as the commit wrote them (SRC in whole pixels).
+        fn rects(request: &Props, plane: u32) -> ([u64; 4], [u64; 4]) {
+            let src = [3, 4, SRC_W, 6].map(|p| get(request, plane, p).unwrap_or(u64::MAX) >> 16);
+            let dst = [7, 8, 9, 14].map(|p| get(request, plane, p).unwrap_or(u64::MAX));
+            (src, dst)
+        }
+
+        fn window(x: i32, y: i32, width: u32, height: u32) -> Area {
+            let mut area = Area::panel(3840, 2160);
+            area.into = Rect { x, y, width, height };
+            area
+        }
+
+        /// The player sends one HD frame and stops (paused): the film up.
+        fn paused_hd(name: &str) -> (Rig, u64) {
+            let mut rig = one_plane(name);
+            rig.connect();
+            rig.commit().unwrap();
+            rig.frame(DrmFourcc::Nv12, 1920, 1080, SDR);
+            assert_eq!(rig.commit().unwrap().0, Staged::Film(0));
+            let fb = rig.now(73, FB).unwrap();
+            (rig, fb)
+        }
+
+        /// CR-25: a paused film moves with the layout -- its frame on the
+        /// panel committed again, the same framebuffer, new rectangles --
+        /// and nothing is asked of the player.
+        #[test]
+        fn a_paused_frame_follows_the_layout_without_the_player() {
+            let (mut rig, fb) = paused_hd("place-restage");
+            assert!(!rig.sink.needs_restage(), "where it already is: nothing to do");
+            let mut moved = 0;
+            for step in 0..120u32 {
+                // A mini player dragged and resized across the panel.
+                let (w, h) = (640 + step * 8, 360 + step * 4);
+                rig.place(window(40 + step as i32 * 13, 900 - step as i32 * 5, w & !1, h & !1));
+                assert!(rig.sink.needs_restage(), "step {step}");
+                let (staged, request) = rig.commit().unwrap();
+                assert_eq!(staged, Staged::Restage(0));
+                assert_eq!(get(&request, 73, FB), Some(fb), "the same framebuffer");
+                let (src, dst) = rects(&request, 73);
+                assert_eq!(src, [0, 0, 1920, 1080]);
+                let want = fit_size((1920, 1080), 1920, 1080, rig.area.into);
+                assert_eq!(dst, [want.x as u64, want.y as u64, want.width.into(), want.height.into()]);
+                assert!(!rig.sink.needs_restage());
+                moved += 1;
+            }
+            assert_eq!(moved, 120);
+            assert_eq!(rig.sink.geometry_stats().1, 120);
+            assert_eq!(rig.sink.frames, 1, "one frame from the player, shown 121 times");
+            assert!(rig.kms.log.borrow().fbs.len() <= 2, "no framebuffer made for a move (the veil's and the film's)");
+        }
+
+        /// A newer frame due takes the new place itself: no restage before it.
+        #[test]
+        fn a_new_frame_goes_where_the_layout_is_when_it_is_committed() {
+            let (mut rig, _) = paused_hd("place-moving");
+            rig.frame(DrmFourcc::Nv12, 1920, 1080, SDR);
+            rig.place(window(100, 200, 960, 540));
+            assert!(!rig.sink.needs_restage(), "the waiting frame goes there itself");
+            let (staged, request) = rig.commit().unwrap();
+            assert_eq!(staged, Staged::Film(0));
+            assert_eq!(rects(&request, 73).1, [100, 200, 960, 540]);
+        }
+
+        /// Scrolled half out of view: only the part of the picture in view
+        /// is read and placed; wholly out, the plane goes off and comes back.
+        #[test]
+        fn a_film_scrolled_out_of_view_is_cropped_at_its_source() {
+            let (mut rig, fb) = paused_hd("place-clip");
+            let mut area = window(0, -540, 1920, 1080);
+            area.clip = Rect { x: 0, y: 0, width: 3840, height: 2160 };
+            rig.place(area);
+            let (_, request) = rig.commit().unwrap();
+            let (src, dst) = rects(&request, 73);
+            assert_eq!(dst, [0, 0, 1920, 540]);
+            assert_eq!(src, [0, 540, 1920, 540], "the lower half of the frame");
+            // A viewport below a top bar of 200 px.
+            area.into = Rect { x: 0, y: 100, width: 1920, height: 1080 };
+            area.clip = Rect { x: 0, y: 200, width: 3840, height: 1960 };
+            rig.place(area);
+            let (src, dst) = rects(&rig.commit().unwrap().1, 73);
+            assert_eq!(dst, [0, 200, 1920, 980]);
+            assert_eq!(src, [0, 100, 1920, 980]);
+            // Wholly above the viewport: off, nothing to verify.
+            area.into = Rect { x: 0, y: -2000, width: 1920, height: 1080 };
+            rig.place(area);
+            let (staged, request) = rig.commit().unwrap();
+            assert_eq!(staged, Staged::Restage(0));
+            assert_eq!(get(&request, 73, FB), Some(0));
+            assert_eq!(rig.sink.subtitle().1.map(|(_, p)| p.x), None);
+            // Back in view: the same frame, its whole state written again.
+            rig.place(window(0, 0, 1920, 1080));
+            let (_, request) = rig.commit().unwrap();
+            assert_eq!(get(&request, 73, FB), Some(fb));
+            assert_eq!(get(&request, 73, ENCODING), Some(SDR.encoding));
+        }
+
+        /// A film scrolled under the page's edge to a sliver the display
+        /// controller will not show (measured on the Plus: EINVAL, and every
+        /// frame lost): the sliver is hidden, the frames go on being
+        /// committed, and the film is back when more of it is in view.
+        #[test]
+        fn a_sliver_the_hardware_refuses_is_hidden_and_no_frame_is_lost() {
+            let (mut rig, fb) = paused_hd("place-sliver");
+            rig.kms.log.borrow_mut().min_src_h = 8;
+            let mut area = window(0, 0, 1920, 1080);
+            area.clip = Rect { x: 0, y: 200, width: 3840, height: 1960 };
+            for (y, shown) in [(-500, true), (-870, true), (-878, false), (-879, false), (-860, true)] {
+                area.into.y = y;
+                rig.place(area);
+                let (staged, request) = rig.commit().unwrap();
+                assert_eq!(staged, Staged::Restage(0), "{y}");
+                assert_eq!(get(&request, 73, FB), Some(if shown { fb } else { 0 }), "{y}");
+                assert!(!rig.sink.needs_restage(), "{y}: asked once, not every pass");
+            }
+            // New frames while it is a sliver: committed (the plane off), none
+            // given back unseen for it.
+            area.into.y = -879;
+            rig.place(area);
+            rig.commit();
+            let frames = rig.sink.frames;
+            for _ in 0..5 {
+                rig.frame(DrmFourcc::Nv12, 1920, 1080, SDR);
+                assert_eq!(rig.commit().unwrap().0, Staged::Film(0));
+            }
+            assert_eq!(rig.sink.frames, frames + 5);
+            // -878 and -879 in the walk, -879 again after -860, five frames.
+            assert_eq!(rig.sink.slivers_hidden, 8);
+        }
+
+        /// The plane refusing a place is said once and not asked again until
+        /// the layout changes.
+        #[test]
+        fn a_refused_place_is_not_retried_every_pass() {
+            let (mut rig, _) = paused_hd("place-refused");
+            rig.place(window(10, 10, 64, 36));
+            let mut request = control::atomic::AtomicModeReq::new();
+            let staged = rig.sink.stage_next(&rig.kms, Rig::crtc(), &rig.planes, (3840, 2160), &mut request).unwrap();
+            rig.sink.settle(&rig.planes, staged, Err("Invalid argument"));
+            assert!(!rig.sink.needs_restage());
+            rig.place(window(10, 10, 640, 360));
+            assert!(rig.sink.needs_restage());
+        }
+
+        #[test]
+        fn place_crops_on_even_pixels_and_never_to_nothing() {
+            let panel = Area::panel(1920, 1080);
+            let p = place((1920, 1080), 1920, 1080, panel).unwrap();
+            assert_eq!(p, Placement { src: [0, 0, 1920, 1080], dst: Rect { x: 0, y: 0, width: 1920, height: 1080 } });
+            // 3 px in view at the left edge of a 4:3 picture in a 16:9 box.
+            let mut a = panel;
+            a.into = Rect { x: -837, y: 0, width: 960, height: 540 };
+            let p = place((4, 3), 1440, 1080, a).unwrap();
+            assert!(p.src[0] % 2 == 0 && p.src[2] % 2 == 0 && p.src[2] >= 2, "{p:?}");
+            assert!(p.src[0] + p.src[2] <= 1440);
+            a.into.x = -2000;
+            assert_eq!(place((4, 3), 1440, 1080, a), None);
         }
 
         /// The veil's commit: the plane on, the veil's frame, at UHD, alpha

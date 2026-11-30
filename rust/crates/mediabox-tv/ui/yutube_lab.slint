@@ -4,68 +4,106 @@ import { PointerTarget } from "pointer.slint";
 // YuTube's native host, experimental (src/screens/yutube_lab.rs).
 //
 // Not a design: a test bench that a box shows only when it is asked to
-// (MEDIABOX_TV_YUTUBE_LAB), to prove the shape -- the interface draws the
-// screen, a separate player's film shows through a window in it on the video
-// plane under it. The window is a hole: the ground is drawn as four
-// rectangles around it, never over it. Every size is a fraction of the panel,
-// so the same screen holds on a 1024x768 and a 3840x2160 panel.
+// (MEDIABOX_TV_YUTUBE_LAB). Phase 05 makes it the bench of the dynamic video
+// surface: the film's place is whatever this layout gives the `surface`
+// element -- in the page (scrolled with it, cut by the page's viewport), the
+// page's whole width (theatre), the whole window, or a mini player dragged
+// and resized by the pointer -- and the interface reads that element's
+// laid-out rectangle before every frame it draws (main.rs,
+// `video_surface_of_the_lab`). No coordinate is typed anywhere: there is no
+// slider and no number to enter. The ground is drawn around the surface as
+// four rectangles, never over it.
 export component YutubeLab inherits Rectangle {
-    in property <bool> fullscreen;
+    // 0 page, 1 theatre, 2 whole window, 3 mini player.
+    in property <int> mode;
     in property <int> focused;
     in property <string> state;
     in property <string> clock;
     in property <[string]> controls;
-    // The film's window, fractions of the panel.
-    in property <float> wx;
-    in property <float> wy;
-    in property <float> ww;
-    in property <float> wh;
+    // The film's own aspect (width / height).
+    in property <float> aspect: 16 / 9;
+    // The mini player: its left/top and width, fractions of the window,
+    // moved by dragging it and resized by its corner (or by the bench's
+    // own sweep, `Lab::sweep`).
+    in-out property <float> mini-fx: 0.68;
+    in-out property <float> mini-fy: 0.62;
+    in-out property <float> mini-fw: 0.28;
+    // The page's scroll, as the Flickable has it.
+    in-out property <length> scroll: 0;
+    // Transitions between the modes animate; dragging, resizing and
+    // scrolling follow the pointer at once.
+    in-out property <bool> following;
+    callback mini-open();
+    callback mini-close();
+
+    // The surface as laid out, in the window's logical pixels; and the part
+    // of the window it may be seen in.
+    out property <length> video-x: surface.x;
+    out property <length> video-y: surface.y;
+    out property <length> video-w: surface.width;
+    out property <length> video-h: surface.height;
+    out property <length> clip-y: (mode == 0 || mode == 1) ? page.y : 0;
+    out property <length> clip-h: (mode == 0 || mode == 1) ? page.height : root.height;
 
     property <length> u: min(root.width, root.height * 16 / 9) / 100;
-    property <length> left: root.width * wx;
-    property <length> top: root.height * wy;
-    property <length> right: root.width * (wx + ww);
-    property <length> bottom: root.height * (wy + wh);
+    property <length> bar: root.u * 7;
+    property <duration> move: root.following ? 0ms : 220ms;
 
-    if !root.fullscreen: Rectangle {
-        // The ground, around the window.
-        Rectangle { x: 0; y: 0; width: root.width; height: root.top; background: Theme.bg; }
-        Rectangle { x: 0; y: root.bottom; width: root.width; height: root.height - root.bottom; background: Theme.bg; }
-        Rectangle { x: 0; y: root.top; width: root.left; height: root.bottom - root.top; background: Theme.bg; }
-        Rectangle { x: root.right; y: root.top; width: root.width - root.right; height: root.bottom - root.top; background: Theme.bg; }
-        // The window's edge.
-        Rectangle {
-            x: root.left - 2px; y: root.top - 2px;
-            width: root.right - root.left + 4px; height: root.bottom - root.top + 4px;
-            border-width: 2px; border-color: Theme.line; background: transparent;
+    // Where the page puts the film: its slot, in the page's content, moved
+    // by the page's scroll. Width from the page, height from the aspect.
+    property <length> slot-x: page.x + page.viewport-x + slot.x;
+    property <length> slot-y: page.y + page.viewport-y + slot.y;
+    property <length> mini-w: max(root.u * 22, min(root.width * 0.9, root.width * root.mini-fw));
+    property <length> mini-h: root.mini-w / root.aspect;
+
+    // The ground, around the surface (not over it); none in the whole window.
+    if root.mode != 2: Rectangle {
+        Rectangle { x: 0; y: 0; width: root.width; height: max(0, surface.y); background: Theme.bg; }
+        Rectangle { x: 0; y: surface.y + surface.height; width: root.width; height: max(0, root.height - surface.y - surface.height); background: Theme.bg; }
+        Rectangle { x: 0; y: surface.y; width: max(0, surface.x); height: surface.height; background: Theme.bg; }
+        Rectangle { x: surface.x + surface.width; y: surface.y; width: max(0, root.width - surface.x - surface.width); height: surface.height; background: Theme.bg; }
+    }
+
+    // The page: the film's slot, what is under it, the controls; it scrolls.
+    page := Flickable {
+        x: 0;
+        y: root.bar;
+        width: root.width;
+        height: root.height - root.bar;
+        viewport-height: root.height * 2.2;
+        viewport-y <=> root.scroll;
+        visible: root.mode != 2;
+
+        slot := Rectangle {
+            x: root.mode == 1 ? 0 : root.u * 4;
+            y: root.mode == 1 ? 0 : root.u * 2;
+            width: root.mode == 1 ? root.width : root.width * 0.55;
+            height: self.width / (root.mode == 1 ? 2.4 : root.aspect);
         }
 
         Text {
-            x: root.left; y: root.height * 0.05;
-            text: "YuTube";
-            font-size: root.u * 3.2; font-weight: 700; color: Theme.text;
-        }
-        Text {
-            x: root.left + root.u * 16; y: root.height * 0.05 + root.u * 1.1;
-            text: "deneysel native oynatıcı · MBV1";
-            font-size: root.u * 1.6; color: Theme.muted;
-        }
-        Text {
-            x: root.left; y: root.bottom + root.u * 1.5;
+            x: root.u * 4;
+            y: slot.y + slot.height + root.u * 2;
             text: root.state + "   " + root.clock;
-            font-size: root.u * 1.8; color: Theme.text;
+            font-size: root.u * 1.8;
+            color: Theme.text;
         }
         Text {
-            x: root.left; y: root.bottom + root.u * 4.5;
-            text: "OK seçer · ◀ ▶ 10 sn · Menü tam ekran · Geri çıkar";
-            font-size: root.u * 1.4; color: Theme.dim;
+            x: root.u * 4;
+            y: slot.y + slot.height + root.u * 24;
+            width: root.width * 0.6;
+            wrap: word-wrap;
+            text: "Sayfa kaydırılınca film sayfayla birlikte kayar ve sayfanın görünür alanında kesilir. Mini oynatıcı sürüklenir; sağ alt köşesinden büyütülür.";
+            font-size: root.u * 1.4;
+            color: Theme.dim;
         }
 
-        // The controls, down the right of the window.
+        // The controls in a row under the film; the right of the page is
+        // left empty for the mini player to be dragged over.
         for label[i] in root.controls: Rectangle {
-            x: root.right + root.u * 3;
-            y: root.top + i * root.u * 6.5;
-            width: root.width - root.right - root.u * 6;
+            x: root.u * 4 + i * root.u * 13.4;
+            y: slot.y + slot.height + root.u * 9;
+            width: root.u * 12.8;
             height: root.u * 5.2;
             border-radius: root.u * 1.2;
             background: i == root.focused ? Theme.focus-fill : Theme.bg-card;
@@ -74,7 +112,7 @@ export component YutubeLab inherits Rectangle {
                 vertical-alignment: center;
                 height: parent.height;
                 text: label;
-                font-size: root.u * 1.9;
+                font-size: root.u * 1.3;
                 color: i == root.focused ? Theme.accent-ink : Theme.text;
             }
             PointerTarget {
@@ -82,6 +120,99 @@ export component YutubeLab inherits Rectangle {
                 index: i;
                 radius: root.u * 1.2;
             }
+        }
+    }
+
+    // The film's place. Every rectangle the plane is given is this one's.
+    surface := Rectangle {
+        x: root.mode == 2 ? 0 : root.mode == 3 ? root.width * root.mini-fx : root.slot-x;
+        y: root.mode == 2 ? 0 : root.mode == 3 ? root.height * root.mini-fy : root.slot-y;
+        width: root.mode == 2 ? root.width : root.mode == 3 ? root.mini-w : slot.width;
+        height: root.mode == 2 ? root.height : root.mode == 3 ? root.mini-h : slot.height;
+        animate x, y, width, height { duration: root.move; easing: ease-in-out; }
+
+        // The mini player: dragged by its body, resized by its corner, its
+        // controls drawn over the film and moving with it.
+        if root.mode == 3: Rectangle {
+            drag := TouchArea {
+                property <length> from-x;
+                property <length> from-y;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        self.from-x = self.mouse-x;
+                        self.from-y = self.mouse-y;
+                        root.following = true;
+                    }
+                    if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                        root.following = false;
+                    }
+                }
+                moved => {
+                    root.mini-fx = max(0, min(1 - surface.width / root.width, root.mini-fx + (self.mouse-x - self.from-x) / root.width));
+                    root.mini-fy = max(0, min(1 - surface.height / root.height, root.mini-fy + (self.mouse-y - self.from-y) / root.height));
+                }
+                clicked => { root.mini-open(); }
+            }
+            Rectangle {
+                y: parent.height - root.u * 4.5;
+                height: root.u * 4.5;
+                background: #000000a0;
+                Text {
+                    x: root.u * 1.5;
+                    vertical-alignment: center;
+                    text: root.state + "   " + root.clock;
+                    font-size: root.u * 1.4;
+                    color: #ffffff;
+                }
+            }
+            Rectangle {
+                x: parent.width - root.u * 4;
+                width: root.u * 4;
+                height: root.u * 4;
+                background: #000000a0;
+                Text { horizontal-alignment: center; vertical-alignment: center; text: "×"; font-size: root.u * 2.4; color: #ffffff; }
+                TouchArea { clicked => { root.mini-close(); } }
+            }
+            corner := Rectangle {
+                x: parent.width - root.u * 3;
+                y: parent.height - root.u * 3;
+                width: root.u * 3;
+                height: root.u * 3;
+                background: #ffffff40;
+                TouchArea {
+                    mouse-cursor: nwse-resize;
+                    pointer-event(e) => {
+                        root.following = e.kind == PointerEventKind.down || (root.following && e.kind == PointerEventKind.move);
+                    }
+                    moved => {
+                        root.mini-fw = max(0.12, min(0.9 - root.mini-fx, (surface.width + self.mouse-x - self.pressed-x) / root.width));
+                    }
+                }
+            }
+        }
+    }
+
+    // The bar over the page; the page's viewport starts under it.
+    if root.mode != 2: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.bar;
+        background: Theme.bg;
+        Text {
+            x: root.u * 4;
+            vertical-alignment: center;
+            text: "YuTube";
+            font-size: root.u * 3.2;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        Text {
+            x: root.u * 20;
+            vertical-alignment: center;
+            text: "dinamik video yüzeyi test düzeneği · MBV1";
+            font-size: root.u * 1.6;
+            color: Theme.muted;
         }
     }
 }

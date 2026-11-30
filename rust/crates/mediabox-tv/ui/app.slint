@@ -349,15 +349,28 @@ export component MediaBoxWindow inherits Window {
     // ---- live television (screens/live.rs)
     in property <string> live-message;
     // YuTube's native host, experimental (src/screens/yutube_lab.rs).
-    in property <bool> lab-fullscreen;
+    in property <int> lab-mode;
     in property <int> lab-focus;
     in property <string> lab-state;
     in property <string> lab-clock;
     in property <[string]> lab-controls;
-    in property <float> lab-x;
-    in property <float> lab-y;
-    in property <float> lab-w;
-    in property <float> lab-h;
+    in property <float> lab-aspect: 16 / 9;
+    in-out property <float> lab-mini-fx: 0.68;
+    in-out property <float> lab-mini-fy: 0.62;
+    in-out property <float> lab-mini-fw: 0.28;
+    in-out property <length> lab-scroll;
+    in-out property <bool> lab-following;
+    callback lab-mini-open();
+    callback lab-mini-close();
+    // The film's place as the bench laid it out, read before every frame
+    // (main.rs, `video_surface_of_the_lab`).
+    out property <bool> lab-on: lab.visible;
+    out property <length> lab-video-x: lab.video-x;
+    out property <length> lab-video-y: lab.video-y;
+    out property <length> lab-video-w: lab.video-w;
+    out property <length> lab-video-h: lab.video-h;
+    out property <length> lab-clip-y: lab.clip-y;
+    out property <length> lab-clip-h: lab.clip-h;
     in property <bool> live-dark;
     in property <[LiveMonitorRow]> live-monitor-rows;
     in property <bool> live-banner-shown;
@@ -1054,18 +1067,25 @@ export component MediaBoxWindow inherits Window {
             picture-caption-w: root.np-picture-caption-w;
             picture-caption-h: root.np-picture-caption-h;
         }
-        if screen == "yutube-lab": YutubeLab {
+        // Always laid out (hidden off its screen), so its surface can be
+        // read from the root.
+        lab := YutubeLab {
             width: 100%;
             height: 100%;
-            fullscreen: root.lab-fullscreen;
+            visible: screen == "yutube-lab";
+            mode: root.lab-mode;
             focused: root.lab-focus;
             state: root.lab-state;
             clock: root.lab-clock;
             controls: root.lab-controls;
-            wx: root.lab-x;
-            wy: root.lab-y;
-            ww: root.lab-w;
-            wh: root.lab-h;
+            aspect: root.lab-aspect;
+            mini-fx <=> root.lab-mini-fx;
+            mini-fy <=> root.lab-mini-fy;
+            mini-fw <=> root.lab-mini-fw;
+            scroll <=> root.lab-scroll;
+            following <=> root.lab-following;
+            mini-open => { root.lab-mini-open(); }
+            mini-close => { root.lab-mini-close(); }
         }
         if screen == "live": LiveTv {
             width: 100%;

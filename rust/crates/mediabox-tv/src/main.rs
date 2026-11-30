@@ -378,6 +378,8 @@ struct App {
     /// YuTube's native host, experimental, while its screen is open
     /// (`screens::yutube_lab`).
     yutube_lab: Option<screens::yutube_lab::Lab>,
+    /// The bench's geometry sweep running (`start_lab_sweep`): its timer.
+    lab_sweep: Option<slint::Timer>,
     /// What live television keeps between sessions.
     live_kept: LiveKept,
     /// When the channels and the guide were last asked for.
@@ -674,8 +676,12 @@ impl App {
             Route::Home if (c == 'y' || c == 'Y') && std::env::var_os(screens::yutube_lab::ENV).is_some() => {
                 self.open_yutube_lab();
             }
-            // F is the full screen, as in a browser's player.
-            Route::YutubeLab if c == 'f' || c == 'F' => self.yutube_lab_effect(|lab| lab.activate(3)),
+            // F is the full screen, T the theatre and I the mini player, as in
+            // a browser's YouTube; G runs the bench's geometry sweep.
+            Route::YutubeLab if c == 'f' || c == 'F' => self.yutube_lab_effect(|lab| lab.activate(4)),
+            Route::YutubeLab if c == 't' || c == 'T' => self.yutube_lab_effect(|lab| lab.activate(3)),
+            Route::YutubeLab if c == 'i' || c == 'I' => self.yutube_lab_effect(|lab| lab.activate(5)),
+            Route::YutubeLab if c == 'g' || c == 'G' => self.start_lab_sweep(),
             Route::Search => {
                 if self.search.typed(c) == screens::search::Press::Edited {
                     self.suggest_soon();
@@ -1486,7 +1492,7 @@ impl App {
             Zone::EditorConfirm => self.settings.point_editor(EditorTarget::Confirm(index)),
             Zone::DiagnosticsGroups => self.diagnostics.point(index),
             Zone::LabControls => match self.yutube_lab.as_mut() {
-                Some(lab) if !lab.fullscreen && index < screens::yutube_lab::CONTROLS.len() => {
+                Some(lab) if !lab.fullscreen() && index < screens::yutube_lab::CONTROLS.len() => {
                     pointer::Aim::set(&mut lab.focus, index, true)
                 }
                 _ => pointer::Aim::Refused,
@@ -4177,7 +4183,7 @@ impl App {
         };
         match screens::yutube_lab::Lab::open(&command, changed) {
             Ok(lab) => {
-                platform::set_video_area(lab.area());
+                LAB_SURFACE.store(true, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("mediabox-tv.yutube-lab opened: {command}");
                 self.yutube_lab = Some(lab);
                 self.open(Route::YutubeLab);
@@ -4196,7 +4202,9 @@ impl App {
         // The film goes off with the player's STOP, a moment later: not a
         // film to adopt meanwhile (`watch_the_film`).
         self.left_film = Some(Instant::now());
-        platform::set_video_area(None);
+        self.lab_sweep = None;
+        LAB_SURFACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        platform::set_video_surface(None);
         if self.route() == Route::YutubeLab {
             self.back();
         } else {
@@ -4213,10 +4221,9 @@ impl App {
         let Some(lab) = self.yutube_lab.as_mut() else { return };
         match what(lab) {
             Effect::Nothing => {}
-            Effect::Paint => {
-                platform::set_video_area(lab.area());
-                self.paint();
-            }
+            // Where the film goes follows from the layout this paints
+            // (`video_surface_of_the_lab`): nothing to tell the platform.
+            Effect::Paint => self.paint(),
             Effect::Leave => self.leave_yutube_lab(),
         }
     }
@@ -4225,17 +4232,63 @@ impl App {
         use screens::yutube_lab as lab;
         let Some(open) = self.yutube_lab.as_ref() else { return };
         let status = open.status();
-        let [x, y, w, h] = lab::WINDOW;
-        window.set_lab_fullscreen(open.fullscreen);
+        window.set_lab_mode(open.mode as i32);
         window.set_lab_focus(open.focus as i32);
         window.set_lab_state(lab::state_text(&status).into());
         window.set_lab_clock(lab::clock(&status).into());
-        window.set_lab_x(x);
-        window.set_lab_y(y);
-        window.set_lab_w(w);
-        window.set_lab_h(h);
         let controls: Vec<slint::SharedString> = lab::CONTROLS.iter().map(|c| (*c).into()).collect();
         window.set_lab_controls(slint::ModelRc::new(slint::VecModel::from(controls)));
+    }
+
+    /// The bench's geometry sweep (`screens::yutube_lab::sweep`): one step a
+    /// frame, given to the layout as a pointer or a mode change would be.
+    /// G again stops it.
+    fn start_lab_sweep(&mut self) {
+        use screens::yutube_lab::{sweep, Mode, SweepStep};
+        if self.lab_sweep.take().is_some() || self.yutube_lab.is_none() {
+            return;
+        }
+        eprintln!("mediabox-tv.yutube-lab sweep start");
+        crate::video::trace::event('S', 0, 0);
+        let step = std::cell::Cell::new(0u32);
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(16), move || {
+            let n = step.get();
+            step.set(n + 1);
+            with_app(|app| {
+                let Some(window) = app.window.upgrade() else { return };
+                let Some(lab) = app.yutube_lab.as_mut() else { return };
+                match sweep(n) {
+                    Some(SweepStep::Mini { fx, fy, fw }) => {
+                        lab.mode = Mode::Mini;
+                        window.set_lab_following(true);
+                        window.set_lab_mini_fx(fx);
+                        window.set_lab_mini_fy(fy);
+                        window.set_lab_mini_fw(fw);
+                    }
+                    Some(SweepStep::Scroll(fraction)) => {
+                        lab.mode = Mode::Page;
+                        window.set_lab_following(true);
+                        let height = window.window().size().to_logical(window.window().scale_factor()).height;
+                        window.set_lab_scroll(-fraction * height * 0.9);
+                    }
+                    Some(SweepStep::Mode(mode)) => {
+                        window.set_lab_following(false);
+                        lab.mode = mode;
+                    }
+                    None if n % 60 == 0 || n >= screens::yutube_lab::SWEEP_STEPS => {}
+                    None => return,
+                }
+                if n >= screens::yutube_lab::SWEEP_STEPS {
+                    eprintln!("mediabox-tv.yutube-lab sweep done");
+                    crate::video::trace::event('S', 1, u64::from(n));
+                    window.set_lab_following(false);
+                    app.lab_sweep = None;
+                }
+                app.paint();
+            });
+        });
+        self.lab_sweep = Some(timer);
     }
 
     fn controls_open(&self) -> bool {
@@ -9387,6 +9440,7 @@ impl App {
             here: None,
             live: None,
             yutube_lab: None,
+            lab_sweep: None,
             live_kept: files.live_kept,
             live_asked: None,
             live_setup_asked: None,
@@ -9546,6 +9600,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
+    }
+
+    // YuTube's bench: the film's place is the layout's, read before every
+    // frame drawn -- the frame that is about to show that layout -- so the
+    // plane is given the same rectangle in the commit that carries it
+    // (`video::Sink::stage_restage`).
+    {
+        let handle = window.as_weak();
+        window.window().set_rendering_notifier(move |state, _| {
+            if matches!(state, slint::RenderingState::BeforeRendering)
+                && LAB_SURFACE.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(window) = handle.upgrade()
+            {
+                platform::set_video_surface(video_surface_of_the_lab(&window));
+            }
+        })?;
+        window.on_lab_mini_open(|| {
+            with_app(|app| app.yutube_lab_effect(|lab| lab.activate(5)));
+        });
+        window.on_lab_mini_close(|| with_app(|app| app.leave_yutube_lab()));
     }
 
     spatial::attach(&window);
@@ -10671,6 +10745,34 @@ enum HereCommand {
 /// A caption request is out; the next tick does not ask again until it is
 /// answered.
 static CAPTION_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// YuTube's bench is open: its layout decides where the film goes.
+static LAB_SURFACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bench's surface as laid out, as the platform's contract has it:
+/// fractions of the window's logical size (`platform::VideoSurface`). None
+/// while the bench is not on screen.
+fn video_surface_of_the_lab(window: &MediaBoxWindow) -> Option<platform::VideoSurface> {
+    if !window.get_lab_on() {
+        return None;
+    }
+    let size = window.window().size().to_logical(window.window().scale_factor());
+    surface_fractions(
+        (size.width, size.height),
+        [window.get_lab_video_x(), window.get_lab_video_y(), window.get_lab_video_w(), window.get_lab_video_h()],
+        (window.get_lab_clip_y(), window.get_lab_clip_h()),
+    )
+}
+
+/// Logical pixels of a `window` → the fractions the platform takes.
+fn surface_fractions(window: (f32, f32), video: [f32; 4], clip_y: (f32, f32)) -> Option<platform::VideoSurface> {
+    let (w, h) = window;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let [x, y, vw, vh] = video;
+    Some(platform::VideoSurface { area: [x / w, y / h, vw / w, vh / h], clip: Some([0.0, clip_y.0 / h, 1.0, clip_y.1 / h]) })
+}
 
 /// One stretch of a subtitle line in one style.
 #[derive(Debug, Clone, PartialEq)]

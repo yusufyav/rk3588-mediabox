@@ -3019,14 +3019,15 @@ thread_local! {
     static SHOT_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
-/// YuTube's native host (src/screens/yutube_lab.rs) at every panel size
-/// the directive names: its five controls are drawn, reachable and on the
-/// panel; inside the film's window there is no target and nothing drawn --
-/// the film on the video plane under it shows through -- and outside it
-/// the ground is opaque. The window is the same fraction of every panel
-/// that `platform::set_video_area` gives the plane.
+/// YuTube's dynamic video surface bench (src/screens/yutube_lab.rs) at
+/// every panel size the directive names, in every place the layout gives
+/// the film -- the page, the page scrolled, the theatre, the mini player
+/// in three places: the rectangle read back from the layout
+/// (`video_surface_of_the_lab`, what the plane is given) is exactly the
+/// hole that is drawn, nothing outside it is see-through, no target of the
+/// page is inside it, and the page's controls stay reachable.
 #[test]
-fn the_yutube_lab_window_and_controls_hold_at_every_panel_size() {
+fn the_yutube_lab_surface_is_the_hole_the_layout_draws_at_every_size_and_place() {
     use slint::platform::software_renderer::PremultipliedRgbaColor;
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless { window: window.clone() })).expect("one platform");
@@ -3039,66 +3040,151 @@ fn the_yutube_lab_window_and_controls_hold_at_every_panel_size() {
             pressed.borrow_mut().insert((zone.to_string(), index));
         }
     });
-    let [wx, wy, ww, wh] = crate::screens::yutube_lab::WINDOW;
     ui.set_screen("yutube-lab".into());
-    ui.set_lab_x(wx);
-    ui.set_lab_y(wy);
-    ui.set_lab_w(ww);
-    ui.set_lab_h(wh);
     ui.set_lab_state("Oynatılıyor".into());
     ui.set_lab_clock("0:05 / 1:15".into());
+    // Moves follow at once, as under a pointer (no transition to wait for).
+    ui.set_lab_following(true);
     let controls: Vec<slint::SharedString> = crate::screens::yutube_lab::CONTROLS.iter().map(|c| (*c).into()).collect();
     ui.set_lab_controls(model(controls));
-    for (w, h) in [(1024u32, 768u32), (1280, 720), (1366, 768), (1920, 1080), (3840, 2160)] {
+    // (mode, scroll as a fraction of the height, mini x, y, width). The mini
+    // player only where nothing of the page is under it: the interface is
+    // one plane over the film, so what it draws there covers the film --
+    // a mini player over the page needs the film composed above it (the
+    // report's GPU-composition item), which this bench does not do.
+    let places = [(0, 0.0, 0.0, 0.0, 0.0), (0, 0.3, 0.0, 0.0, 0.0), (1, 0.0, 0.0, 0.0, 0.0), (3, 0.0, 0.70, 0.20, 0.26), (3, 0.0, 0.72, 0.55, 0.2)];
+    for (w, h) in [(1024u32, 768u32), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160)] {
         window.set_size(slint::PhysicalSize::new(w, h));
         ui.window().set_size(slint::PhysicalSize::new(w, h));
-        ui.window().dispatch_event(WindowEvent::PointerExited);
-        slint::platform::update_timers_and_animations();
-        // The pointer, everywhere.
-        log.borrow_mut().clear();
-        let step = (w as usize / 140).max(6);
-        let mut in_window = BTreeSet::new();
-        for y in (step / 2..h as usize).step_by(step) {
-            for x in (step / 2..w as usize).step_by(step) {
-                let position = LogicalPosition::new(x as f32, y as f32);
-                let before = log.borrow().len();
-                let button = PointerEventButton::Left;
-                ui.window().dispatch_event(WindowEvent::PointerMoved { position });
-                ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
-                ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
-                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-                if fx > wx && fx < wx + ww && fy > wy && fy < wy + wh && log.borrow().len() > before {
-                    in_window.insert((x, y));
+        for (mode, scroll, fx, fy, fw) in places {
+            ui.set_lab_mode(mode);
+            ui.set_lab_scroll(-scroll * h as f32);
+            if mode == 3 {
+                ui.set_lab_mini_fx(fx);
+                ui.set_lab_mini_fy(fy);
+                ui.set_lab_mini_fw(fw);
+            }
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+            slint::platform::update_timers_and_animations();
+            let place = format!("{w}x{h} mode {mode} scroll {scroll} mini {fx},{fy},{fw}");
+            let surface = crate::video_surface_of_the_lab(&ui).expect("the bench is on");
+            let area = crate::platform::surface_in_for_tests(Some(surface), w, h);
+            let seen = area.into.intersect(&area.clip).expect("in view");
+            assert!(seen.width >= 100 && seen.height >= 56, "{place}: {seen:?}");
+            // What is drawn: the hole is the surface, the ground around it.
+            let mut buffer = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+            window.request_redraw();
+            window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, w as usize);
+    });
+            let alpha = |x: i32, y: i32| buffer[y as usize * w as usize + x as usize].alpha;
+            let (x0, y0) = (seen.x, seen.y);
+            let (x1, y1) = (seen.x + seen.width as i32 - 1, seen.y + seen.height as i32 - 1);
+            // Inside, well clear of the mini player's own controls.
+            assert_eq!(alpha((x0 + x1) / 2, (y0 + y1) / 2 - seen.height as i32 / 8), 0, "{place}: the film is drawn over");
+            assert_eq!(alpha(x0 + 2, y0 + seen.height as i32 / 2), 0, "{place}: its left edge is drawn over");
+            // Outside, by 3 px, where the panel goes on: opaque ground.
+            if x0 >= 3 {
+                assert_eq!(alpha(x0 - 3, (y0 + y1) / 2), 255, "{place}: see-through left of the film");
+            }
+            if (x1 + 3) < w as i32 {
+                assert_eq!(alpha(x1 + 3, (y0 + y1) / 2), 255, "{place}: see-through right of the film");
+            }
+            if (y1 + 3) < h as i32 {
+                assert_eq!(alpha((x0 + x1) / 2, y1 + 3), 255, "{place}: see-through under the film");
+            }
+            // The pointer over the film: no target of the page there.
+            log.borrow_mut().clear();
+            let step = (seen.width as usize / 12).max(4);
+            for y in (seen.y as usize + 4..(seen.y as usize + seen.height as usize).saturating_sub(4)).step_by(step) {
+                for x in (seen.x as usize + 4..(seen.x as usize + seen.width as usize).saturating_sub(4)).step_by(step) {
+                    let position = LogicalPosition::new(x as f32, y as f32);
+                    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                }
+            }
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+            assert!(!log.borrow().iter().any(|(zone, _)| zone == "lab-controls"), "{place}: a control under the film");
+            if mode == 0 && scroll == 0.0 {
+                // The page's controls, every one reachable.
+                log.borrow_mut().clear();
+                let step = (w as usize / 140).max(6);
+                for y in (step / 2..h as usize).step_by(step) {
+                    for x in (step / 2..w as usize).step_by(step) {
+                        let position = LogicalPosition::new(x as f32, y as f32);
+                        let button = PointerEventButton::Left;
+                        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                    }
+                }
+                ui.window().dispatch_event(WindowEvent::PointerExited);
+                for index in 0..crate::screens::yutube_lab::CONTROLS.len() as i32 {
+                    assert!(has(&log.borrow(), "lab-controls", index), "{place}: control {index} unreachable");
                 }
             }
         }
-        ui.window().dispatch_event(WindowEvent::PointerExited);
-        let reached = log.borrow().clone();
-        for index in 0..5 {
-            assert!(has(&reached, "lab-controls", index), "{w}x{h}: control {index} unreachable: {reached:?}");
-        }
-        assert!(in_window.is_empty(), "{w}x{h}: a target inside the film's window at {in_window:?}");
-        // What is drawn: nothing in the window, the ground around it.
-        let mut buffer = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            renderer.render(&mut buffer, w as usize);
-        });
-        let at = |fx: f32, fy: f32| buffer[(fy * h as f32) as usize * w as usize + (fx * w as f32) as usize];
-        assert_eq!(at(wx + ww / 2.0, wy + wh / 2.0).alpha, 0, "{w}x{h}: the window is drawn over");
-        assert_eq!(at(wx + 0.01, wy + 0.01).alpha, 0, "{w}x{h}: the window's corner is drawn over");
-        assert_eq!(at(0.01, 0.5).alpha, 255, "{w}x{h}: the ground left of the window is not opaque");
-        assert_eq!(at(0.5, 0.97).alpha, 255, "{w}x{h}: the ground under the window is not opaque");
     }
-    // Full screen: the screen draws nothing at all.
-    ui.set_lab_fullscreen(true);
+    ui.set_lab_scroll(0.0);
+    // The whole window: nothing drawn at all.
+    ui.set_lab_mode(2);
     let (w, h) = (1920u32, 1080u32);
     window.set_size(slint::PhysicalSize::new(w, h));
     ui.window().set_size(slint::PhysicalSize::new(w, h));
+    slint::platform::update_timers_and_animations();
     let mut buffer = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     window.request_redraw();
     window.draw_if_needed(|renderer| {
         renderer.render(&mut buffer, w as usize);
     });
-    assert!(buffer.iter().all(|pixel| pixel.alpha == 0), "full screen draws over the film");
+    assert!(buffer.iter().all(|pixel| pixel.alpha == 0), "the whole window draws over the film");
+    let whole = crate::video_surface_of_the_lab(&ui).unwrap();
+    assert_eq!(whole.area, [0.0, 0.0, 1.0, 1.0]);
+
+    // The mini player, dragged by the pointer and resized by its corner:
+    // the surface follows, stays on the panel, and the plane is told.
+    ui.set_lab_following(true);
+    ui.set_lab_mode(3);
+    ui.set_lab_mini_fx(0.5);
+    ui.set_lab_mini_fy(0.5);
+    ui.set_lab_mini_fw(0.25);
+    slint::platform::update_timers_and_animations();
+    let before = crate::video_surface_of_the_lab(&ui).unwrap().area;
+    ui.set_lab_following(false);
+    let (bx, by) = (before[0] * w as f32 + 40.0, before[1] * h as f32 + 40.0);
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(bx, by) });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: LogicalPosition::new(bx, by), button });
+    for n in 1..=30 {
+        let position = LogicalPosition::new(bx - n as f32 * 10.0, by - n as f32 * 6.0);
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+    }
+    assert!(ui.get_lab_following(), "a drag follows the pointer at once");
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(bx - 300.0, by - 180.0), button });
+    let after = crate::video_surface_of_the_lab(&ui).unwrap().area;
+    assert!((after[0] * w as f32 - (before[0] * w as f32 - 300.0)).abs() < 2.0, "{before:?} -> {after:?}");
+    assert!((after[1] * h as f32 - (before[1] * h as f32 - 180.0)).abs() < 2.0, "{before:?} -> {after:?}");
+    assert!(!ui.get_lab_following());
+    // Dragged far past the corner: it stops at the panel's edge.
+    let (bx, by) = (after[0] * w as f32 + 40.0, after[1] * h as f32 + 40.0);
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(bx, by) });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: LogicalPosition::new(bx, by), button });
+    for n in 1..=40 {
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(bx - n as f32 * 60.0, by - n as f32 * 60.0) });
+    }
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(0.0, 0.0), button });
+    let edge = crate::video_surface_of_the_lab(&ui).unwrap().area;
+    assert!(edge[0].abs() < 0.002 && edge[1].abs() < 0.002, "{edge:?}");
+    // Its corner, pulled 200 px right: 200 px wider, the aspect kept.
+    let corner = (edge[0] + edge[2]) * w as f32 - 6.0;
+    let bottom = (edge[1] + edge[3]) * h as f32 - 6.0;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(corner, bottom) });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: LogicalPosition::new(corner, bottom), button });
+    for n in 1..=20 {
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(corner + n as f32 * 10.0, bottom) });
+    }
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(corner + 200.0, bottom), button });
+    let wider = crate::video_surface_of_the_lab(&ui).unwrap().area;
+    assert!(((wider[2] - edge[2]) * w as f32 - 200.0).abs() < 4.0, "{edge:?} -> {wider:?}");
+    assert!(((wider[2] * w as f32) / (wider[3] * h as f32) - 16.0 / 9.0).abs() < 0.01);
 }
