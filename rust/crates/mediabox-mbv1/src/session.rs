@@ -63,6 +63,12 @@ pub struct SessionConfig {
     /// across a restart), and its framebuffers with it until the next
     /// instance or the kernel takes them off. Bounded, so a player that goes
     /// on is not left without buffers for good.
+    ///
+    /// Measured on the RK3588 (2026-11-30, mediabox-tv SIGKILLed while a
+    /// film played): the player read the socket's end 88 ms after the
+    /// signal, and the video plane went on scanning its frame out until
+    /// 1098 ms -- the dying process's DRM file closed a second after its
+    /// socket. 3 s is three times that gap.
     pub gone_grace: Duration,
 }
 
@@ -73,7 +79,7 @@ impl Default for SessionConfig {
             full_wait: Duration::from_millis(40),
             stop_wait: Duration::from_millis(500),
             send_timeout: Duration::from_millis(200),
-            gone_grace: Duration::from_millis(1000),
+            gone_grace: Duration::from_millis(3000),
         }
     }
 }
