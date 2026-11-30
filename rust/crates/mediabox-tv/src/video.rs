@@ -1601,6 +1601,15 @@ pub struct Sink<D: ControlDevice + Clone> {
     /// many layout changes came (`geometry_stats`).
     restages: u64,
     area_changes: u64,
+    /// No video plane shows a framebuffer of a process before this one
+    /// (`check_clean`): until then nothing is read from a player, so its
+    /// first RELEASE here proves its earlier frames are off the panel
+    /// (mediabox_mbv1::ScanoutProof, CR-17). Since when it was not.
+    clean: bool,
+    unclean_since: Option<std::time::Instant>,
+    /// How long the planes are left to clear by themselves before this
+    /// process, the DRM master, takes them off (`check_clean`).
+    clean_wait: std::time::Duration,
 }
 
 /// Whether the film's picture is seen, by the plane's own state after a
@@ -1665,6 +1674,9 @@ impl<D: ControlDevice + Clone> Sink<D> {
             restage_refused: None,
             restages: 0,
             area_changes: 0,
+            clean: false,
+            unclean_since: None,
+            clean_wait: std::time::Duration::from_millis(1500),
         })
     }
 
@@ -1939,6 +1951,58 @@ impl<D: ControlDevice + Clone> Sink<D> {
         self.chosen.is_some() && self.staged_placement.is_none()
     }
 
+    /// Whether every video plane is off or shows a framebuffer of this
+    /// process. A killed interface's DRM file outlives it in systemd's fd
+    /// store and its framebuffers stay on the panel until this process closes
+    /// that file after its own first frame (`fdstore`); the players' buffers
+    /// in them must not go back to their decoders before that. Read with
+    /// GETPROPERTIES (FB_ID) until it holds, then not again.
+    pub fn check_clean(&mut self, device: &D, crtc: control::crtc::Handle, planes: &[VideoPlane]) -> bool {
+        if self.clean {
+            return true;
+        }
+        let mut own: Vec<u64> = self.shown.iter().map(|(_, i)| u64::from(u32::from(i.framebuffer))).collect();
+        own.extend(self.pending.iter().map(|p| u64::from(u32::from(p.imported.framebuffer))));
+        own.extend(self.veil.iter().map(|v| u64::from(u32::from(v.framebuffer))));
+        let foreign: Vec<(String, u64)> = planes
+            .iter()
+            .filter_map(|plane| {
+                let now = (self.plane_reader)(device, plane)?;
+                (now.fb != 0 && !own.contains(&now.fb)).then(|| (plane.name.clone(), now.fb))
+            })
+            .collect();
+        let since = *self.unclean_since.get_or_insert_with(std::time::Instant::now);
+        if foreign.is_empty() {
+            self.clean = true;
+            eprintln!("mediabox-tv.video scanout clean: no frame of a process before this one on a video plane (after {} ms)", since.elapsed().as_millis());
+            mediabox_core::timeline!("scanout-clean", "after_ms={}", since.elapsed().as_millis());
+            return true;
+        }
+        // Not gone by themselves (the earlier file is still open, or no one
+        // is closing it): taken off by this process, the master. A dead
+        // process's last frame is stale; the plane read back off is the
+        // proof, as when its file closes.
+        if since.elapsed() >= self.clean_wait {
+            for plane in planes.iter().filter(|plane| foreign.iter().any(|(name, _)| *name == plane.name)) {
+                eprintln!("mediabox-tv.video {} still shows an earlier process's framebuffer after {} ms: taken off", plane.name, since.elapsed().as_millis());
+                plane.hide(device, crtc);
+            }
+            // Read back: off now, or still not.
+            let still = planes.iter().any(|plane| (self.plane_reader)(device, plane).is_some_and(|now| now.fb != 0 && !own.contains(&now.fb)));
+            if !still {
+                self.clean = true;
+                eprintln!("mediabox-tv.video scanout clean: earlier frames taken off (after {} ms)", since.elapsed().as_millis());
+                mediabox_core::timeline!("scanout-clean", "after_ms={} taken_off=1", since.elapsed().as_millis());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.clean
+    }
+
     /// A cut placement the display controller refused, in a restage.
     fn sliver_refused(&mut self, refused: Placement) {
         self.slivers_hidden += 1;
@@ -2070,6 +2134,9 @@ impl<D: ControlDevice + Clone> Sink<D> {
         area: Area,
     ) {
         self.set_area(area);
+        if !self.check_clean(device, crtc, planes) {
+            return;
+        }
         for message in self.server.pump() {
             match message {
                 Incoming::Hdr(hdr) => self.hdr = Some(hdr),
@@ -3280,6 +3347,33 @@ mod tests {
             Rig::new(name, vec![plane(73, &[DrmFourcc::Nv12, DrmFourcc::Nv15], true)])
         }
 
+        /// CR-17: a plane still showing a framebuffer of a process before
+        /// this one (a killed interface's, kept alive in systemd's fd store):
+        /// no player is read -- so none gets a RELEASE, its proof that its
+        /// earlier frames are off the panel -- until the plane is clean.
+        #[test]
+        fn no_player_is_read_while_a_plane_shows_an_earlier_process_frame() {
+            let mut rig = one_plane("clean-gate");
+            rig.left(73, &[(FB, 4242), (CRTC, 89)]);
+            rig.client = Some(UnixStream::connect(&rig.path).unwrap());
+            for _ in 0..3 {
+                rig.pump();
+                assert!(!rig.sink.server.connected(), "read before the panel was clean");
+            }
+            assert!(rig.kms.log.borrow().hidden.is_empty(), "taken off before its time");
+            assert!(!rig.sink.is_clean());
+            // The earlier process's file closes: its framebuffer goes, and the
+            // kernel takes the plane off with it.
+            rig.left(73, &[(FB, 0), (CRTC, 0)]);
+            rig.pump();
+            assert!(rig.sink.is_clean());
+            assert!(rig.sink.server.connected());
+            // Its own frames on the plane are not an earlier process's.
+            rig.frame(DrmFourcc::Nv12, 1920, 1080, SDR);
+            rig.commit();
+            assert!(rig.sink.check_clean(&rig.kms, Rig::crtc(), &rig.planes));
+        }
+
         /// SRC_* and CRTC_* as the commit wrote them (SRC in whole pixels).
         fn rects(request: &Props, plane: u32) -> ([u64; 4], [u64; 4]) {
             let src = [3, 4, SRC_W, 6].map(|p| get(request, plane, p).unwrap_or(u64::MAX) >> 16);
@@ -3946,6 +4040,8 @@ mod tests {
             rig.left(73, &[(ALPHA, 0), (ZPOS, 5), (EOTF, 2)]);
             // 75 carries a picture: not this process's to touch at start.
             rig.left(75, &[(ALPHA, 0x8000), (FB, 77), (CRTC, 89)]);
+            // Taken off at once rather than waited for (`check_clean`).
+            rig.sink.clean_wait = std::time::Duration::ZERO;
             rig.sink.adopt_planes(&rig.kms, &rig.planes);
             assert_eq!(rig.now(73, ALPHA), Some(ALPHA_OPAQUE));
             assert_eq!(rig.now(75, ALPHA), Some(0x8000));

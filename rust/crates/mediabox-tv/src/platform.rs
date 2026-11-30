@@ -872,7 +872,7 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
     /// 76 of 552 film frames with a key held over a 4K film (2026-10-12).
     const UI_MARGIN: Duration = Duration::from_millis(4);
     loop {
-        let (video, timeout, owed) = {
+        let (video, timeout, owed, clean) = {
             let s = stage.lock();
             if s.released {
                 return;
@@ -887,6 +887,11 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
             }
             if !idle && s.ui_next.is_some() {
                 timeout = timeout.min(ui_wait(&s, UI_MARGIN));
+            }
+            // Planes not yet clean of an earlier process: looked at again soon
+            // (`video::Sink::check_clean`).
+            if !s.sink.is_clean() {
+                timeout = timeout.min(Duration::from_millis(10));
             }
             // A layout no interface frame has been drawn for is taken alone
             // when that frame is late (`film_area`).
@@ -906,11 +911,13 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                 };
                 timeout = timeout.min(next.saturating_sub(inflight.at.elapsed()).max(Duration::from_millis(1)));
             }
-            (s.sink.poll_fd(), timeout.as_micros().div_ceil(1000) as i32, s.sink.wants_write())
+            (s.sink.poll_fd(), timeout.as_micros().div_ceil(1000) as i32, s.sink.wants_write(), s.sink.is_clean())
         };
         // Releases the player's socket could not take yet: written when it
         // can (mediabox_mbv1::transport::ReleaseQueue), never dropped.
-        let video_events = if owed { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN };
+        // Not clean yet: a player waiting is not read (`check_clean`), and
+        // its readable socket must not keep this loop spinning.
+        let video_events = if !clean { 0 } else if owed { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN };
         let mut pollfds = [
             libc::pollfd { fd: video, events: video_events, revents: 0 },
             libc::pollfd { fd: kms.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -945,6 +952,13 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
         let (width, height) = s.panel;
         let area = film_area(&mut s, video_area(width, height));
         s.sink.set_area(area);
+        if !s.sink.is_clean() {
+            let state = &mut *s;
+            if state.sink.check_clean(&kms, crtc, &state.video) {
+                // A player that waited is read now.
+                state.sink.pump(&kms, crtc, &state.video, area);
+            }
+        }
         if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLOUT) != 0 || s.sink.has_pending() {
             let state = &mut *s;
             state.sink.pump(&kms, crtc, &state.video, area);
