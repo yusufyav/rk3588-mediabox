@@ -37,8 +37,22 @@ if [ -r "$OAUTH" ]; then
     case "$line" in
       YUTUBE_GOOGLE_OAUTH_CLIENT_ID=?*|YUTUBE_GOOGLE_OAUTH_CLIENT_SECRET=?*|YUTUBE_YOUTUBE_API_KEY=?*)
         export "$line" ;;
+      # The television signs in with a code (Google's flow for TVs and limited
+      # input devices), which needs a client of that type; when the file names
+      # one it is the client used here.
+      YUTUBE_GOOGLE_TV_CLIENT_ID=?*) tv_id="${line#*=}" ;;
+      YUTUBE_GOOGLE_TV_CLIENT_SECRET=?*) tv_secret="${line#*=}" ;;
     esac
   done < "$OAUTH"
+  if [ -n "${tv_id:-}" ]; then
+    export YUTUBE_TV_DEVICE_FLOW=1
+    export YUTUBE_GOOGLE_OAUTH_CLIENT_ID="$tv_id"
+    if [ -n "${tv_secret:-}" ]; then
+      export YUTUBE_GOOGLE_OAUTH_CLIENT_SECRET="$tv_secret"
+    else
+      unset YUTUBE_GOOGLE_OAUTH_CLIENT_SECRET
+    fi
+  fi
 fi
 
 # The output and the mode the control plane planned for it, and the scale the
@@ -118,6 +132,11 @@ export GTK_A11Y=none
 unset DBUS_SESSION_BUS_ADDRESS
 # The television layout: the search and account bar inside the page.
 export YUTUBE_TV=1
+# With the GPU drawing the page, MPP's NV12 frame goes to WebKit's GL sink as it
+# is; scaling it with RGA first is work done twice. yutubemppdec stays the
+# decoder (it is what lets YouTube offer the high resolutions), passing frames
+# through. Measured on the Plus with RGA on: RGA3 25 %, Mali 28-35 %.
+export YUTUBE_RGA_OFF=1
 
 ( overlay "$PREFIX/bin/yutube-desktop" "$@" ) &
 app=$!

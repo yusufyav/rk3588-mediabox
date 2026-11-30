@@ -29,6 +29,8 @@ pub const CALLBACK_PATH: &str = "/";
 pub struct Endpoints {
     pub auth: String,
     pub token: String,
+    /// TV ve sınırlı girişli cihaz akışı (RFC 8628): kod isteği.
+    pub device: String,
     pub api: String,
     pub controlled: bool,
 }
@@ -38,6 +40,7 @@ impl Endpoints {
         Endpoints {
             auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token: "https://oauth2.googleapis.com/token".into(),
+            device: "https://oauth2.googleapis.com/device/code".into(),
             api: "https://www.googleapis.com/youtube/v3".into(),
             controlled: false,
         }
@@ -49,6 +52,7 @@ impl Endpoints {
         Endpoints {
             auth: format!("{b}/o/oauth2/v2/auth"),
             token: format!("{b}/token"),
+            device: format!("{b}/device/code"),
             api: format!("{b}/youtube/v3"),
             controlled: true,
         }
@@ -183,6 +187,126 @@ pub fn token_form(cfg: &ClientConfig, code: &str, verifier: &str, redirect: &str
         f += &format!("&client_secret={}", enc(s));
     }
     f
+}
+
+/// TV akışının kapsamı. Google'ın sınırlı girişli cihaz akışında izin verdiği YouTube kapsamları
+/// `youtube` ve `youtube.readonly`'dir (youtube.force-ssl değil); `youtube` yazma kapsamıdır.
+pub const TV_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
+
+/// Cihaz kodu isteği gövdesi (client_id + scope).
+pub fn device_form(cfg: &ClientConfig) -> String {
+    format!("client_id={}&scope={}", enc(&cfg.client_id), enc(TV_SCOPE))
+}
+
+/// Cihaz kodu yanıtı. device_code gizli tutulur (loglanmaz).
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in_s: i64,
+    pub interval_s: u32,
+}
+
+impl std::fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DeviceCode(<gizli>, {}, {})",
+            self.user_code, self.verification_url
+        )
+    }
+}
+
+pub fn parse_device_code(status: u32, body: &[u8]) -> Result<DeviceCode, String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if status != 200 {
+        let e = v["error"].as_str().unwrap_or("");
+        let human = match e {
+            "invalid_client" | "unauthorized_client" => {
+                "uygulama kimliği TV girişi için uygun değil (TVs and Limited Input devices istemcisi gerekir)"
+            }
+            "invalid_scope" => "YouTube izni bu giriş türünde istenemedi",
+            _ => "giriş kodu alınamadı",
+        };
+        return Err(format!(
+            "Oturum açılamadı: {human} (HTTP {status}{})",
+            if e.is_empty() {
+                String::new()
+            } else {
+                format!(" {e}")
+            }
+        ));
+    }
+    let device_code = v["device_code"].as_str().unwrap_or("").to_string();
+    let user_code = v["user_code"].as_str().unwrap_or("").to_string();
+    let url = v["verification_url"]
+        .as_str()
+        .or_else(|| v["verification_uri"].as_str())
+        .unwrap_or("")
+        .to_string();
+    // Kullanıcıya gösterilecek değerler kısa ve düz olmalı; yalnız Google adresi kabul edilir.
+    let url_ok = url.starts_with("https://www.google.com/device")
+        || url.starts_with("https://google.com/device");
+    let code_ok = !user_code.is_empty()
+        && user_code.len() <= 32
+        && user_code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if device_code.is_empty() || device_code.len() > 2048 || !code_ok || !url_ok {
+        return Err("Oturum açılamadı: giriş kodu yanıtı anlaşılamadı".into());
+    }
+    Ok(DeviceCode {
+        device_code,
+        user_code,
+        verification_url: url,
+        expires_in_s: v["expires_in"].as_i64().unwrap_or(1800).clamp(60, 3600),
+        interval_s: v["interval"].as_u64().unwrap_or(5).clamp(1, 60) as u32,
+    })
+}
+
+/// Yoklama isteği gövdesi.
+pub fn device_token_form(cfg: &ClientConfig, device_code: &str) -> String {
+    let mut f = format!(
+        "client_id={}&device_code={}&grant_type={}",
+        enc(&cfg.client_id),
+        enc(device_code),
+        enc("urn:ietf:params:oauth:grant-type:device_code")
+    );
+    if let Some(s) = &cfg.client_secret {
+        f += &format!("&client_secret={}", enc(s));
+    }
+    f
+}
+
+#[derive(Debug)]
+pub enum DevicePoll {
+    /// Kullanıcı henüz kodu girmedi.
+    Pending,
+    /// Google daha seyrek sormamızı istedi.
+    SlowDown,
+    Token(Token),
+    Fail(String),
+}
+
+pub fn parse_device_poll(status: u32, body: &[u8]) -> DevicePoll {
+    if status != 200 {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        match v["error"].as_str().unwrap_or("") {
+            "authorization_pending" => return DevicePoll::Pending,
+            "slow_down" => return DevicePoll::SlowDown,
+            "access_denied" => return DevicePoll::Fail("Oturum açılamadı: izin verilmedi.".into()),
+            "expired_token" => {
+                return DevicePoll::Fail(
+                    "Oturum açılamadı: kodun süresi doldu; yeniden deneyin.".into(),
+                )
+            }
+            _ => {}
+        }
+    }
+    match parse_token(status, body) {
+        Ok(t) => DevicePoll::Token(t),
+        Err(e) => DevicePoll::Fail(e),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1166,5 +1290,61 @@ mod tests {
         let b = br#"{"items":[{"id":"a","contentDetails":{"duration":"PT3M4S"},"statistics":{"viewCount":"12"},"snippet":{"publishedAt":"2026-11-01T00:00:00Z","liveBroadcastContent":"none"}}]}"#;
         let d = parse_details(200, b).unwrap();
         assert_eq!((d[0].duration_s, d[0].views), (Some(184), Some(12)));
+    }
+
+    #[test]
+    fn device_code_parse_and_validate() {
+        let ok = br#"{"device_code":"AH-1Ng","user_code":"GQVQ-JKEC","verification_url":"https://www.google.com/device","expires_in":1800,"interval":5}"#;
+        let d = parse_device_code(200, ok).unwrap();
+        assert_eq!(d.user_code, "GQVQ-JKEC");
+        assert_eq!(d.verification_url, "https://www.google.com/device");
+        assert_eq!(d.interval_s, 5);
+        assert!(!format!("{d:?}").contains("AH-1Ng"));
+        let evil = br#"{"device_code":"x","user_code":"GQVQ-JKEC","verification_url":"https://evil.example/device"}"#;
+        assert!(parse_device_code(200, evil).is_err());
+        let bad_client = br#"{"error":"invalid_client"}"#;
+        assert!(parse_device_code(401, bad_client)
+            .unwrap_err()
+            .contains("TVs and Limited Input"));
+        let form = device_form(&ClientConfig {
+            client_id: "id".into(),
+            client_secret: None,
+        });
+        assert!(form.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fyoutube"));
+        assert!(!form.contains("force-ssl"));
+    }
+
+    #[test]
+    fn device_poll_states() {
+        assert!(matches!(
+            parse_device_poll(428, br#"{"error":"authorization_pending"}"#),
+            DevicePoll::Pending
+        ));
+        assert!(matches!(
+            parse_device_poll(403, br#"{"error":"slow_down"}"#),
+            DevicePoll::SlowDown
+        ));
+        assert!(matches!(
+            parse_device_poll(403, br#"{"error":"access_denied"}"#),
+            DevicePoll::Fail(_)
+        ));
+        assert!(matches!(
+            parse_device_poll(400, br#"{"error":"expired_token"}"#),
+            DevicePoll::Fail(_)
+        ));
+        let tok = br#"{"access_token":"a","token_type":"Bearer","expires_in":3599,"scope":"https://www.googleapis.com/auth/youtube","refresh_token":"r"}"#;
+        match parse_device_poll(200, tok) {
+            DevicePoll::Token(t) => assert!(t.write && t.refresh.is_some()),
+            other => panic!("{other:?}"),
+        }
+        let f = device_token_form(
+            &ClientConfig {
+                client_id: "id".into(),
+                client_secret: Some("s".into()),
+            },
+            "dc",
+        );
+        assert!(f.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
+        assert!(f.contains("client_secret=s"));
     }
 }

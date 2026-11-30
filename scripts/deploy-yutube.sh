@@ -37,13 +37,42 @@ if [ "$(sh_ "systemctl is-active mediabox-yutube.service" 2>/dev/null || true)" 
 fi
 
 say "YuTube tree -> $prefix/yutube"
-cp_ "$tarball" "$MEDIABOX_TARGET:/var/tmp/mediabox-yutube.tar.xz"
-sum="$(cut -c1-64 "$tarball.sha256")"
+# The tree on the board carries the MANIFEST it was installed from. When it
+# does, only the files whose sha256 changed travel (a rebuilt binary is 36 MB
+# of a 770 MB tree): they are laid over a hard-linked copy of the installed
+# tree, files the new build no longer has are removed, every file is checked
+# against the new MANIFEST, and the copy replaces the tree by rename. Without
+# one (first install, or a tree from before this), the whole tarball goes.
+manifest="$here/build/yutube/MANIFEST"
+old="$(mktemp)"; changed="$(mktemp)"; removed="$(mktemp)"
+trap 'rm -f "$old" "$changed" "$removed"' EXIT
+sh_ "cat $prefix/yutube/.MANIFEST 2>/dev/null" > "$old" || true
+if [ -s "$old" ]; then
+  # Lines are "<sha256>  ./opt/rk3588-mediabox/yutube/<path>".
+  LC_ALL=C comm -13 <(LC_ALL=C sort "$old") <(LC_ALL=C sort "$manifest") | cut -c67- > "$changed"
+  LC_ALL=C comm -23 <(cut -c67- "$old" | LC_ALL=C sort) <(cut -c67- "$manifest" | LC_ALL=C sort) > "$removed"
+  echo "$(wc -l < "$changed") changed or new, $(wc -l < "$removed") removed, of $(wc -l < "$manifest")"
+  sh_ "set -e
+    rm -rf $prefix/yutube.new
+    cp -al $prefix/yutube $prefix/yutube.new"
+  tar -C "$here/build/yutube/root" -cf - -T "$changed" | gzip -1 \
+    | sh_ "set -e; gzip -dc | tar -C $prefix/yutube.new --strip-components=4 --unlink-first -xf -"
+  sed "s|^\./opt/rk3588-mediabox/yutube/||" "$removed" \
+    | sh_ "set -e; cd $prefix/yutube.new; while IFS= read -r f; do rm -f -- \"\$f\"; done"
+else
+  echo "no MANIFEST on the board: the whole tree"
+  cp_ "$tarball" "$MEDIABOX_TARGET:/var/tmp/mediabox-yutube.tar.xz"
+  sum="$(cut -c1-64 "$tarball.sha256")"
+  sh_ "set -e
+    echo '$sum  /var/tmp/mediabox-yutube.tar.xz' | sha256sum -c --quiet
+    rm -rf $prefix/yutube.new && mkdir -p $prefix/yutube.new
+    tar -C $prefix/yutube.new -xJf /var/tmp/mediabox-yutube.tar.xz --strip-components=4 ./opt/rk3588-mediabox/yutube
+    rm -f /var/tmp/mediabox-yutube.tar.xz"
+fi
+sed "s|  \./opt/rk3588-mediabox/yutube/|  $prefix/yutube.new/|" "$manifest" \
+  | sh_ "set -e; sha256sum -c --quiet -"
+cp_ "$manifest" "$MEDIABOX_TARGET:$prefix/yutube.new/.MANIFEST"
 sh_ "set -e
-  echo '$sum  /var/tmp/mediabox-yutube.tar.xz' | sha256sum -c --quiet
-  rm -rf $prefix/yutube.new && mkdir -p $prefix/yutube.new
-  tar -C $prefix/yutube.new -xJf /var/tmp/mediabox-yutube.tar.xz --strip-components=4 ./opt/rk3588-mediabox/yutube
-  rm -f /var/tmp/mediabox-yutube.tar.xz
   rm -rf $prefix/yutube.previous
   if [ -d $prefix/yutube ]; then mv $prefix/yutube $prefix/yutube.previous; fi
   mv $prefix/yutube.new $prefix/yutube"
@@ -51,6 +80,7 @@ sh_ "set -e
 say "launcher, unit, application table"
 cp_ "$here/packaging/mediabox-yutube" "$here/packaging/mediabox-handback" "$MEDIABOX_TARGET:/var/tmp/"
 cp_ "$here/packaging/systemd/mediabox-yutube.service" "$MEDIABOX_TARGET:/etc/systemd/system/"
+table_before="$(sh_ "sha256sum < /etc/mediabox-applications.json" 2>/dev/null | cut -c1-64 || true)"
 cp_ "$here/config/mediabox-applications.json" "$MEDIABOX_TARGET:/var/tmp/mediabox-applications.json"
 sh_ "set -e
   install -m 0755 /var/tmp/mediabox-yutube $prefix/bin/mediabox-yutube
@@ -59,7 +89,10 @@ sh_ "set -e
   rm -f /var/tmp/mediabox-yutube /var/tmp/mediabox-handback /var/tmp/mediabox-applications.json
   systemctl daemon-reload"
 [ "$mode" = --from-deploy ] && exit 0
-sh_ "systemctl restart mediaboxd-rs.service"
+# The control plane reads the table at start; restarted only when it changed.
+if [ "$table_before" != "$(sha256sum < "$here/config/mediabox-applications.json" | cut -c1-64)" ]; then
+  sh_ "systemctl restart mediaboxd-rs.service"
+fi
 
 say "check"
 sh_ "set -e

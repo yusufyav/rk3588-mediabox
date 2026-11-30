@@ -1649,6 +1649,12 @@ impl Player {
             self.acct_set_status("Hesap bağlantısı bu derlemede yapılandırılmadı.", false);
             return;
         };
+        // Televizyonda tarayıcı yok: Google'ın TV ve sınırlı girişli cihaz akışı (kod ile giriş).
+        if std::env::var_os("YUTUBE_TV").is_some()
+            && std::env::var_os("YUTUBE_TV_DEVICE_FLOW").is_some()
+        {
+            return self.acct_device_connect(cfg);
+        }
         self.acct_clear("new-attempt");
         let attempt = match account::Attempt::new() {
             Ok(a) => a,
@@ -1782,6 +1788,10 @@ impl Player {
             log_line(json!({"event": "acct-browser-dryrun"}));
             return;
         }
+        // Televizyonda sistem tarayıcısı yok: Google'ın sayfası uygulamanın kendi görünümünde açılır.
+        if std::env::var_os("YUTUBE_TV").is_some() {
+            return self.acct_open_in_app(url);
+        }
         let ctx = gtk::prelude::WidgetExt::display(&self.ui.window).app_launch_context();
         let me = self.clone();
         let gen = self.acct.borrow().gen;
@@ -1875,48 +1885,156 @@ impl Player {
                 Err(e) => Err(format!("Bağlantı başarısız: {}", e.message())),
             };
             match res {
-                Ok(t) => {
-                    {
-                        let mut a = me.acct.borrow_mut();
-                        a.token = Some(t.access);
-                        a.expires_at_ms = glib::monotonic_time() / 1000 + t.expires_in_s * 1000;
-                        a.phase = AcctPhase::Connected;
-                        a.cancel = None;
-                        a.refresh = t.refresh.clone();
-                        a.write = t.write;
-                    }
-                    if let Some(rt) = &t.refresh {
-                        me.acct_save_refresh(rt);
-                    }
-                    log_line(
-                        json!({"event": "acct-connected", "gen": gen, "expires_in_s": t.expires_in_s}),
-                    );
-                    me.acct_set_status(
-                        if me.acct_ep.controlled {
-                            "Bağlı — kontrollü test kimliği, canlı Google hesabı değil. Salt okunur."
-                        } else {
-                            if me.acct.borrow().write { "Google hesabı bağlı." } else { "Google hesabı bağlı (salt okuma; yorumlar için “İzni genişlet…”)." }
-                        },
-                        false,
-                    );
-                    me.acct_refresh_ui();
-                    me.acct_load_subs(false);
-                    if std::env::var_os("YUTUBE_DESKTOP_AUTOTEST").is_none() {
-                        let row = me.ui.nav.row_at_index(0);
-                        me.ui.nav.select_row(row.as_ref());
-                        me.nav_go("home");
-                        me.acct_me();
-                        if me.chain_web.replace(false) && me.yt_signed.get() != Some(true) {
-                            me.yt_web_signin();
-                        }
-                    }
-                }
+                Ok(t) => me.acct_connected(gen, t),
                 Err(e) => {
                     log_line(json!({"event": "acct-token-error", "gen": gen, "status": status}));
                     me.acct_fail(gen, &e);
                 }
             }
         });
+    }
+
+    /// TV girişi: kod al, ekranda adres ve kodu göster, Google'ın verdiği aralıkla yokla.
+    fn acct_device_connect(self: &P, cfg: account::ClientConfig) {
+        self.acct_clear("new-attempt");
+        let gen = {
+            let mut a = self.acct.borrow_mut();
+            a.phase = AcctPhase::Waiting;
+            a.gen
+        };
+        self.acct_set_status("Giriş kodu alınıyor…", false);
+        self.acct_refresh_ui();
+        let session = self.acct_session();
+        let cancel = gio::Cancellable::new();
+        self.acct.borrow_mut().cancel = Some(cancel.clone());
+        let me = self.clone();
+        let device_url = self.acct_ep.device.clone();
+        let token_url = self.acct_ep.token.clone();
+        glib::spawn_future_local(async move {
+            let post = |url: &str, form: String| {
+                let msg = webkit::soup::Message::new("POST", url).ok()?;
+                msg.set_request_body_from_bytes(
+                    Some("application/x-www-form-urlencoded"),
+                    Some(&glib::Bytes::from(form.as_bytes())),
+                );
+                Some(msg)
+            };
+            let live = |me: &P| me.acct.borrow().gen == gen && !cancel.is_cancelled();
+            let Some(msg) = post(&device_url, account::device_form(&cfg)) else {
+                return;
+            };
+            let r = session
+                .send_and_read_future(&msg, glib::Priority::DEFAULT)
+                .await;
+            if !live(&me) {
+                return;
+            }
+            let status = glib::translate::IntoGlib::into_glib(msg.status()) as u32;
+            let code = match r {
+                Ok(b) => account::parse_device_code(status, &b),
+                Err(e) => Err(format!("Oturum açılamadı: {}", e.message())),
+            };
+            let code = match code {
+                Ok(c) => c,
+                Err(e) => {
+                    log_line(json!({"event": "acct-device-code-error", "status": status}));
+                    return me.acct_fail(gen, &e);
+                }
+            };
+            log_line(
+                json!({"event": "acct-device-code", "url": code.verification_url,
+                "expires_in_s": code.expires_in_s}),
+            );
+            me.acct_set_status(
+                &format!(
+                    "Telefonunuzda {} adresine gidin ve şu kodu girin:  {}",
+                    code.verification_url.trim_start_matches("https://"),
+                    code.user_code
+                ),
+                false,
+            );
+            let deadline = glib::monotonic_time() / 1000 + code.expires_in_s * 1000;
+            let mut interval = code.interval_s;
+            loop {
+                glib::timeout_future_seconds(interval).await;
+                if !live(&me) {
+                    return;
+                }
+                if glib::monotonic_time() / 1000 > deadline {
+                    return me.acct_fail(
+                        gen,
+                        "Oturum açılamadı: kodun süresi doldu; yeniden deneyin.",
+                    );
+                }
+                let Some(msg) = post(
+                    &token_url,
+                    account::device_token_form(&cfg, &code.device_code),
+                ) else {
+                    return;
+                };
+                let r = session
+                    .send_and_read_future(&msg, glib::Priority::DEFAULT)
+                    .await;
+                if !live(&me) {
+                    return;
+                }
+                let status = glib::translate::IntoGlib::into_glib(msg.status()) as u32;
+                let poll = match r {
+                    Ok(b) => account::parse_device_poll(status, &b),
+                    // Ağ hatası tek seferlik olabilir: bir sonraki aralıkta yeniden sorulur.
+                    Err(_) => account::DevicePoll::Pending,
+                };
+                match poll {
+                    account::DevicePoll::Pending => {}
+                    account::DevicePoll::SlowDown => interval = (interval + 5).min(60),
+                    account::DevicePoll::Token(t) => return me.acct_connected(gen, t),
+                    account::DevicePoll::Fail(e) => {
+                        log_line(json!({"event": "acct-device-error", "status": status}));
+                        return me.acct_fail(gen, &e);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Token alındı (masaüstü PKCE ya da TV cihaz akışı): oturumu kur, kaydet, sayfaları yükle.
+    fn acct_connected(self: &P, gen: u64, t: account::Token) {
+        {
+            let mut a = self.acct.borrow_mut();
+            a.token = Some(t.access);
+            a.expires_at_ms = glib::monotonic_time() / 1000 + t.expires_in_s * 1000;
+            a.phase = AcctPhase::Connected;
+            a.cancel = None;
+            a.refresh = t.refresh.clone();
+            a.write = t.write;
+        }
+        if let Some(rt) = &t.refresh {
+            self.acct_save_refresh(rt);
+        }
+        log_line(json!({"event": "acct-connected", "gen": gen, "expires_in_s": t.expires_in_s}));
+        self.acct_set_status(
+            if self.acct_ep.controlled {
+                "Bağlı — kontrollü test kimliği, canlı Google hesabı değil. Salt okunur."
+            } else {
+                if self.acct.borrow().write {
+                    "Google hesabı bağlı."
+                } else {
+                    "Google hesabı bağlı (salt okuma; yorumlar için “İzni genişlet…”)."
+                }
+            },
+            false,
+        );
+        self.acct_refresh_ui();
+        self.acct_load_subs(false);
+        if std::env::var_os("YUTUBE_DESKTOP_AUTOTEST").is_none() {
+            let row = self.ui.nav.row_at_index(0);
+            self.ui.nav.select_row(row.as_ref());
+            self.nav_go("home");
+            self.acct_me();
+            if self.chain_web.replace(false) && self.yt_signed.get() != Some(true) {
+                self.yt_web_signin();
+            }
+        }
     }
 
     /// Yetkili GET (Bearer). Süresi dolmuşsa istek yapılmaz, oturum kapanır.
@@ -2344,6 +2462,82 @@ impl Player {
         self.ui.home.set_visible(true);
         view.load_uri("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F");
         log_line(json!({"event": "signin-open"}));
+    }
+
+    /// Google izin sayfası uygulamanın içinde (televizyon). Kalıcı web oturumu kullanılır: aynı
+    /// Google girişi YouTube oynatıcısının oturumunu da açar. Yalnız Google giriş alanlarına ve bu
+    /// denemenin 127.0.0.1 dönüş adresine gidilir; dönüş gelince görünüm kapanır.
+    fn acct_open_in_app(self: &P, url: String) {
+        self.stop_web("oauth");
+        let redirect = self.acct.borrow().redirect.clone();
+        let s = self.yt_web_session();
+        let view = webkit::WebView::builder().network_session(&s).build();
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        let ok_host = |h: &str| {
+            let sfx = |d: &str| h == d || h.ends_with(&format!(".{d}"));
+            sfx("accounts.google.com")
+                || sfx("accounts.youtube.com")
+                || h == "consent.google.com"
+                || h == "consent.youtube.com"
+                || h == "myaccount.google.com"
+                || h == "gds.google.com"
+                || h.starts_with("accounts.google.")
+                || h == "www.google.com"
+                || h.starts_with("www.google.")
+        };
+        let back = redirect.clone();
+        view.connect_decide_policy(move |_, decision, kind| {
+            let Some(nd) = decision.downcast_ref::<webkit::NavigationPolicyDecision>() else {
+                return false;
+            };
+            let Some(na) = nd.navigation_action() else {
+                return false;
+            };
+            let uri = na
+                .request()
+                .and_then(|r| r.uri())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let host = glib::Uri::parse(&uri, glib::UriFlags::NONE)
+                .ok()
+                .and_then(|u| u.host())
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+            let loopback = !back.is_empty() && uri.starts_with(&back);
+            let https = uri.starts_with("https://") || uri == "about:blank";
+            let allowed = loopback || (https && (ok_host(&host) || uri == "about:blank"));
+            if kind == webkit::PolicyDecisionType::NewWindowAction || !allowed {
+                decision.ignore();
+                log_line(json!({"event": "oauth-navigation-blocked", "host": host}));
+                return true;
+            }
+            false
+        });
+        let me = Rc::downgrade(self);
+        let back = redirect.clone();
+        view.connect_load_changed(move |v, ev| {
+            if ev != webkit::LoadEvent::Finished {
+                return;
+            }
+            let uri = v.uri().map(|s| s.to_string()).unwrap_or_default();
+            if !back.is_empty() && uri.starts_with(&back) {
+                if let Some(me) = me.upgrade() {
+                    if !me.signin_closing.replace(true) {
+                        glib::idle_add_local_once(move || me.yt_signin_close("oauth-returned"));
+                    }
+                }
+            }
+        });
+        while let Some(c) = self.ui.signin_box.first_child() {
+            self.ui.signin_box.remove(&c);
+        }
+        self.ui.signin_box.append(&view);
+        self.ui.stack.set_visible_child_name("signin");
+        self.ui.home.set_visible(true);
+        view.load_uri(&url);
+        view.grab_focus();
+        log_line(json!({"event": "oauth-in-app-open"}));
     }
 
     fn yt_signin_close(self: &P, why: &str) {
@@ -5533,6 +5727,24 @@ impl Player {
 }
 
 /// Klavye: odaktaki denetim ve metin alanı önce gelir.
+/// Odak, YouTube oynatıcısı dışındaki bir web sayfasında mı (Google giriş sayfası)? O zaman tuşlar
+/// (Geri ve Ana menü dışında) sayfaya aittir: e-posta, şifre, Enter.
+fn focus_in_other_web(p: &P) -> bool {
+    let Some(f) = gtk::prelude::GtkWindowExt::focus(&p.ui.window) else {
+        return false;
+    };
+    let view = if f.type_().is_a(webkit::WebView::static_type()) {
+        Some(f)
+    } else {
+        f.ancestor(webkit::WebView::static_type())
+    };
+    let Some(view) = view else { return false };
+    match p.web.borrow().as_ref() {
+        Some(w) => view != *w.view.upcast_ref::<gtk::Widget>(),
+        None => true,
+    }
+}
+
 /// Tanılama: odaktaki öğenin görünen metni (düğme etiketi ya da içindeki ilk etiket).
 fn widget_text(w: &gtk::Widget) -> Option<String> {
     if let Some(b) = w.downcast_ref::<gtk::Button>() {
@@ -5584,8 +5796,24 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
             |_| {},
         )
     };
-    let back = key == Key::Back || code == 166;
-    let home = key == Key::HomePage || key == Key::AudioMedia || code == 147;
+    // MediaBox arayüzüyle aynı kural (mediabox-tv/src/input.rs): Geri = KEY_BACK, KEY_EXIT (TV
+    // kumandasının CEC "Exit"i) ve Esc; Ana menü = KEY_HOMEPAGE, KEY_HOME, KEY_ROOT_MENU (CEC "Root
+    // Menu"), KEY_MENU. Esc ve Home yalnız televizyonda ve metin kutusu dışında.
+    let tv = std::env::var_os("YUTUBE_TV").is_some();
+    let in_text = gtk::prelude::GtkWindowExt::focus(&p.ui.window)
+        .map(|f| {
+            f.type_().is_a(gtk::Text::static_type())
+                || f.ancestor(gtk::Entry::static_type()).is_some()
+                || f.type_().is_a(gtk::TextView::static_type())
+        })
+        .unwrap_or(false);
+    let back =
+        key == Key::Back || code == 166 || code == 182 || (tv && !in_text && key == Key::Escape);
+    let home = key == Key::HomePage
+        || key == Key::AudioMedia
+        || code == 147
+        || code == 626
+        || (tv && !in_text && key == Key::Home);
     // OK: XKB'de KEY_OK'un sembolü yok; YuTube'un kendi katmanı onu Return yapar (build-yutube.sh).
     // Odak video panelindeyse OK oynat/duraklat'tır; başka yerde GTK Return ile etkinleştirir.
     let ok = code == 360
@@ -5651,6 +5879,10 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
         }
         return glib::Propagation::Stop;
     }
+    // Google giriş sayfası gibi oynatıcı dışı bir sayfada Geri ve Ana menü dışındaki her tuş sayfanındır.
+    if focus_in_other_web(p) {
+        return glib::Propagation::Proceed;
+    }
     if ok {
         let focus = gtk::prelude::GtkWindowExt::focus(&p.ui.window);
         log_line(json!({"event": "remote", "key": "ok",
@@ -5701,7 +5933,7 @@ fn handle_key(p: &P, key: gdk::Key) -> glib::Propagation {
         || is(gtk::TextView::static_type());
     let on_button = is(gtk::Button::static_type()) || is(gtk::ListBoxRow::static_type());
     let on_scale = is(gtk::Scale::static_type());
-    if in_text {
+    if in_text || focus_in_other_web(p) {
         return glib::Propagation::Proceed;
     }
     let has_video = p.pipeline().is_some();
@@ -6427,7 +6659,6 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     web_bar.append(&web_fallback);
     web_bar.append(&web_close);
     let web_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    web_box.set_vexpand(true);
     web_box.add_css_class("yutube-video");
     web_page.append(&web_bar);
     let watch_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -6444,7 +6675,29 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         .min_content_width(420)
         .build();
     side_scroll.set_size_request(420, -1);
-    watch_row.append(&watch_left);
+    // YouTube'daki gibi: video sütun genişliğinde 16:9 (görünür alanı aşmadan); başlık, açıklama ve
+    // yorumlar altında kaydırılır. Açıklama uzadıkça video küçülmez.
+    let watch_scroll = gtk::ScrolledWindow::builder()
+        .child(&watch_left)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    {
+        let vb = web_box.clone();
+        watch_scroll.add_tick_callback(move |w, _| {
+            let (wd, vh) = (w.width(), w.height());
+            if wd > 0 && vh > 0 {
+                let h = ((wd as f64) * 9.0 / 16.0).round() as i32;
+                let h = h.min(vh).max(180);
+                if vb.height_request() != h {
+                    vb.set_size_request(-1, h);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    watch_row.append(&watch_scroll);
     watch_row.append(&side_scroll);
     web_page.append(&watch_row);
     // İzleme sayfası: başlık, kanal ve hesap işlemleri (Google hesabı bağlıyken görünür).
