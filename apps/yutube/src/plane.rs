@@ -44,6 +44,10 @@ struct Plane {
     rect: [f64; 4],
     frames: u64,
     failed: u64,
+    /// Frames of an older connection given back unshown while a newer one holds the plane.
+    stale: u64,
+    /// Frame messages received from the sinks (IPC received).
+    received: u64,
     suspended: bool,
     shown_at: Option<std::time::Instant>,
 }
@@ -129,6 +133,8 @@ pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
             rect: [0.0; 4],
             frames: 0,
             failed: 0,
+            stale: 0,
+            received: 0,
             suspended: false,
             shown_at: None,
         })
@@ -214,6 +220,15 @@ impl Held {
     }
 }
 
+/// Which sink the plane shows. Every sink (one per video WebKit plays) is its own connection,
+/// numbered in the order they connect; the newest connection takes the plane, an older one
+/// gets it back only once the plane is free again (the newer sink said "clear" or went away).
+/// Without this, two sinks sending at once (an ad and the film, or a video that had not yet
+/// stopped when the next one started) took the plane from each other on every frame.
+fn takes_plane(active: u64, conn: u64) -> bool {
+    active == 0 || conn >= active
+}
+
 fn release(sock: &Arc<OwnedFd>, id: u64) {
     let b = id.to_ne_bytes();
     unsafe {
@@ -237,10 +252,22 @@ fn on_msg(conn: u64, sock: Arc<OwnedFd>, m: Msg, fd: Option<OwnedFd>) {
         };
         match m.kind {
             1 => {
+                pl.received += 1;
                 let Some(fd) = fd else {
                     release(&sock, m.id);
                     return;
                 };
+                if !takes_plane(pl.active, conn) {
+                    // A frame of an earlier video while a later one plays: never shown, given back now.
+                    drop(fd);
+                    release(&sock, m.id);
+                    pl.stale += 1;
+                    if pl.stale == 1 || pl.stale % 300 == 0 {
+                        super::log_line(serde_json::json!({"event": "plane-stale", "conn": conn,
+                            "active": pl.active, "stale": pl.stale}));
+                    }
+                    return;
+                }
                 if pl.active != conn {
                     pl.active = conn;
                     place(pl);
@@ -407,7 +434,8 @@ pub fn start() {
 pub fn stats() -> Option<serde_json::Value> {
     PLANE.with(|p| {
         p.borrow().as_ref().map(|pl| {
-            serde_json::json!({"frames": pl.frames, "failed": pl.failed, "rect": pl.rect,
+            serde_json::json!({"frames": pl.frames, "failed": pl.failed, "stale": pl.stale,
+                "received": pl.received, "rect": pl.rect,
                 "active": pl.active, "visible": pl.offload.is_visible()})
         })
     })
@@ -464,5 +492,23 @@ mod tests {
         assert_eq!(received(&peer), vec![9]);
         // The descriptor is closed with it.
         assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1);
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::takes_plane;
+
+    #[test]
+    fn a_free_plane_takes_any_sink() {
+        assert!(takes_plane(0, 1));
+        assert!(takes_plane(0, 5));
+    }
+
+    #[test]
+    fn the_newest_sink_keeps_the_plane() {
+        assert!(takes_plane(2, 2));
+        assert!(takes_plane(2, 3));
+        assert!(!takes_plane(3, 2), "a frame of an earlier video must not reach the plane");
     }
 }
