@@ -7572,35 +7572,96 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
             r.grab_focus();
         }
     }
-    // Yalnız tanılama: pencerenin gerçek çizim (sunum) hızı, 5 sn'de bir satır.
+    // Diagnostics only: how many video frames reached the screen, 5 s per line.
+    //
+    // The window's frame clock ticks at the output's refresh whether or not a video frame
+    // changed (120 a second on a 120 Hz output while the video is 60), so its rate is reported
+    // as `clock_fps` and never as the video's. A video frame is presented when the commit that
+    // carries its texture is: GTK commits the video subsurface with the window, and Weston's
+    // wp_presentation feedback for that commit arrives in the frame clock's timings. Frames
+    // the window imported but replaced before a commit are `superseded` (never on screen).
+    // `vblanks` counts presentation intervals in refresh periods: a steady 60 fps video on a
+    // 120 Hz output is all 2s.
     if diag_enabled() {
         if let Some(fc) = window.frame_clock() {
-            let n = Rc::new(Cell::new(0u32));
-            let t0 = Rc::new(Cell::new(glib::monotonic_time()));
-            let last = Rc::new(Cell::new(0i64));
-            let late = Rc::new(Cell::new(0u32));
-            let maxgap = Rc::new(Cell::new(0i64));
-            fc.connect_after_paint(move |_| {
-                n.set(n.get() + 1);
-                let now = glib::monotonic_time();
-                if last.get() > 0 {
-                    let gap = now - last.get();
-                    if gap > 25_000 {
-                        late.set(late.get() + 1);
-                    }
-                    maxgap.set(maxgap.get().max(gap));
+            struct Present {
+                t0: i64,
+                ticks: u32,
+                last_frames: u64,
+                pending: std::collections::VecDeque<i64>,
+                presented: u64,
+                superseded: u64,
+                unconfirmed: u64,
+                last_present: i64,
+                vblanks: [u32; 6],
+                max_interval_us: i64,
+            }
+            let st = RefCell::new(Present {
+                t0: glib::monotonic_time(),
+                ticks: 0,
+                last_frames: plane::frames(),
+                pending: Default::default(),
+                presented: 0,
+                superseded: 0,
+                unconfirmed: 0,
+                last_present: 0,
+                vblanks: [0; 6],
+                max_interval_us: 0,
+            });
+            fc.connect_after_paint(move |fc| {
+                let mut s = st.borrow_mut();
+                s.ticks += 1;
+                let frames = plane::frames();
+                let new = frames.saturating_sub(s.last_frames);
+                s.last_frames = frames;
+                if new > 0 {
+                    s.superseded += new - 1;
+                    s.pending.push_back(fc.frame_counter());
                 }
-                last.set(now);
-                if now - t0.get() >= 5_000_000 {
-                    let fps = n.get() as f64 * 1e6 / (now - t0.get()) as f64;
-                    log_line(
-                        json!({"event": "paint-rate", "fps": (fps * 10.0).round() / 10.0,
-                        "late": late.get(), "max_gap_ms": maxgap.get() / 1000, "plane": plane::stats()}),
-                    );
-                    n.set(0);
-                    late.set(0);
-                    maxgap.set(0);
-                    t0.set(now);
+                while let Some(&counter) = s.pending.front() {
+                    let Some(t) = fc.timings(counter) else {
+                        s.pending.pop_front();
+                        s.unconfirmed += 1;
+                        continue;
+                    };
+                    if !t.is_complete() {
+                        break;
+                    }
+                    s.pending.pop_front();
+                    let p = t.presentation_time();
+                    if p <= 0 {
+                        s.unconfirmed += 1;
+                        continue;
+                    }
+                    s.presented += 1;
+                    if s.last_present > 0 {
+                        let interval = p - s.last_present;
+                        s.max_interval_us = s.max_interval_us.max(interval);
+                        let refresh = t.refresh_interval();
+                        if refresh > 0 {
+                            let n = ((interval as f64 / refresh as f64).round() as usize).clamp(0, 5);
+                            s.vblanks[n] += 1;
+                        }
+                    }
+                    s.last_present = p;
+                }
+                let now = glib::monotonic_time();
+                if now - s.t0 >= 5_000_000 {
+                    let secs = (now - s.t0) as f64 / 1e6;
+                    let r = |x: f64| (x * 10.0).round() / 10.0;
+                    log_line(json!({"event": "video-present", "secs": r(secs),
+                        "clock_fps": r(s.ticks as f64 / secs),
+                        "presented": s.presented, "presented_fps": r(s.presented as f64 / secs),
+                        "superseded": s.superseded, "unconfirmed": s.unconfirmed,
+                        "vblanks": s.vblanks, "max_interval_ms": s.max_interval_us / 1000,
+                        "plane": plane::stats()}));
+                    s.t0 = now;
+                    s.ticks = 0;
+                    s.presented = 0;
+                    s.superseded = 0;
+                    s.unconfirmed = 0;
+                    s.vblanks = [0; 6];
+                    s.max_interval_us = 0;
                 }
             });
         }

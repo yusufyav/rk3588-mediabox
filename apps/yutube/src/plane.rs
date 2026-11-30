@@ -430,6 +430,11 @@ pub fn start() {
     });
 }
 
+/// Textures put on the plane so far (one per video frame the window imported).
+pub fn frames() -> u64 {
+    PLANE.with(|p| p.borrow().as_ref().map(|pl| pl.frames).unwrap_or(0))
+}
+
 /// For the 5 s diagnostics line.
 pub fn stats() -> Option<serde_json::Value> {
     PLANE.with(|p| {
