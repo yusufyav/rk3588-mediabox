@@ -1,0 +1,395 @@
+//! Video plane: the YouTube video goes from MPP to a display plane, not through the GPU.
+//!
+//! WebKit's video sink is ours (WEBKIT_GST_CUSTOM_VIDEO_SINK=westerossink, gst/gstyutubeplane.c
+//! in the web process): WebKit never gets a frame, so the page draws nothing where the video
+//! is, and a user style sheet makes the player's backgrounds transparent. The sink sends every
+//! decoded MPP frame (an NV12 dma-buf) over a unix socket (YUTUBE_PLANE_SOCK); a user script
+//! reports the <video> element's box (`set_rect`). Here each frame becomes a
+//! GdkDmabufTexture on a GtkPicture inside a GtkGraphicsOffload right under the WebView: GTK
+//! attaches the dma-buf to a Wayland subsurface below the window, and weston scans it out on
+//! a VOP2 plane under the page. No copy, no conversion, no GPU drawing of the video.
+//!
+//! The holder is a GtkOverlay: its base is a GtkFixed with the offload (placed at the hole),
+//! the WebView is the overlay on top. The holder moves where the view moves (`outer`).
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use std::cell::RefCell;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+
+const MAGIC: u32 = 0x3150_5459;
+const HOLDER_NAME: &str = "yutube-plane";
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Msg {
+    magic: u32,
+    kind: u32,
+    id: u64,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    n_planes: u32,
+    stride: [u32; 3],
+    offset: [u32; 3],
+    modifier: u64,
+    rect: [i32; 4],
+}
+
+struct Plane {
+    under: gtk::Overlay,
+    offload: gtk::GraphicsOffload,
+    picture: gtk::Picture,
+    active: u64,
+    rect: [f64; 4],
+    frames: u64,
+    failed: u64,
+    suspended: bool,
+    shown_at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static PLANE: RefCell<Option<Plane>> = const { RefCell::new(None) };
+}
+
+pub fn socket_path() -> Option<String> {
+    std::env::var("YUTUBE_PLANE_SOCK").ok().filter(|s| !s.is_empty())
+}
+
+pub fn enabled() -> bool {
+    socket_path().is_some()
+}
+
+/// The widget that carries the view: the plane holder when there is one, else the view.
+pub fn outer(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
+    match view.parent().and_then(|p| p.downcast::<gtk::Overlay>().ok()) {
+        Some(o) if o.widget_name() == HOLDER_NAME => o.upcast(),
+        _ => view.clone().upcast(),
+    }
+}
+
+/// Wrap the player view in the plane holder (once per view). Without the plane, the view.
+pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
+    if !enabled() {
+        return view.clone().upcast();
+    }
+    let o = outer(view);
+    if o.widget_name() == HOLDER_NAME {
+        return o;
+    }
+    let picture = gtk::Picture::new();
+    // Fill: the whole frame always goes to the subsurface (YouTube sizes the <video> box to
+    // the video's shape). A partly shown frame makes GTK compute a viewport source that can
+    // fall outside the buffer, which Weston ends the client for.
+    picture.set_content_fit(gtk::ContentFit::Fill);
+    picture.set_can_shrink(true);
+    let offload = gtk::GraphicsOffload::new(Some(&picture));
+    // No black background subsurface: GTK 4.18 sends it a viewport source outside its 1x1
+    // buffer after some resizes (measured: wp_viewport error 2 on the fourth full-screen switch).
+    offload.set_black_background(false);
+    offload.set_visible(false);
+    offload.set_halign(gtk::Align::Start);
+    offload.set_valign(gtk::Align::Start);
+    offload.set_can_target(false);
+    // The video sits as an overlay child of an empty box: overlay children are not measured,
+    // so the video's size never becomes the layout's (a stale full-screen size would make the
+    // window larger than the screen, which Weston ends the client for).
+    let under = gtk::Overlay::new();
+    under.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+    under.add_overlay(&offload);
+    under.set_can_target(false);
+    // The rectangle is clamped to the holder; when the holder changes size (full screen),
+    // the video is placed again.
+    let last = std::cell::Cell::new((0, 0));
+    under.add_tick_callback(move |u, _| {
+        let now = (u.width(), u.height());
+        if now != last.get() {
+            last.set(now);
+            PLANE.with(|p| {
+                if let Some(pl) = p.borrow().as_ref() {
+                    place(pl);
+                }
+            });
+        }
+        glib::ControlFlow::Continue
+    });
+    let ov = gtk::Overlay::new();
+    ov.set_widget_name(HOLDER_NAME);
+    ov.set_child(Some(&under));
+    ov.add_overlay(view);
+    ov.set_measure_overlay(view, true);
+    ov.set_hexpand(true);
+    ov.set_vexpand(true);
+    PLANE.with(|p| {
+        *p.borrow_mut() = Some(Plane {
+            under,
+            offload,
+            picture,
+            active: 0,
+            rect: [0.0; 4],
+            frames: 0,
+            failed: 0,
+            suspended: false,
+            shown_at: None,
+        })
+    });
+    ov.upcast()
+}
+
+fn place(pl: &Plane) {
+    let [x, y, w, h] = pl.rect;
+    // Inside the holder: the video is never clipped (a clipped subsurface is not offloaded).
+    let (aw, ah) = (pl.under.width() as f64, pl.under.height() as f64);
+    let (x, y) = (x.round().max(0.0), y.round().max(0.0));
+    let w = if aw > 0.0 { w.round().min(aw - x) } else { w.round() };
+    let h = if ah > 0.0 { h.round().min(ah - y) } else { h.round() };
+    if w < 2.0 || h < 2.0 || pl.active == 0 || pl.suspended {
+        pl.offload.set_visible(false);
+        return;
+    }
+    pl.offload.set_margin_start(x as i32);
+    pl.offload.set_margin_top(y as i32);
+    pl.offload.set_size_request(w as i32, h as i32);
+    pl.offload.set_visible(true);
+}
+
+/// The layout is about to change (full screen): the video is taken off its subsurface until
+/// the new size has settled. A subsurface that is resized while GTK lays the window out again
+/// gets clipped and re-attached with a viewport source outside its buffer, and Weston ends the
+/// client for that (measured on the Plus: wp_viewport error 2 on the fourth switch).
+pub fn suspend(ms: u64) {
+    PLANE.with(|p| {
+        if let Some(pl) = p.borrow_mut().as_mut() {
+            pl.suspended = true;
+            place(pl);
+        }
+    });
+    glib::timeout_add_local_once(std::time::Duration::from_millis(ms), || {
+        PLANE.with(|p| {
+            if let Some(pl) = p.borrow_mut().as_mut() {
+                pl.suspended = false;
+                place(pl);
+            }
+        });
+    });
+}
+
+/// Where the video is, in the view's logical pixels (from the page's <video> box).
+pub fn set_rect(r: [f64; 4]) {
+    PLANE.with(|p| {
+        if let Some(pl) = p.borrow_mut().as_mut() {
+            if pl.rect != r {
+                pl.rect = r;
+                place(pl);
+                super::log_line(serde_json::json!({"event": "plane-rect", "rect": r}));
+            }
+        }
+    });
+}
+
+/// The frame's modifier as the compositor takes it. MPP frames are linear; YUTUBE_PLANE_MODIFIER
+/// (hex) overrides it for acceptance runs.
+fn modifier(m: u64) -> u64 {
+    std::env::var("YUTUBE_PLANE_MODIFIER")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(m)
+}
+
+fn release(sock: &Arc<OwnedFd>, id: u64) {
+    let b = id.to_ne_bytes();
+    unsafe {
+        libc::send(
+            sock.as_raw_fd(),
+            b.as_ptr() as *const libc::c_void,
+            b.len(),
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        );
+    }
+}
+
+fn on_msg(conn: u64, sock: Arc<OwnedFd>, m: Msg, fd: Option<OwnedFd>) {
+    PLANE.with(|p| {
+        let mut g = p.borrow_mut();
+        let Some(pl) = g.as_mut() else {
+            if m.kind == 1 {
+                release(&sock, m.id);
+            }
+            return;
+        };
+        match m.kind {
+            1 => {
+                let Some(fd) = fd else {
+                    release(&sock, m.id);
+                    return;
+                };
+                if pl.active != conn {
+                    pl.active = conn;
+                    place(pl);
+                    super::log_line(serde_json::json!({"event": "plane-source", "conn": conn,
+                        "w": m.width, "h": m.height, "fourcc": format!("{:08x}", m.fourcc)}));
+                }
+                let display = pl.picture.display();
+                let raw: RawFd = fd.as_raw_fd();
+                let mut b = gdk::DmabufTextureBuilder::new()
+                    .set_display(&display)
+                    .set_width(m.width)
+                    .set_height(m.height)
+                    .set_fourcc(m.fourcc)
+                    .set_modifier(modifier(m.modifier))
+                    .set_premultiplied(true)
+                    .set_n_planes(m.n_planes.min(3));
+                for i in 0..m.n_planes.min(3) {
+                    b = unsafe { b.set_fd(i, raw) }
+                        .set_stride(i, m.stride[i as usize])
+                        .set_offset(i, m.offset[i as usize]);
+                }
+                let id = m.id;
+                let s2 = sock.clone();
+                let r = unsafe {
+                    b.build_with_release_func(move || {
+                        drop(fd);
+                        release(&s2, id);
+                    })
+                };
+                match r {
+                    Ok(t) => {
+                        pl.picture.set_paintable(Some(&t));
+                        pl.frames += 1;
+                        if pl.shown_at.is_none() {
+                            pl.shown_at = Some(std::time::Instant::now());
+                            super::log_line(serde_json::json!({"event": "plane-first-frame",
+                                "rect": pl.rect, "stride": m.stride, "offset": m.offset}));
+                        }
+                    }
+                    Err(e) => {
+                        pl.failed += 1;
+                        if pl.failed == 1 || pl.failed % 300 == 0 {
+                            super::log_line(serde_json::json!({"event": "plane-texture-error",
+                                "error": e.to_string(), "failed": pl.failed}));
+                        }
+                    }
+                }
+            }
+            2 => {}
+            _ => {
+                if pl.active == conn {
+                    pl.picture.set_paintable(gdk::Paintable::NONE);
+                    pl.offload.set_visible(false);
+                    pl.active = 0;
+                    super::log_line(serde_json::json!({"event": "plane-clear", "conn": conn,
+                        "frames": pl.frames}));
+                }
+            }
+        }
+    });
+}
+
+fn reader(conn: u64, sock: Arc<OwnedFd>) {
+    let ctx = glib::MainContext::default();
+    loop {
+        let mut m = Msg::default();
+        let mut cbuf = [0u8; 64];
+        let mut iov = libc::iovec {
+            iov_base: &mut m as *mut Msg as *mut libc::c_void,
+            iov_len: std::mem::size_of::<Msg>(),
+        };
+        let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+        h.msg_iov = &mut iov;
+        h.msg_iovlen = 1;
+        h.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        h.msg_controllen = cbuf.len() as _;
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut h, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        let mut fd = None;
+        if n > 0 {
+            unsafe {
+                let mut c = libc::CMSG_FIRSTHDR(&h);
+                while !c.is_null() {
+                    if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                        let p = libc::CMSG_DATA(c) as *const RawFd;
+                        fd = Some(OwnedFd::from_raw_fd(std::ptr::read_unaligned(p)));
+                    }
+                    c = libc::CMSG_NXTHDR(&h, c);
+                }
+            }
+        }
+        if n <= 0 {
+            let s = sock.clone();
+            ctx.invoke(move || on_msg(conn, s, Msg { kind: 3, ..Default::default() }, None));
+            return;
+        }
+        if n as usize != std::mem::size_of::<Msg>() || m.magic != MAGIC {
+            continue;
+        }
+        let s = sock.clone();
+        ctx.invoke(move || on_msg(conn, s, m, fd));
+    }
+}
+
+/// Listen for the web process's video sink. Called once at start.
+pub fn start() {
+    let Some(path) = socket_path() else { return };
+    let p = std::path::Path::new(&path);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::remove_file(p);
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        super::log_line(serde_json::json!({"event": "plane-listen", "ok": false, "why": "socket"}));
+        return;
+    }
+    let lfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    a.sun_family = libc::AF_UNIX as _;
+    let bytes = path.as_bytes();
+    if bytes.len() >= a.sun_path.len() {
+        return;
+    }
+    for (i, c) in bytes.iter().enumerate() {
+        a.sun_path[i] = *c as _;
+    }
+    let ok = unsafe {
+        libc::bind(
+            lfd.as_raw_fd(),
+            &a as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as _,
+        ) == 0
+            && libc::listen(lfd.as_raw_fd(), 8) == 0
+    };
+    super::log_line(serde_json::json!({"event": "plane-listen", "ok": ok, "path": path}));
+    if !ok {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut n = 0u64;
+        loop {
+            let c = unsafe {
+                libc::accept4(lfd.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+            };
+            if c < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            n += 1;
+            let sock = Arc::new(unsafe { OwnedFd::from_raw_fd(c) });
+            let conn = n;
+            std::thread::spawn(move || reader(conn, sock));
+        }
+    });
+}
+
+/// For the 5 s diagnostics line.
+pub fn stats() -> Option<serde_json::Value> {
+    PLANE.with(|p| {
+        p.borrow().as_ref().map(|pl| {
+            serde_json::json!({"frames": pl.frames, "failed": pl.failed, "rect": pl.rect,
+                "active": pl.active, "visible": pl.offload.is_visible()})
+        })
+    })
+}

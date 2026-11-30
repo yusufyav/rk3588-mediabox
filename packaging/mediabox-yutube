@@ -68,7 +68,7 @@ planned() {
     "$(echo "${mode#*@}" | awk '{ printf "%d", $1 + 0.5 }')" "$scale"
 }
 {
-  printf '[core]\nshell=kiosk\nidle-time=0\n\n[shell]\nlocking=false\n'
+  printf '[core]\nshell=kiosk\nidle-time=0\ngbm-format=argb8888\n\n[shell]\nlocking=false\n'
   # shellcheck disable=SC2086
   if ! planned $line; then
     for status in /sys/class/drm/card*-*/status; do
@@ -89,7 +89,8 @@ rm -f "$RUN"/wayland-*
 # MEDIABOX_YUTUBE_WESTON_FLAGS is for acceptance runs only (e.g. --debug, which
 # lets weston-screenshooter photograph the panel); empty in the product.
 # shellcheck disable=SC2086
-( overlay weston --backend=drm --config="$RUN/weston.ini" --log="$STATE/weston.log" \
+# Mali's EGL lacks what Weston needs to take dma-bufs from GTK (apps/yutube/egldev).
+( LD_PRELOAD="$PREFIX/lib/egldev/libyutube-egldev.so" overlay weston --backend=drm --config="$RUN/weston.ini" --log="$STATE/weston.log" \
     ${MEDIABOX_YUTUBE_WESTON_FLAGS:-} ) &
 compositor=$!
 app=""
@@ -137,7 +138,13 @@ export YUTUBE_TV=1
 # decoder (it is what lets YouTube offer the high resolutions), passing frames
 # through. Measured on the Plus with RGA on: RGA3 25 %, Mali 28-35 %.
 export YUTUBE_RGA_OFF=1
+# The video on a display plane under the page (apps/yutube/src/plane.rs): MPP frames are
+# scanned out by VOP2, not drawn by the GPU. Weston needs an output format with alpha to
+# put the plane under the page.
+export YUTUBE_PLANE=1
 
-( overlay "$PREFIX/bin/yutube-desktop" "$@" ) &
+# The window must not claim to be opaque over the video plane (apps/yutube/egldev/noopaque.c);
+# the application drops LD_PRELOAD before WebKit starts its processes.
+( LD_PRELOAD="$PREFIX/lib/egldev/libyutube-noopaque.so" overlay "$PREFIX/bin/yutube-desktop" "$@" ) &
 app=$!
 wait "$app"

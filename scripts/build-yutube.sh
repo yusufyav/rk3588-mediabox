@@ -59,6 +59,13 @@ mediabox_build_run -- "
     -o \$stage/lib/navguard/libyutube-navguard.so /work/apps/yutube/navguard/navguard.c \\
     \$(pkg-config --cflags webkitgtk-web-process-extension-6.0)
 
+  echo '== egldev (Weston preload: dma-buf feedback and NV12 LINEAR on Mali)'
+  install -d \$stage/lib/egldev
+  aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC \\
+    -o \$stage/lib/egldev/libyutube-egldev.so /work/apps/yutube/egldev/egldev.c
+  aarch64-linux-gnu-gcc -O2 -Wall -Werror -shared -fPIC \\
+    -o \$stage/lib/egldev/libyutube-noopaque.so /work/apps/yutube/egldev/noopaque.c
+
   echo '== yutubemppdec (RGA)'
   rga=/tmp/librga
   git init -q \$rga && git -C \$rga fetch -q --depth 1 $YUTUBE_RGA_REPO $YUTUBE_RGA_REV && git -C \$rga checkout -q FETCH_HEAD
@@ -67,7 +74,7 @@ mediabox_build_run -- "
   # librga is linked by name and found at run time in MediaBox's media runtime,
   # which the web process sandbox has read-only (apps/yutube/sandbox).
   aarch64-linux-gnu-gcc -O2 -Wall -shared -fPIC -o \$plugdir/libgstyutuberga.so \\
-    /work/apps/yutube/gst/gstyutuberga.c -I\$rga/include \\
+    /work/apps/yutube/gst/gstyutuberga.c /work/apps/yutube/gst/gstyutubeplane.c -I\$rga/include \\
     \$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0) \\
     -L\$rga/libs/Linux/gcc-aarch64 -lrga -Wl,-rpath,/opt/rk3588-mediabox/media-runtime/lib
 

@@ -28,6 +28,8 @@ mod account;
 mod follows;
 #[path = "search.rs"]
 mod search;
+#[path = "plane.rs"]
+mod plane;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum AcctPhase {
@@ -139,10 +141,18 @@ struct WebState {
     error: Option<i64>,
 }
 
+/// What full-screen video hid and changed, to put back.
+struct WebFs {
+    hidden: Vec<gtk::Widget>,
+    margins: Vec<(gtk::Widget, [i32; 4])>,
+    made_fullscreen: bool,
+}
+
 /// Görünümü bulunduğu kaptan (tam panel ya da mini) çıkar.
 fn detach_view(view: &webkit::WebView) {
-    if let Some(b) = view.parent().and_then(|w| w.downcast::<gtk::Box>().ok()) {
-        b.remove(view);
+    let w = plane::outer(view);
+    if let Some(b) = w.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
+        b.remove(&w);
     }
 }
 
@@ -523,7 +533,7 @@ struct Player {
     follow_gen: Cell<u64>,
     auto_last: RefCell<Option<String>>,
     /// Oynatıcı tam ekrandayken: pencerenin önceki içeriği ve görünümün geri döneceği kutu.
-    web_fs: RefCell<Option<(gtk::Widget, gtk::Box)>>,
+    web_fs: RefCell<Option<WebFs>>,
     comments_gen: Cell<u64>,
     vinfo: RefCell<VState>,
     save_btns: RefCell<Vec<(String, gtk::CheckButton)>>,
@@ -1247,35 +1257,73 @@ impl Player {
         }
     }
 
+    /// Full-screen video: everything around the view is hidden and the window goes full
+    /// screen; the view stays where it is. Moving it into another container would tear down
+    /// the video plane's subsurface (plane.rs) and the page's GL surface on every switch.
     fn web_fullscreen(&self, view: &webkit::WebView, on: bool) {
         let win = &self.ui.window;
+        if on != self.web_fs.borrow().is_some() {
+            plane::suspend(400);
+        }
         if on {
             if self.web_fs.borrow().is_some() {
                 return;
             }
-            let back = view
-                .parent()
-                .and_then(|w| w.downcast::<gtk::Box>().ok())
-                .unwrap_or_else(|| self.ui.web_box.clone());
-            let Some(prev) = win.child() else { return };
-            detach_view(view);
-            let fs = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            fs.add_css_class("yutube-video");
-            view.set_hexpand(true);
-            view.set_vexpand(true);
-            fs.append(view);
-            win.set_child(Some(&fs));
-            *self.web_fs.borrow_mut() = Some((prev, back));
-            win.fullscreen();
+            let mut hidden: Vec<gtk::Widget> = Vec::new();
+            let mut margins: Vec<(gtk::Widget, [i32; 4])> = Vec::new();
+            let mut w: gtk::Widget = plane::outer(view);
+            while let Some(parent) = w.parent() {
+                if parent == *win.upcast_ref::<gtk::Widget>() {
+                    break;
+                }
+                margins.push((
+                    w.clone(),
+                    [w.margin_start(), w.margin_end(), w.margin_top(), w.margin_bottom()],
+                ));
+                w.set_margin_start(0);
+                w.set_margin_end(0);
+                w.set_margin_top(0);
+                w.set_margin_bottom(0);
+                if !parent.is::<gtk::Stack>() {
+                    let mut c = parent.first_child();
+                    while let Some(ch) = c {
+                        c = ch.next_sibling();
+                        if ch != w && ch.is_visible() {
+                            ch.set_visible(false);
+                            hidden.push(ch);
+                        }
+                    }
+                }
+                if let Some(sc) = parent.downcast_ref::<gtk::ScrolledWindow>() {
+                    sc.vadjustment().set_value(0.0);
+                    sc.hadjustment().set_value(0.0);
+                }
+                w = parent;
+            }
+            // On the television the window is already full screen; only a window this made full
+            // screen goes back.
+            let made_fullscreen = !win.is_fullscreen();
+            *self.web_fs.borrow_mut() = Some(WebFs { hidden, margins, made_fullscreen });
+            if made_fullscreen {
+                win.fullscreen();
+            }
             view.grab_focus();
         } else {
-            let Some((prev, back)) = self.web_fs.borrow_mut().take() else {
+            let Some(fs) = self.web_fs.borrow_mut().take() else {
                 return;
             };
-            detach_view(view);
-            win.set_child(Some(&prev));
-            back.append(view);
-            win.unfullscreen();
+            for (w, m) in fs.margins {
+                w.set_margin_start(m[0]);
+                w.set_margin_end(m[1]);
+                w.set_margin_top(m[2]);
+                w.set_margin_bottom(m[3]);
+            }
+            for w in fs.hidden {
+                w.set_visible(true);
+            }
+            if fs.made_fullscreen {
+                win.unfullscreen();
+            }
         }
         log_line(json!({"event": "web-fullscreen", "on": on}));
     }
@@ -4370,6 +4418,26 @@ impl Player {
             None => log_line(json!({"event": "telemetry-filter-not-ready"})),
         }
         ucm.register_script_message_handler("yutube", None);
+        if plane::enabled() {
+            // The video is on a plane under the page: the page is transparent around it, and
+            // the <video> element's box (CSS px of the player frame, which fills the view) says
+            // where the plane goes.
+            ucm.add_style_sheet(&webkit::UserStyleSheet::new(
+                "html,body,.html5-video-player,.html5-video-container,video{background:transparent!important}",
+                webkit::UserContentInjectedFrames::AllFrames,
+                webkit::UserStyleLevel::User,
+                &[],
+                &[],
+            ));
+            let js = "(function(){if(!/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname))return;var l='';setInterval(function(){var v=document.querySelector('video');var r=v?v.getBoundingClientRect():null;var k=(r&&r.width>0&&r.height>0&&!v.hidden)?[r.left,r.top,r.width,r.height].map(function(x){return Math.round(x*100)/100;}).join(','):'0,0,0,0';if(k!==l){l=k;try{window.webkit.messageHandlers.yutube.postMessage(JSON.stringify({ev:'vrect',r:k}));}catch(e){}}},150);})();";
+            ucm.add_script(&webkit::UserScript::new(
+                js,
+                webkit::UserContentInjectedFrames::AllFrames,
+                webkit::UserScriptInjectionTime::End,
+                &[],
+                &[],
+            ));
+        }
         if vbox_file().is_some() {
             let js = "(function(){if(!/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname))return;var lw=0,lh=0;setInterval(function(){var v=document.querySelector('video');if(!v)return;var r=v.getBoundingClientRect(),d=window.devicePixelRatio||1;var w=Math.round(r.width*d),h=Math.round(r.height*d);if(w!==lw||h!==lh){lw=w;lh=h;try{window.webkit.messageHandlers.yutube.postMessage(JSON.stringify({ev:'vbox',w:w,h:h}));}catch(e){}}},500);})();";
             ucm.add_script(&webkit::UserScript::new(
@@ -4593,7 +4661,12 @@ impl Player {
             }
             true
         });
-        self.ui.web_box.append(&view);
+        if plane::enabled() {
+            // The video is on a plane under the page: the page is transparent where WebKit
+            // punches the video's hole.
+            view.set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
+        }
+        self.ui.web_box.append(&plane::holder(&view));
         // Yalnız tanılama: YUTUBE_DEBUG_SEEK="<sonra_sn>:<hedef_sn>" → oynatıcıda seekTo (atlama testi).
         if diag_enabled() {
             if let Some((after, to)) = std::env::var("YUTUBE_DEBUG_SEEK").ok().and_then(|v| {
@@ -5280,7 +5353,7 @@ impl Player {
             _ => return false,
         };
         detach_view(&view);
-        self.ui.mini_box.append(&view);
+        self.ui.mini_box.append(&plane::outer(&view));
         self.set_mini_title(&id);
         self.ui.mini.set_visible(true);
         self.ui.window.set_title(Some("YuTube"));
@@ -5311,7 +5384,7 @@ impl Player {
             return;
         };
         detach_view(&view);
-        self.ui.web_box.append(&view);
+        self.ui.web_box.append(&plane::outer(&view));
         self.ui.mini.set_visible(false);
         self.ui.window.set_title(Some("YouTube — YuTube"));
         self.ui.stack.set_visible_child_name("web");
@@ -5503,6 +5576,24 @@ impl Player {
                     }
                     log_line(json!({"event": "video-box", "w": w, "h": h}));
                 }
+            }
+            return;
+        }
+        if ev == "vrect" {
+            let r: Vec<f64> = v["r"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if r.len() == 4 {
+                let zoom = self
+                    .web
+                    .borrow()
+                    .as_ref()
+                    .map(|w| w.view.zoom_level())
+                    .unwrap_or(1.0);
+                plane::set_rect([r[0] * zoom, r[1] * zoom, r[2] * zoom, r[3] * zoom]);
             }
             return;
         }
@@ -7481,7 +7572,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
                     let fps = n.get() as f64 * 1e6 / (now - t0.get()) as f64;
                     log_line(
                         json!({"event": "paint-rate", "fps": (fps * 10.0).round() / 10.0,
-                        "late": late.get(), "max_gap_ms": maxgap.get() / 1000}),
+                        "late": late.get(), "max_gap_ms": maxgap.get() / 1000, "plane": plane::stats()}),
                     );
                     n.set(0);
                     late.set(0);
@@ -10454,7 +10545,29 @@ pub fn run() -> glib::ExitCode {
             }
         }
     }
+    // Video plane (YUTUBE_PLANE=1): WebKit's video sink is ours (westerossink), frames go to a
+    // plane under the page (plane.rs). The socket sits in the sandboxed directory above.
+    if std::env::var("YUTUBE_PLANE").as_deref() == Ok("1") && std::env::var_os("YUTUBE_PLANE_SOCK").is_none() {
+        if let Some(d) = std::env::var_os("YUTUBE_VIDEO_BOX").and_then(|b| PathBuf::from(b).parent().map(|d| d.to_path_buf())) {
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::env::set_var("YUTUBE_PLANE_SOCK", d.join("plane.sock"));
+                std::env::set_var("WEBKIT_GST_CUSTOM_VIDEO_SINK", "westerossink");
+                // The plane sink takes 8-bit NV12/NV16: MPP gives 10-bit streams as 8-bit.
+                std::env::set_var("GST_MPP_DEC_DISABLE_NV12_10", "1");
+            }
+        }
+    }
+    // libyutube-noopaque.so is for this process only (plane.rs); WebKit's processes do not
+    // inherit it.
+    if std::env::var("LD_PRELOAD").is_ok_and(|v| v.contains("libyutube-noopaque")) {
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var("LD_PRELOAD");
+        }
+    }
     gst::init().expect("gst init");
+    plane::start();
     let initial = std::env::args()
         .nth(1)
         .map(PathBuf::from)

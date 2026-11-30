@@ -603,11 +603,15 @@ yt_dec_init (YtDec * self)
   gst_object_unref (cs);
 }
 
+gboolean yt_plane_register (GstPlugin * p);
+
 static gboolean
 plugin_init (GstPlugin * p)
 {
   GST_DEBUG_CATEGORY_INIT (yt_debug, "yutuberga", 0, "YuTube RGA");
   yt_log = g_getenv ("YUTUBE_DEBUG") != NULL;
+  if (!yt_plane_register (p))
+    return FALSE;
   if (access ("/dev/rga", F_OK) != 0)
     return TRUE;
   return gst_element_register (p, "yutubergaconvert", GST_RANK_NONE, yt_rga_get_type ())
