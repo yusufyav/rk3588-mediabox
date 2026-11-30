@@ -29,7 +29,7 @@ pub mod session;
 pub mod transport;
 pub mod wire;
 
-pub use session::{Generation, Session, SessionConfig, SessionStats, Submit};
+pub use session::{Generation, ScanoutProof, Session, SessionConfig, SessionStats, Submit};
 pub use wire::{Colour, FrameDescriptor, HdrStatic, Kind, Message, WireError};
 
 /// Where the interface listens unless told otherwise.

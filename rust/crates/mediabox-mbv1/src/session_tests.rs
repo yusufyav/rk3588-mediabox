@@ -35,7 +35,7 @@ fn config() -> SessionConfig {
         full_wait: Duration::from_millis(30),
         stop_wait: Duration::from_millis(300),
         send_timeout: Duration::from_millis(100),
-        gone_grace: Duration::from_millis(80),
+        proof: ScanoutProof::new(),
     }
 }
 
@@ -236,8 +236,11 @@ fn the_interface_going_gives_everything_back_and_ends_the_session() {
     }
     drop(interface);
     settle(|| session.is_gone());
-    // Not at once: the socket closing is not the panel letting go.
+    // Not at once, nor after a while: the socket closing is not the panel
+    // letting go (CR-17). The player stopping is.
+    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(back.load(Ordering::SeqCst), 0);
+    session.config.proof.abandon();
     settle(|| back.load(Ordering::SeqCst) == 3);
     assert_eq!(session.stats().dropped_with_interface, 3);
     let Submit::Gone(_) = session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap() else { panic!() };
@@ -254,6 +257,7 @@ fn a_session_dropped_with_frames_on_the_panel_keeps_them_until_released() {
         session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap();
         interface.read();
     }
+    let proof = Arc::clone(&session.config.proof);
     drop(session);
     // STOP was said and the writing side closed; nothing given back yet.
     let (message, _) = interface.read();
@@ -263,8 +267,12 @@ fn a_session_dropped_with_frames_on_the_panel_keeps_them_until_released() {
     assert_eq!(back.load(Ordering::SeqCst), 0);
     interface.release(1);
     settle(|| back.load(Ordering::SeqCst) == 1);
-    // The interface closing its end gives the rest back.
+    // The interface closing its end does not give the rest back; the
+    // next interface proving the panel clean, or the player stopping, does.
     drop(interface);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(back.load(Ordering::SeqCst), 1);
+    proof.abandon();
     settle(|| back.load(Ordering::SeqCst) == 2);
 }
 
@@ -319,20 +327,60 @@ fn a_stop_then_the_session_dropped_says_stop_once() {
 }
 
 #[test]
-fn frames_held_when_the_interface_goes_are_kept_for_the_grace_then_given_back() {
-    let (session, interface, back) = pair();
+fn frames_held_when_the_interface_goes_stay_held_until_the_next_one_proves_the_panel_clean() {
+    let (player, interface) = UnixStream::pair().unwrap();
+    let interface = Interface { stream: interface };
+    let proof = ScanoutProof::new();
+    let with_proof = SessionConfig { proof: Arc::clone(&proof), ..config() };
+    let session = Session::from_stream(player, with_proof.clone()).unwrap();
+    let back = Arc::new(AtomicUsize::new(0));
     let fd = memfd("f", 4096);
     let generation = session.begin();
     session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap();
-    let gone_at = Instant::now();
+    interface.read();
     drop(interface);
     settle(|| session.is_gone());
-    // Nothing more is sent at once...
+    // Nothing more is sent...
     assert!(matches!(session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap(), Submit::Gone(_)));
     assert_eq!(back.load(Ordering::SeqCst), 1, "only the refused one is back");
+    // ...and the held frame is not given back for time passing: the panel
+    // may still show it.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(back.load(Ordering::SeqCst), 1, "given back on a timer");
+    // The next interface: a connection that is only accepted, nothing
+    // released yet, proves nothing.
+    let (player, interface) = UnixStream::pair().unwrap();
+    let interface = Interface { stream: interface };
+    let next = Session::from_stream(player, with_proof).unwrap();
+    let generation = next.begin();
+    let next_back = Arc::new(AtomicUsize::new(0));
+    next.submit(generation, frame(), &[fd.as_fd()], Buffer(next_back.clone())).unwrap();
+    let _sent = interface.read();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(back.load(Ordering::SeqCst), 1);
+    // Its first RELEASE: it found the panel clean. Now it goes back.
+    interface.release(1);
     settle(|| back.load(Ordering::SeqCst) == 2);
-    // ...but the held frame went back only after the grace.
-    assert!(gone_at.elapsed() >= Duration::from_millis(75));
+    assert_eq!(proof.confirmations(), 1);
+    assert_eq!(session.stats().dropped_with_interface, 1);
+}
+
+#[test]
+fn frames_held_for_a_gone_interface_go_back_when_the_player_stops() {
+    let (player, interface) = UnixStream::pair().unwrap();
+    let proof = ScanoutProof::new();
+    let session = Session::from_stream(player, SessionConfig { proof: Arc::clone(&proof), ..config() }).unwrap();
+    let back = Arc::new(AtomicUsize::new(0));
+    let fd = memfd("f", 4096);
+    let generation = session.begin();
+    session.submit(generation, frame(), &[fd.as_fd()], Buffer(back.clone())).unwrap();
+    drop(interface);
+    settle(|| session.is_gone());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(back.load(Ordering::SeqCst), 0);
+    proof.abandon();
+    settle(|| back.load(Ordering::SeqCst) == 1);
+    assert_eq!(proof.confirmations(), 0);
 }
 
 #[test]

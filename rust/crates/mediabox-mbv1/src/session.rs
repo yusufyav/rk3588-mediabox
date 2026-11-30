@@ -12,8 +12,9 @@
 //! giving it back. The session drops a `T` only when:
 //!
 //! * the interface releases its id;
-//! * the interface has gone (its end of the socket closed: it holds nothing
-//!   any more, and the panel no longer scans anything of this player out);
+//! * the interface has gone and a later interface proved the panel clean,
+//!   or the player stopped ([`ScanoutProof`]; a closed socket alone is not
+//!   proof that the panel no longer scans these buffers out);
 //! * the frame was never sent ([`Submit::Full`], [`Submit::Stale`],
 //!   [`Submit::Gone`] hand it back to the caller instead).
 //!
@@ -42,7 +43,7 @@ use std::time::{Duration, Instant};
 use crate::transport;
 use crate::wire::{self, FrameDescriptor, HdrStatic, Kind, REPLY};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// Frames with the interface at once. vo_mediabox: 4; mediabox-live: 6
     /// (two committed, one waiting for its vblank, one release on the wire,
@@ -56,20 +57,11 @@ pub struct SessionConfig {
     /// How long one `sendmsg` may block (SO_SNDTIMEO): an interface that has
     /// stopped reading must not hang the player's streaming thread.
     pub send_timeout: Duration,
-    /// How long frames still held are kept after the interface closed its
-    /// end before they go back to the decoder. A closed socket is not proof
-    /// that the panel stopped scanning them out: the interface's DRM file
-    /// can outlive its process (mediabox-tv-ui keeps it in systemd's fd store
-    /// across a restart), and its framebuffers with it until the next
-    /// instance or the kernel takes them off. Bounded, so a player that goes
-    /// on is not left without buffers for good.
-    ///
-    /// Measured on the RK3588 (2026-11-30, mediabox-tv SIGKILLed while a
-    /// film played): the player read the socket's end 88 ms after the
-    /// signal, and the video plane went on scanning its frame out until
-    /// 1098 ms -- the dying process's DRM file closed a second after its
-    /// socket. 3 s is three times that gap.
-    pub gone_grace: Duration,
+    /// Frames still held when the interface goes are given back on proof
+    /// that the panel no longer scans them out, never on a timer (CR-17;
+    /// see [`ScanoutProof`]). One proof per player, shared by its sessions
+    /// one after another.
+    pub proof: Arc<ScanoutProof>,
 }
 
 impl Default for SessionConfig {
@@ -79,8 +71,68 @@ impl Default for SessionConfig {
             full_wait: Duration::from_millis(40),
             stop_wait: Duration::from_millis(500),
             send_timeout: Duration::from_millis(200),
-            gone_grace: Duration::from_millis(3000),
+            proof: ScanoutProof::new(),
         }
+    }
+}
+
+/// Proof that frames held for an interface that went are no longer scanned
+/// out (CR-17).
+///
+/// A closed socket is not that proof, and neither is a time: mediabox-tv
+/// keeps its DRM file in systemd's fd store across a restart, so a killed
+/// interface's framebuffers -- and the player's buffers in them -- stay on
+/// the panel until the next instance closes that file (measured on the
+/// RK3588: plane off 1098 ms after a SIGKILL, the socket gone at 88 ms).
+/// The interface reads nothing from a player until no video plane holds a
+/// framebuffer of a process before it (mediabox-tv `Sink::check_clean`), so
+/// the first RELEASE on a later connection is the proof: everything an
+/// earlier interface scanned out is off the panel. Until then, or until the
+/// player stops for good ([`ScanoutProof::abandon`]: nothing it decodes any
+/// more can be drawn into them), they stay held.
+///
+/// No wire change: a RELEASE is what the interface always sends.
+#[derive(Debug, Default)]
+pub struct ScanoutProof {
+    /// Confirmations so far, and whether the player gave up.
+    state: Mutex<(u64, bool)>,
+    changed: Condvar,
+}
+
+impl ScanoutProof {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (u64, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A connection got its first RELEASE: the interface serving it found
+    /// the panel clean.
+    pub fn confirm(&self) {
+        self.lock().0 += 1;
+        self.changed.notify_all();
+    }
+
+    /// The player stops: what it held for a gone interface can go back.
+    pub fn abandon(&self) {
+        self.lock().1 = true;
+        self.changed.notify_all();
+    }
+
+    pub fn confirmations(&self) -> u64 {
+        self.lock().0
+    }
+
+    /// Waits for a confirmation after `seen`, or the player giving up.
+    /// Whether it was a confirmation.
+    fn wait_after(&self, seen: u64) -> bool {
+        let mut state = self.lock();
+        while state.0 <= seen && !state.1 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.0 > seen
     }
 }
 
@@ -196,8 +248,8 @@ impl<T: Send + 'static> Session<T> {
             released: Condvar::new(),
         });
         let theirs = Arc::clone(&shared);
-        let grace = config.gone_grace;
-        std::thread::Builder::new().name("mbv1-release".into()).spawn(move || read_releases(reader, theirs, grace))?;
+        let proof = Arc::clone(&config.proof);
+        std::thread::Builder::new().name("mbv1-release".into()).spawn(move || read_releases(reader, theirs, proof))?;
         Ok(Self { stream, shared, config })
     }
 
@@ -394,8 +446,9 @@ impl<T: Send + 'static> Drop for Session<T> {
 /// The release reader: one per connection, alive until the interface closes
 /// its end. Gives each held buffer back on its RELEASE, and all of them when
 /// the interface goes.
-fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>, grace: Duration) {
+fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>, proof: Arc<ScanoutProof>) {
     let mut reply = [0u8; REPLY];
+    let mut confirmed = false;
     loop {
         if reader.read_exact(&mut reply).is_err() {
             break;
@@ -408,6 +461,9 @@ fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>, grace: Durat
                     state.held.remove(at);
                     state.stats.released += 1;
                     shared.released.notify_all();
+                    if !std::mem::replace(&mut confirmed, true) {
+                        proof.confirm();
+                    }
                 }
                 None => state.stats.unknown_releases += 1,
             },
@@ -415,16 +471,24 @@ fn read_releases<T>(mut reader: UnixStream, shared: Arc<Shared<T>>, grace: Durat
         }
     }
     // Gone: nothing more is sent, and whoever waits for a release is told.
+    let seen = proof.confirmations();
     let mut state = shared.lock();
     state.gone = true;
     shared.released.notify_all();
     if state.held.is_empty() {
         return;
     }
+    let held = state.held.len();
     drop(state);
-    // Held a while longer (`SessionConfig::gone_grace`): the socket closing
-    // is not the panel letting go of them.
-    std::thread::sleep(grace);
+    // Held until the panel is proven clean of them (`ScanoutProof`): the
+    // socket closing is not the panel letting go of them.
+    let gone_at = Instant::now();
+    let proven = proof.wait_after(seen);
+    eprintln!(
+        "mbv1: {held} frame(s) held for the interface that went, given back after {} ms ({})",
+        gone_at.elapsed().as_millis(),
+        if proven { "the next interface found the panel clean" } else { "the player stopped" }
+    );
     let mut state = shared.lock();
     state.stats.dropped_with_interface += state.held.len() as u64;
     state.held.clear();

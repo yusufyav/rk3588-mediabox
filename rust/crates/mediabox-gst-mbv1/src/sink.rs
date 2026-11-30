@@ -31,7 +31,7 @@ use gst_base::prelude::*;
 use gst_base::subclass::prelude::*;
 use gst_video::subclass::prelude::*;
 use mediabox_mbv1::wire::{FrameDescriptor, HdrStatic};
-use mediabox_mbv1::{Generation, Session, SessionConfig, Submit};
+use mediabox_mbv1::{Generation, ScanoutProof, Session, SessionConfig, Submit};
 
 use crate::describe::{self, Described, NotScanout};
 
@@ -86,6 +86,10 @@ impl Trace {
 #[derive(Default)]
 struct State {
     session: Option<Arc<Session<gst::Buffer>>>,
+    /// One for every session of this run, one after another: frames held
+    /// for an interface that went go back when a later one proves the
+    /// panel clean, or when this sink stops (CR-17).
+    proof: Arc<ScanoutProof>,
     generation: Option<Generation>,
     described: Option<Described>,
     /// What the interface was last told the picture is.
@@ -123,7 +127,8 @@ impl Imp {
     fn connect(&self, state: &mut State) -> Result<(), std::io::Error> {
         let socket = lock(&self.settings).socket.clone();
         state.last_try = Some(Instant::now());
-        let session = Arc::new(Session::connect(&socket, SessionConfig::default())?);
+        let config = SessionConfig { proof: Arc::clone(&state.proof), ..SessionConfig::default() };
+        let session = Arc::new(Session::connect(&socket, config)?);
         state.generation = Some(session.begin());
         state.session = Some(session);
         state.hdr_sent = None;
@@ -443,6 +448,9 @@ impl BaseSinkImpl for Imp {
             );
         }
         state.generation = None;
+        // Nothing this sink decodes any more can be drawn into frames held
+        // for an interface that went: they can go back (CR-17).
+        state.proof.abandon();
         if let Some(mut trace) = state.trace.take() {
             let _ = trace.0.flush();
         }
