@@ -3,7 +3,7 @@
 //! into mediaboxmbv1sink, commanded line by line.
 //!
 //!   mbv1-play <file>
-//!     stdin:  play | pause | toggle | seek <+/-seconds> | refresh | quit
+//!     stdin:  play | pause | toggle | seek <+/-seconds> | quit
 //!     stdout: pos <ms> <duration ms> <playing|paused|ended> <frames sent>
 //!             four times a second
 //!
@@ -112,15 +112,6 @@ fn main() {
                     ended = false;
                 }
             }
-            // The window moved while nothing plays: the interface places a
-            // film where it is told when a frame arrives, so the frame on the
-            // panel is sent again -- an accurate flushing seek to where it is,
-            // which pre-rolls that same frame.
-            (Some("refresh"), _) if !playing || ended => {
-                let at = if ended { duration.saturating_sub(20) } else { position };
-                let _ = pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::ClockTime::from_mseconds(at));
-            }
-            (Some("refresh"), _) => {}
             (Some("quit"), _) => break,
             _ => eprintln!("mbv1-play: what is {command:?}?"),
         }
