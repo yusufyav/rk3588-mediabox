@@ -4308,3 +4308,7 @@ pub mod pace {
         Some((frames, median as f64 / 1000.0, *gaps.last().unwrap() as f64 / 1000.0, late))
     }
 }
+
+#[cfg(test)]
+#[path = "mbv1_compat_tests.rs"]
+mod mbv1_compat_tests;

@@ -1,0 +1,15 @@
+# MBV1: how a player hands decoded frames to the interface's video plane.
+#
+# The wire and its bookkeeping, shared by the players that speak it
+# (mediabox-live, the GStreamer sink rust/crates/mediabox-gst-mbv1) and
+# tested against the interface's own reader (mediabox-tv) and mpv's
+# vo_mediabox. No GStreamer, no Slint: libc only, so any of them can use it
+# without pulling another's dependency tree.
+[package]
+name = "mediabox-mbv1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true

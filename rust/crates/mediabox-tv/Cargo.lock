@@ -2777,6 +2777,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediabox-mbv1"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mediabox-platform"
 version = "0.1.0"
 dependencies = [
@@ -2802,6 +2809,7 @@ dependencies = [
  "libc",
  "log",
  "mediabox-core",
+ "mediabox-mbv1",
  "mediabox-platform",
  "raw-window-handle",
  "reqwest",

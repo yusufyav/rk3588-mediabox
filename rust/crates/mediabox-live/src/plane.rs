@@ -32,26 +32,19 @@
 //! for a release and is otherwise not sent (it was never on the panel).
 
 use std::io::Read;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const MAGIC: u32 = 0x3156_424d;
-/// A frame with its due time (`TIMED` bytes): the interface reads the 8
-/// more by this kind, the socket being a stream.
-const FRAME_TIMED: u32 = 5;
-const STOP: u32 = 1;
-const RELEASE: u32 = 2;
-const HDR: u32 = 3;
-/// The programme has no picture (a radio service): the interface takes
-/// down what it put up for one (mediabox-tv's veil) until the next STOP.
-const NO_PICTURE: u32 = 6;
-const MESSAGE: usize = 88;
-const TIMED: usize = MESSAGE + 8;
-const REPLY: usize = 16;
-const MAX_FDS: usize = 4;
+// The bytes and the socket are the shared MBV1 crate's (mediabox-mbv1),
+// byte for byte what this file wrote before it (its golden tests). What
+// stays here is this player's own: what it holds and when it lets go.
+use mediabox_mbv1::transport;
+use mediabox_mbv1::wire::{self, Colour, FrameDescriptor, HdrStatic, Kind, REPLY};
+
+const MAX_FDS: usize = wire::MAX_PLANES;
 
 /// Frames with the interface at once: vo_mediabox's MBV_IN_FLIGHT, for the
 /// same reason (two committed, one waiting for the vblank, one release on the
@@ -136,10 +129,7 @@ impl Plane {
                         break error.to_string();
                     }
                     let Some(plane) = weak.upgrade() else { return };
-                    let magic = u32::from_le_bytes(reply[0..4].try_into().unwrap());
-                    let kind = u32::from_le_bytes(reply[4..8].try_into().unwrap());
-                    let id = u64::from_le_bytes(reply[8..16].try_into().unwrap());
-                    if magic == MAGIC && kind == RELEASE {
+                    if let Ok(id) = wire::decode_release(&reply) {
                         plane.release(id);
                     }
                 };
@@ -182,6 +172,13 @@ impl Plane {
     /// Put `picture` on the plane, keeping `sample` until the interface gives
     /// it back. Called when the frame is due: the interface shows it at its
     /// next vertical blank.
+    ///
+    /// Only `due_ns` goes on the wire (FRAME_TIMED's last 8 bytes), with the
+    /// frame's id. `generation` and `pts_ns` are for this player's own trace
+    /// and timeline: MBV1 carries no generation and no PTS. A channel's
+    /// frames are kept from the next channel's here, before the wire (the
+    /// sink's `buffer.offset_end() != generation` test in engine.rs), and by
+    /// `stop` between channels.
     pub fn send(
         &self,
         picture: &Picture,
@@ -219,25 +216,21 @@ impl Plane {
             return Sent::Dropped;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let mut message = [0u8; TIMED];
-        put32(&mut message, 0, MAGIC);
-        put32(&mut message, 4, FRAME_TIMED);
-        message[8..16].copy_from_slice(&id.to_le_bytes());
-        put32(&mut message, 16, picture.fourcc);
-        put32(&mut message, 20, picture.width);
-        put32(&mut message, 24, picture.height);
-        put32(&mut message, 28, picture.planes as u32);
-        for i in 0..4 {
-            put32(&mut message, 32 + i * 4, picture.pitches[i]);
-            put32(&mut message, 48 + i * 4, picture.offsets[i]);
+        let message = FrameDescriptor {
+            id,
+            fourcc: picture.fourcc,
+            width: picture.width,
+            height: picture.height,
+            planes: picture.planes as u32,
+            pitches: picture.pitches,
+            offsets: picture.offsets,
+            modifier: picture.modifier,
+            colour: Colour::from_flags(picture.colour),
+            display: picture.display,
+            due_ns: Some(due_ns),
         }
-        message[64..72].copy_from_slice(&picture.modifier.to_le_bytes());
-        put32(&mut message, 72, picture.planes as u32);
-        put32(&mut message, 76, picture.colour);
-        put32(&mut message, 80, picture.display.0);
-        put32(&mut message, 84, picture.display.1);
-        message[MESSAGE..TIMED].copy_from_slice(&due_ns.to_le_bytes());
-        if let Err(error) = self.send_message(&message, &picture.fds[..picture.planes]) {
+        .encode();
+        if let Err(error) = self.send_message(message.as_bytes(), &picture.fds[..picture.planes]) {
             eprintln!("mediabox-live: kare gönderilemedi: {error}");
             state.gone = true;
             return Sent::Gone;
@@ -260,11 +253,8 @@ impl Plane {
     /// or PQ. Broadcast carries no mastering metadata in the transport
     /// stream's caps, so only the curve is sent.
     pub fn send_hdr(&self, eotf: u8) {
-        let mut message = [0u8; MESSAGE];
-        put32(&mut message, 0, MAGIC);
-        put32(&mut message, 4, HDR);
-        put32(&mut message, 8, u32::from(eotf));
-        if let Err(error) = self.send_message(&message, &[]) {
+        let message = HdrStatic { eotf, ..HdrStatic::default() }.encode();
+        if let Err(error) = self.send_message(message.as_bytes(), &[]) {
             eprintln!("mediabox-live: HDR bilgisi gönderilemedi: {error}");
         }
     }
@@ -272,10 +262,7 @@ impl Plane {
     /// The programme has no picture: nothing comes until the next channel's.
     pub fn no_picture(&self) {
         mediabox_core::timeline!("plane-no-picture");
-        let mut message = [0u8; MESSAGE];
-        put32(&mut message, 0, MAGIC);
-        put32(&mut message, 4, NO_PICTURE);
-        if let Err(error) = self.send_message(&message, &[]) {
+        if let Err(error) = self.send_message(wire::control(Kind::NoPicture).as_bytes(), &[]) {
             eprintln!("mediabox-live: görüntüsüz servis bildirilemedi: {error}");
         }
     }
@@ -300,10 +287,7 @@ impl Plane {
     /// still scanning out.
     pub fn stop(&self) {
         mediabox_core::timeline!("plane-stop", "held={}", self.held());
-        let mut message = [0u8; MESSAGE];
-        put32(&mut message, 0, MAGIC);
-        put32(&mut message, 4, STOP);
-        if self.send_message(&message, &[]).is_err() {
+        if self.send_message(wire::control(Kind::Stop).as_bytes(), &[]).is_err() {
             return;
         }
         let mut state = self.lock();
@@ -323,41 +307,16 @@ impl Plane {
         }
     }
 
+    /// One whole message (mediabox-mbv1's transport: `EINTR` retried, a
+    /// short write an error -- before, a short write passed as sent and the
+    /// stream was out of step from there).
     fn send_message(&self, message: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
         let fds = &fds[..fds.len().min(MAX_FDS)];
-        let mut iov = libc::iovec { iov_base: message.as_ptr() as *mut libc::c_void, iov_len: message.len() };
-        // CMSG_SPACE(4 * sizeof(int)) with room to spare, aligned for cmsghdr.
-        let mut control = [0u64; 8];
-        // SAFETY: zeroed msghdr, pointers into live stack buffers; the control
-        // buffer is filled through the CMSG macros within its own length.
-        unsafe {
-            let mut header: libc::msghdr = std::mem::zeroed();
-            header.msg_iov = &mut iov;
-            header.msg_iovlen = 1;
-            if !fds.is_empty() {
-                let bytes = std::mem::size_of_val(fds) as u32;
-                header.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-                header.msg_controllen = libc::CMSG_SPACE(bytes) as _;
-                let cmsg = libc::CMSG_FIRSTHDR(&header);
-                (*cmsg).cmsg_level = libc::SOL_SOCKET;
-                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(bytes) as _;
-                std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg) as *mut RawFd, fds.len());
-            }
-            loop {
-                if libc::sendmsg(self.stream.as_raw_fd(), &header, libc::MSG_NOSIGNAL) >= 0 {
-                    return Ok(());
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
-        }
+        // SAFETY: the descriptors are the dma-bufs of the sample being sent
+        // (`picture` from its buffer's memories): the caller holds that
+        // sample, and with it every descriptor, open for this whole call.
+        let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(|fd| unsafe { BorrowedFd::borrow_raw(*fd) }).collect();
+        transport::send(self.stream.as_fd(), message, &borrowed)
     }
-}
-
-fn put32(message: &mut [u8], at: usize, value: u32) {
-    message[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 

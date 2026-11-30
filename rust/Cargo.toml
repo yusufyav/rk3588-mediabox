@@ -5,6 +5,7 @@ members = [
     "crates/mediabox-dvb",
     "crates/mediabox-cec",
     "crates/mediabox-input",
+    "crates/mediabox-mbv1",
     "crates/mediabox-platform",
     "crates/mediaboxd-rs",
     "crates/mediaboxctl",

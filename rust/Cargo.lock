@@ -545,6 +545,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediabox-mbv1"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mediabox-platform"
 version = "0.1.0"
 dependencies = [

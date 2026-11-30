@@ -395,8 +395,16 @@ dependencies = [
  "gstreamer-video",
  "libc",
  "mediabox-core",
+ "mediabox-mbv1",
  "pkg-config",
  "serde_json",
+]
+
+[[package]]
+name = "mediabox-mbv1"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
