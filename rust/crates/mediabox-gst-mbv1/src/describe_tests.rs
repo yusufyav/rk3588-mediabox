@@ -189,3 +189,113 @@ fn mppvideodec_s_dma_buf_caps_read_as_linear_nv12() {
     let described = describe(&caps).unwrap();
     assert_eq!((described.fourcc, described.modifier, described.colour.encoding), (DRM_NV12, 0, 1));
 }
+
+/// An NV12 buffer of one dma-buf memory: `fd_size` bytes behind it, the
+/// memory claiming `size`, the meta's offsets and strides as given.
+fn nv12_buffer(fd_size: usize, size: usize, offsets: &[usize], strides: &[i32]) -> gst::Buffer {
+    let allocator = gst_allocators::DmaBufAllocator::new();
+    // SAFETY: the allocator takes ownership of the descriptor.
+    let memory = unsafe { allocator.alloc_dmabuf(memfd(fd_size), size) }.unwrap();
+    let mut buffer = gst::Buffer::new();
+    {
+        let buffer = buffer.get_mut().unwrap();
+        buffer.append_memory(memory);
+        gst_video::VideoMeta::add_full(buffer, gst_video::VideoFrameFlags::empty(), gst_video::VideoFormat::Nv12, 1920, 1080, offsets, strides)
+            .unwrap();
+    }
+    buffer
+}
+
+const MPP_1080P: usize = 1920 * 1088 * 3 / 2;
+
+#[test]
+fn a_pitch_shorter_than_a_row_is_refused() {
+    init();
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let buffer = nv12_buffer(MPP_1080P, MPP_1080P, &[0, 1920 * 1088], &[1280, 1920]);
+    assert!(matches!(planes(&described, &buffer), Err(NotScanout::Layout(why)) if why.contains("shorter")));
+}
+
+#[test]
+fn a_chroma_plane_that_starts_inside_but_ends_outside_is_refused() {
+    init();
+    // MPP's offsets (1088 rows of luma) in a buffer cut to 1080: the chroma
+    // starts inside the memory and runs 12 KiB past it. Checked by its start
+    // alone, as before, this went to the display controller.
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let short = 1920 * 1080 * 3 / 2;
+    let buffer = nv12_buffer(short, short, &[0, 1920 * 1088], &[1920, 1920]);
+    assert!(matches!(planes(&described, &buffer), Err(NotScanout::Layout(_))));
+}
+
+#[test]
+fn a_memory_claiming_more_than_its_dma_buf_holds_is_refused() {
+    init();
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let buffer = nv12_buffer(1920 * 1080, MPP_1080P, &[0, 1920 * 1088], &[1920, 1920]);
+    assert!(matches!(planes(&described, &buffer), Err(NotScanout::Layout(why)) if why.contains("dma-buf")), "{:?}", planes(&described, &buffer));
+}
+
+#[test]
+fn nv12_with_one_plane_is_refused() {
+    init();
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let allocator = gst_allocators::DmaBufAllocator::new();
+    // SAFETY: the allocator takes ownership of the descriptor.
+    let memory = unsafe { allocator.alloc_dmabuf(memfd(MPP_1080P), MPP_1080P) }.unwrap();
+    let mut buffer = gst::Buffer::new();
+    {
+        let buffer = buffer.get_mut().unwrap();
+        buffer.append_memory(memory);
+        gst_video::VideoMeta::add_full(buffer, gst_video::VideoFrameFlags::empty(), gst_video::VideoFormat::Gray8, 1920, 1080, &[0], &[1920])
+            .unwrap();
+    }
+    assert!(matches!(planes(&described, &buffer), Err(NotScanout::Layout(why)) if why.contains("1 planes")));
+}
+
+#[test]
+fn a_plane_spanning_two_memories_is_refused() {
+    init();
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let allocator = gst_allocators::DmaBufAllocator::new();
+    let luma = 1920 * 1088;
+    let mut buffer = gst::Buffer::new();
+    {
+        let buffer = buffer.get_mut().unwrap();
+        // SAFETY: the allocator takes ownership of each descriptor.
+        buffer.append_memory(unsafe { allocator.alloc_dmabuf(memfd(luma + 4096), luma + 4096) }.unwrap());
+        buffer.append_memory(unsafe { allocator.alloc_dmabuf(memfd(luma), luma) }.unwrap());
+        gst_video::VideoMeta::add_full(buffer, gst_video::VideoFrameFlags::empty(), gst_video::VideoFormat::Nv12, 1920, 1080, &[0, luma], &[1920, 1920])
+            .unwrap();
+    }
+    assert!(matches!(planes(&described, &buffer), Err(NotScanout::Layout(why)) if why.contains("memories")));
+}
+
+#[test]
+fn planes_in_a_separate_memory_each_are_taken() {
+    init();
+    let described = describe(&caps("NV12", "bt709")).unwrap();
+    let allocator = gst_allocators::DmaBufAllocator::new();
+    let luma = 1920 * 1088;
+    let mut buffer = gst::Buffer::new();
+    {
+        let buffer = buffer.get_mut().unwrap();
+        // SAFETY: the allocator takes ownership of each descriptor.
+        buffer.append_memory(unsafe { allocator.alloc_dmabuf(memfd(luma), luma) }.unwrap());
+        buffer.append_memory(unsafe { allocator.alloc_dmabuf(memfd(luma / 2), luma / 2) }.unwrap());
+        gst_video::VideoMeta::add_full(buffer, gst_video::VideoFrameFlags::empty(), gst_video::VideoFormat::Nv12, 1920, 1080, &[0, luma], &[1920, 1920])
+            .unwrap();
+    }
+    let planes = planes(&described, &buffer).unwrap();
+    assert_ne!(planes.fds[0], planes.fds[1]);
+    assert_eq!(&planes.offsets[..2], &[0, 0], "each plane at the start of its own dma-buf");
+}
+
+#[test]
+fn nv15_rows_are_five_bytes_for_four_samples() {
+    assert_eq!(plane_shapes(DRM_NV15, 1920, 1080), Some([(1080, 2400), (540, 2400)]));
+    assert_eq!(plane_shapes(DRM_NV15, 3840, 2160), Some([(2160, 4800), (1080, 4800)]));
+    assert_eq!(plane_shapes(DRM_NV12, 1919, 1079), Some([(1079, 1919), (540, 1920)]));
+    assert_eq!(plane_shapes(DRM_NV16, 1920, 1080), Some([(1080, 1920), (1080, 1920)]));
+    assert_eq!(plane_shapes(0, 1, 1), None);
+}

@@ -176,35 +176,103 @@ pub enum NotScanout {
     Layout(String),
 }
 
+/// A LINEAR plane's shape: how many rows it has and the fewest bytes a row
+/// of it holds, for the formats the plane takes.
+///
+/// NV12 and NV15 are 4:2:0 (the chroma plane half as tall), NV16 4:2:2 (as
+/// tall); the chroma plane interleaves Cb and Cr, so its row is as many
+/// bytes as the luma's. NV15 packs four 10-bit samples in five bytes.
+pub fn plane_shapes(fourcc: u32, width: u32, height: u32) -> Option<[(u64, u64); 2]> {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let half = h.div_ceil(2);
+    let even = w.div_ceil(2) * 2;
+    Some(match fourcc {
+        DRM_NV12 => [(h, w), (half, even)],
+        DRM_NV16 => [(h, w), (h, even)],
+        DRM_NV15 => {
+            let row = (w * 10).div_ceil(8);
+            let chroma = (even * 10).div_ceil(8);
+            [(h, row), (half, chroma)]
+        }
+        _ => return None,
+    })
+}
+
+/// How many bytes the dma-buf behind `fd` has (DMA_BUF's llseek reports
+/// its size at SEEK_END; the position is not used by anyone).
+fn dmabuf_size(fd: std::os::fd::RawFd) -> Option<u64> {
+    // SAFETY: lseek on a descriptor the buffer holds open for this call; a
+    // failure is a -1 and nothing else.
+    let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+    u64::try_from(end).ok()
+}
+
 /// Where each plane of `buffer` lies: by its GstVideoMeta, or the caps'
 /// layout when it has none. Nothing is copied, nothing mapped.
+///
+/// Every plane is checked whole, not only where it starts: as many planes
+/// as the format has, a pitch no shorter than a row, and the plane's last
+/// byte -- offset + pitch * (rows - 1) + row -- inside one memory of the
+/// buffer and inside the dma-buf itself. A frame that fails is not sent: the
+/// display controller would read past its buffer (another frame, or memory
+/// that is not a frame at all). A tiled (non-LINEAR) layout's size is the
+/// modifier's own business and only its start is checked.
 pub fn planes(described: &Described, buffer: &gst::BufferRef) -> Result<Planes, NotScanout> {
     let (count, offsets, strides): (usize, Vec<usize>, Vec<i32>) = match buffer.meta::<gst_video::VideoMeta>() {
         Some(meta) => (meta.n_planes() as usize, meta.offset().to_vec(), meta.stride().to_vec()),
         None => (described.planes, described.offsets[..described.planes].to_vec(), described.strides[..described.planes].to_vec()),
     };
-    let count = count.min(MAX_PLANES);
-    if count == 0 {
-        return Err(NotScanout::Layout("no planes".into()));
+    let shapes = plane_shapes(described.fourcc, described.width, described.height);
+    if count == 0 || count > MAX_PLANES || shapes.is_some_and(|shapes| count != shapes.len()) {
+        return Err(NotScanout::Layout(format!("{count} planes")));
     }
+    let linear = described.modifier == 0;
     let mut planes = Planes { count, fds: [-1; MAX_PLANES], offsets: [0; MAX_PLANES], pitches: [0; MAX_PLANES] };
     for plane in 0..count {
         let offset = offsets[plane];
-        let Some((range, skip)) = buffer.find_memory(offset..offset + 1) else {
-            return Err(NotScanout::Layout(format!("plane {plane} at {offset} is past the buffer")));
+        let pitch = strides[plane];
+        if pitch <= 0 {
+            return Err(NotScanout::Layout(format!("plane {plane} stride {pitch}")));
+        }
+        let pitch = pitch as u64;
+        let extent = match shapes {
+            Some(shapes) if linear => {
+                let (rows, row) = shapes[plane];
+                if pitch < row {
+                    return Err(NotScanout::Layout(format!("plane {plane} pitch {pitch} shorter than its row of {row}")));
+                }
+                pitch * (rows - 1) + row
+            }
+            _ => 1,
         };
+        let end = offset as u64 + extent;
+        let Some((range, skip)) = buffer.find_memory(offset..end as usize) else {
+            return Err(NotScanout::Layout(format!("plane {plane} at {offset}+{extent} is past the buffer")));
+        };
+        if range.len() != 1 {
+            return Err(NotScanout::Layout(format!("plane {plane} spans {} memories", range.len())));
+        }
         let memory = buffer.peek_memory(range.start);
         let Some(dmabuf) = memory.downcast_memory_ref::<gst_allocators::DmaBufMemory>() else {
             return Err(NotScanout::NotDmabuf);
         };
-        if strides[plane] <= 0 {
-            return Err(NotScanout::Layout(format!("plane {plane} stride {}", strides[plane])));
+        if skip as u64 + extent > memory.size() as u64 {
+            return Err(NotScanout::Layout(format!("plane {plane} ends past its memory")));
         }
-        planes.fds[plane] = dmabuf.fd();
         // The plane's offset inside its memory, plus where that memory
         // starts inside its dma-buf.
-        planes.offsets[plane] = (skip + memory.offset()) as u32;
-        planes.pitches[plane] = strides[plane] as u32;
+        let in_dmabuf = (skip + memory.offset()) as u64;
+        if let Some(size) = dmabuf_size(dmabuf.fd())
+            && in_dmabuf + extent > size
+        {
+            return Err(NotScanout::Layout(format!("plane {plane} ends at {} of a {size}-byte dma-buf", in_dmabuf + extent)));
+        }
+        let Ok(offset_u32) = u32::try_from(in_dmabuf) else {
+            return Err(NotScanout::Layout(format!("plane {plane} offset {in_dmabuf}")));
+        };
+        planes.fds[plane] = dmabuf.fd();
+        planes.offsets[plane] = offset_u32;
+        planes.pitches[plane] = pitch as u32;
     }
     Ok(planes)
 }
