@@ -1,0 +1,23 @@
+# YuTube's service layer: what the native application knows of YouTube,
+# asked of YouTube's documented services only (YouTube Data API v3, Google
+# OAuth 2.0, the public channel Atom feeds), and said honestly where those
+# services give nothing (personal home, watch history, native playback).
+#
+# No GTK, no WebKit, no Slint: the interface (mediabox-tv) and any other front
+# end use it alike. The pure parsing that apps/yutube already proved
+# (account.rs, search.rs, follows.rs) is carried over here without glib.
+[package]
+name = "yutube-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tokio = { workspace = true }
+# TLS to Google with webpki roots, as the interface already fetches artwork
+# (mediabox-tv/Cargo.toml): the appliance need not carry a system store.
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "http2"] }
+# The saved session names the OAuth client it belongs to by a short SHA-256,
+# the same fingerprint apps/yutube writes into account.json.
+sha2 = "0.10"
