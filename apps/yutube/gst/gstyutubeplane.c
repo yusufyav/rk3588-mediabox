@@ -60,6 +60,11 @@ typedef struct
   GstVideoInfo info;
   guint32 fourcc;
   gboolean warned;
+  /* What became of every frame (diagnostics line with YUTUBE_DEBUG, and at stop). A frame not
+   * handed to the window is returned as GST_BASE_SINK_FLOW_DROPPED, so GstBaseSink counts it
+   * in its "stats" and posts QoS: WebKit's droppedVideoFrames sees it. */
+  guint64 n_in, n_sent, n_no_window, n_full, n_again, n_not_dmabuf;
+  gint64 stats_at;
 } YtPlaneSink;
 
 typedef struct
@@ -109,6 +114,24 @@ ytp_close (YtPlaneSink * s)
   g_hash_table_remove_all (s->held);
 }
 
+static gboolean ytp_log;
+
+static void
+ytp_print_stats (YtPlaneSink * s, const char *why)
+{
+  GST_INFO_OBJECT (s, "%s: in %" G_GUINT64_FORMAT " sent %" G_GUINT64_FORMAT
+      " no-window %" G_GUINT64_FORMAT " full %" G_GUINT64_FORMAT " again %" G_GUINT64_FORMAT
+      " not-dmabuf %" G_GUINT64_FORMAT, why, s->n_in, s->n_sent, s->n_no_window, s->n_full,
+      s->n_again, s->n_not_dmabuf);
+  if (ytp_log)
+    g_printerr ("[yutube-plane] {\"event\":\"plane-sink\",\"why\":\"%s\",\"in\":%" G_GUINT64_FORMAT
+        ",\"sent\":%" G_GUINT64_FORMAT ",\"no_window\":%" G_GUINT64_FORMAT ",\"full\":%"
+        G_GUINT64_FORMAT ",\"again\":%" G_GUINT64_FORMAT ",\"not_dmabuf\":%" G_GUINT64_FORMAT
+        ",\"held\":%u}\n", why, s->n_in, s->n_sent, s->n_no_window, s->n_full, s->n_again,
+        s->n_not_dmabuf, g_hash_table_size (s->held));
+}
+
+/* Called with the lock held. */
 /* Called with the lock held. */
 static gboolean
 ytp_send (YtPlaneSink * s, YtPlaneMsg * m, int fd)
@@ -173,25 +196,36 @@ static GstFlowReturn
 ytp_show_frame (GstVideoSink * vs, GstBuffer * buf)
 {
   YtPlaneSink *s = (YtPlaneSink *) vs;
-  GstFlowReturn ret = GST_FLOW_OK;
+  /* Every way out below that does not hand the frame to the window is a drop, and says so. */
+  GstFlowReturn ret = GST_BASE_SINK_FLOW_DROPPED;
   g_mutex_lock (&s->lock);
+  s->n_in++;
   ytp_connect (s);
-  if (s->fd < 0)
+  if (s->fd < 0) {
+    s->n_no_window++;
     goto out;
+  }
   ytp_drain (s, 0);
   if (g_hash_table_size (s->held) >= YTP_MAX_HELD)
     ytp_drain (s, 30);
-  if (s->fd < 0 || g_hash_table_size (s->held) >= YTP_MAX_HELD) {
+  if (s->fd < 0) {
+    s->n_no_window++;
+    goto out;
+  }
+  if (g_hash_table_size (s->held) >= YTP_MAX_HELD) {
     GST_DEBUG_OBJECT (s, "window holds %u frames; dropping one",
-        s->fd < 0 ? 0 : g_hash_table_size (s->held));
+        g_hash_table_size (s->held));
+    s->n_full++;
     goto out;
   }
   if (gst_buffer_n_memory (buf) != 1
       || !gst_is_dmabuf_memory (gst_buffer_peek_memory (buf, 0))) {
-    if (!s->warned)
-      GST_ERROR_OBJECT (s, "frame is not one dma-buf (%u memories)",
-          gst_buffer_n_memory (buf));
-    s->warned = TRUE;
+    /* Nothing reaches the plane: the video would be black without a word. */
+    if (!s->n_not_dmabuf)
+      GST_ELEMENT_WARNING (s, STREAM, FORMAT, (NULL),
+          ("frame is not one dma-buf (%u memories); the video plane cannot show it",
+              gst_buffer_n_memory (buf)));
+    s->n_not_dmabuf++;
     goto out;
   }
   GstMemory *mem = gst_buffer_peek_memory (buf, 0);
@@ -214,10 +248,33 @@ ytp_show_frame (GstVideoSink * vs, GstBuffer * buf)
     guint64 *k = g_new (guint64, 1);
     *k = m.id;
     g_hash_table_insert (s->held, k, gst_buffer_ref (buf));
+    s->n_sent++;
+    ret = GST_FLOW_OK;
+  } else if (s->fd < 0) {
+    s->n_no_window++;
+  } else {
+    s->n_again++;               /* the socket was full */
   }
 out:
+  if (ytp_log) {
+    gint64 now = g_get_monotonic_time ();
+    if (now - s->stats_at >= 5 * G_USEC_PER_SEC) {
+      s->stats_at = now;
+      ytp_print_stats (s, "periodic");
+    }
+  }
   g_mutex_unlock (&s->lock);
   return ret;
+}
+
+/* Preroll shows the frame too, but a drop there must not be returned: GstBaseSink takes any
+ * return but GST_FLOW_OK from preroll as a failure and aborts the state change
+ * (gst_base_sink_do_preroll). The drop is still counted above. */
+static GstFlowReturn
+ytp_preroll (GstBaseSink * bs, GstBuffer * buf)
+{
+  GstFlowReturn r = ytp_show_frame (GST_VIDEO_SINK (bs), buf);
+  return r == GST_BASE_SINK_FLOW_DROPPED ? GST_FLOW_OK : r;
 }
 
 static gboolean
@@ -251,6 +308,7 @@ ytp_stop (GstBaseSink * bs)
 {
   YtPlaneSink *s = (YtPlaneSink *) bs;
   g_mutex_lock (&s->lock);
+  ytp_print_stats (s, "stop");
   if (s->fd >= 0) {
     YtPlaneMsg m = { 0 };
     m.kind = 3;
@@ -386,6 +444,7 @@ yt_plane_sink_class_init (YtPlaneSinkClass * k)
   bk->set_caps = ytp_set_caps;
   bk->stop = ytp_stop;
   bk->propose_allocation = ytp_propose_allocation;
+  bk->preroll = ytp_preroll;
   ((GstVideoSinkClass *) k)->show_frame = ytp_show_frame;
 }
 
@@ -393,6 +452,7 @@ gboolean
 yt_plane_register (GstPlugin * p)
 {
   GST_DEBUG_CATEGORY_INIT (ytp_debug, "yutubeplane", 0, "YuTube plane sink");
+  ytp_log = g_getenv ("YUTUBE_DEBUG") != NULL;
   return gst_element_register (p, "westerossink", GST_RANK_NONE,
       yt_plane_sink_get_type ());
 }

@@ -553,6 +553,14 @@ else
   failures=$((failures + 1))
 fi
 
+echo "-- YuTube's plane sink reports the frames it does not show"
+if plane_sink="$("$here/tests/check-yutube-plane-sink.sh" 2>&1)"; then
+  printf '%s\n' "$plane_sink" | grep -E '^(ok   yutube|SKIP)'
+else
+  printf 'FAIL yutube plane sink:\n%s\n' "$plane_sink" | sed 's/^/     /'
+  failures=$((failures + 1))
+fi
+
 echo "-- the production installer compiles nothing"
 if "$here/tests/check-build-free.sh" >/dev/null 2>&1; then
   echo "ok   build-free installer"
