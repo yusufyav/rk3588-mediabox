@@ -854,7 +854,7 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
     /// 76 of 552 film frames with a key held over a 4K film (2026-10-12).
     const UI_MARGIN: Duration = Duration::from_millis(4);
     loop {
-        let (video, timeout) = {
+        let (video, timeout, owed) = {
             let s = stage.lock();
             if s.released {
                 return;
@@ -883,10 +883,13 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                 };
                 timeout = timeout.min(next.saturating_sub(inflight.at.elapsed()).max(Duration::from_millis(1)));
             }
-            (s.sink.poll_fd(), timeout.as_micros().div_ceil(1000) as i32)
+            (s.sink.poll_fd(), timeout.as_micros().div_ceil(1000) as i32, s.sink.wants_write())
         };
+        // Releases the player's socket could not take yet: written when it
+        // can (mediabox_mbv1::transport::ReleaseQueue), never dropped.
+        let video_events = if owed { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN };
         let mut pollfds = [
-            libc::pollfd { fd: video, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: video, events: video_events, revents: 0 },
             libc::pollfd { fd: kms.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: stage.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
@@ -913,7 +916,7 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
         if pollfds[1].revents & libc::POLLIN != 0 {
             read_display_events(&kms, crtc, &mut s);
         }
-        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 || s.sink.has_pending() {
+        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLOUT) != 0 || s.sink.has_pending() {
             let (width, height) = s.panel;
             let into = crate::video::Rect { x: 0, y: 0, width, height };
             let state = &mut *s;

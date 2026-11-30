@@ -6,7 +6,7 @@
 use super::*;
 use mediabox_mbv1::wire::{self as mbv1, Colour as WireColour, FrameDescriptor, HdrStatic as WireHdr, Kind};
 use mediabox_mbv1::{Session, SessionConfig, Submit};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, FromRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -141,5 +141,128 @@ fn hdr_no_picture_and_stop_read_as_their_kinds() {
     assert!(matches!(got[2], Incoming::Stop));
     drop(player);
     assert!(matches!(pump(&mut server).as_slice(), [Incoming::Gone]));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Read every RELEASE the interface has written so far (non-blocking).
+fn read_releases(player: &std::os::unix::net::UnixStream) -> Vec<u64> {
+    use std::io::Read;
+    player.set_nonblocking(true).unwrap();
+    let mut ids = Vec::new();
+    let mut reply = [0u8; 16];
+    let mut reader = player;
+    loop {
+        match reader.read_exact(&mut reply) {
+            Ok(()) => ids.push(mbv1::decode_release(&reply).unwrap()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return ids,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn a_release_the_socket_cannot_take_is_written_later_in_order() {
+    // CR-09: the interface used to drop a RELEASE on EAGAIN, and the player
+    // then held that buffer out of its decoder's pool for good.
+    let (mut server, path) = server("backpressure");
+    let player = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    server.pump();
+    // The player reads nothing: releases go until the socket is full.
+    let mut id = 0u64;
+    while !server.wants_write() {
+        id += 1;
+        server.release(id);
+        assert!(id < 1_000_000, "the socket never filled");
+    }
+    let accepted = id;
+    // Owed now, not lost: forty more while the socket stays full.
+    for _ in 0..40 {
+        id += 1;
+        server.release(id);
+    }
+    assert!(server.wants_write());
+    // The player reads; the interface writes the rest when it can (POLLOUT).
+    let mut got = Vec::new();
+    for _ in 0..1000 {
+        got.extend(read_releases(&player));
+        server.flush_releases();
+        if !server.wants_write() && got.len() as u64 == id {
+            break;
+        }
+    }
+    got.extend(read_releases(&player));
+    assert_eq!(got.len() as u64, id, "{} written at first, {} in all", accepted, id);
+    assert!(got.iter().copied().eq(1..=id), "out of order or repeated");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_player_that_never_reads_its_releases_is_disconnected_not_queued_for_ever() {
+    let (mut server, path) = server("overflow");
+    let _player = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    server.pump();
+    let mut id = 0;
+    while !server.wants_write() {
+        id += 1;
+        server.release(id);
+    }
+    for _ in 0..=mediabox_mbv1::transport::RELEASE_BACKLOG {
+        id += 1;
+        server.release(id);
+    }
+    assert!(matches!(server.pump().as_slice(), [Incoming::Gone]));
+    assert!(!server.connected());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn releases_owed_to_one_player_never_reach_the_next() {
+    let (mut server, path) = server("next");
+    let first = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    server.pump();
+    let mut id = 0;
+    while !server.wants_write() {
+        id += 1;
+        server.release(id);
+    }
+    server.release(999_999);
+    drop(first);
+    assert!(matches!(pump(&mut server).as_slice(), [Incoming::Gone]));
+    let second = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    server.pump();
+    assert!(server.connected());
+    server.flush_releases();
+    assert!(read_releases(&second).is_empty(), "the first player's releases went to the second");
+    server.release(1);
+    assert_eq!(read_releases(&second), vec![1]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_frame_split_across_reads_is_read_whole_by_the_interface() {
+    let (mut server, path) = server("split");
+    let player = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    server.pump();
+    let fd = memfd();
+    let frame = FrameDescriptor {
+        id: 5,
+        fourcc: DrmFourcc::Nv12 as u32,
+        width: 1920,
+        height: 1080,
+        planes: 1,
+        pitches: [1920, 0, 0, 0],
+        due_ns: Some(42),
+        ..FrameDescriptor::default()
+    };
+    let bytes = frame.encode();
+    let bytes = bytes.as_bytes();
+    mediabox_mbv1::transport::send(player.as_fd(), &bytes[..30], &[fd.as_fd()]).unwrap();
+    assert!(server.pump().is_empty());
+    mediabox_mbv1::transport::send(player.as_fd(), &bytes[30..88], &[]).unwrap();
+    assert!(server.pump().is_empty());
+    mediabox_mbv1::transport::send(player.as_fd(), &bytes[88..], &[]).unwrap();
+    let got = pump(&mut server);
+    let [Incoming::Frame { id, due_ns, fds, .. }] = got.as_slice() else { panic!("not one frame") };
+    assert_eq!((*id, *due_ns, fds.len()), (5, Some(42), 1));
     let _ = std::fs::remove_file(&path);
 }

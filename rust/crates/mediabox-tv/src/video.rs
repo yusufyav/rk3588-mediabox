@@ -914,7 +914,9 @@ impl<D: ControlDevice + AsFd> Imported<D> {
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+
+use mediabox_mbv1::transport::{Polled, ReleaseQueue, Receiver};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -928,7 +930,6 @@ pub const DEFAULT_SOCKET: &str = "/run/mediabox-ui/video.sock";
 const MAGIC: u32 = 0x3156_424d;
 const KIND_FRAME: u32 = 0;
 const KIND_STOP: u32 = 1;
-const KIND_RELEASE: u32 = 2;
 const KIND_HDR: u32 = 3;
 const KIND_SUBTITLE: u32 = 4;
 /// A frame with when it is due: `MESSAGE` bytes as `KIND_FRAME`, then the
@@ -961,8 +962,6 @@ const MESSAGE: usize = 88;
 /// of a channel never shown and never given back, and the player waiting
 /// 500 ms for it at the next channel (measured 2026-10-31, NTV HD).
 const TIMED: usize = MESSAGE + 8;
-const REPLY: usize = 16;
-const MAX_FDS: usize = 4;
 
 /// How many shown frames to hold on to.
 ///
@@ -1116,62 +1115,6 @@ fn monotonic_ns() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-/// One message and whatever descriptors came with it.
-///
-/// `Ok(None)` means nothing was waiting; `Ok(Some((0, _)))` means the peer has
-/// gone.
-fn recv_message(fd: RawFd, bytes: &mut [u8; TIMED]) -> io::Result<Option<(usize, Vec<OwnedFd>)>> {
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_mut_ptr().cast(),
-        iov_len: MESSAGE,
-    };
-    let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
-    let mut control = vec![0u8; space];
-
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as _;
-
-    // CLOEXEC on arrival: a descriptor that reached this process by accident
-    // must not reach anything this process starts.
-    let read = unsafe { libc::recvmsg(fd, &mut header, libc::MSG_CMSG_CLOEXEC) };
-    if read < 0 {
-        let error = io::Error::last_os_error();
-        return match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
-            _ => Err(error),
-        };
-    }
-
-    let mut fds = Vec::new();
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&header);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let payload = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                for index in 0..(payload / size_of::<RawFd>()) {
-                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(
-                        data.add(index),
-                    )));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&header, cmsg);
-        }
-    }
-    let mut read = read as usize;
-    // The due time of a timed frame: in the same `sendmsg`, so here already.
-    if read == MESSAGE && u32_at(bytes[..MESSAGE].try_into().expect("MESSAGE"), 4) == KIND_FRAME_TIMED {
-        let more = unsafe { libc::recv(fd, bytes[MESSAGE..].as_mut_ptr().cast(), TIMED - MESSAGE, libc::MSG_DONTWAIT) };
-        if more > 0 {
-            read += more as usize;
-        }
-    }
-    Ok(Some((read, fds)))
-}
-
 /// The socket the player draws through.
 pub struct Server {
     listener: UnixListener,
@@ -1180,6 +1123,13 @@ pub struct Server {
     /// The connected player's process id (SO_PEERCRED), for the timeline:
     /// a frame's id is the player's own, unique with the player's process.
     peer: u32,
+    /// The connection's message in hand, read in parts.
+    receiver: Receiver,
+    /// Releases owed to the connected player and not yet written.
+    releases: ReleaseQueue,
+    /// The connection failed writing or overflowed its releases: ended at
+    /// the next pump.
+    broken: bool,
 }
 
 /// The process at the other end of a Unix socket.
@@ -1222,6 +1172,9 @@ impl Server {
             path,
             client: None,
             peer: 0,
+            receiver: Receiver::new(),
+            releases: ReleaseQueue::default(),
+            broken: false,
         })
     }
 
@@ -1250,6 +1203,7 @@ impl Server {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(true);
                     eprintln!("mediabox-tv.video player connected");
+                    self.drop_client();
                     self.peer = peer_pid(&stream);
                     mediabox_core::timeline!("client", "pid={}", self.peer);
                     self.client = Some(stream);
@@ -1262,29 +1216,33 @@ impl Server {
             return received;
         };
 
-        let fd = client.as_raw_fd();
-        loop {
+        if self.broken {
+            self.drop_client();
+            received.push(Incoming::Gone);
+            return received;
+        }
+        // Whole messages only, however the kernel split the reads; a stream
+        // out of step ends the connection (mediabox_mbv1::transport::Receiver).
+        let (messages, closed) = match self.receiver.poll(client.as_fd()) {
+            Ok(Polled::Messages(messages)) => (messages, false),
+            Ok(Polled::Closed(messages)) => (messages, true),
+            Err(error) => {
+                // A player that exits without closing politely resets the
+                // connection, and that is the ordinary end of a film rather
+                // than a fault worth an error line.
+                if error.kind() != io::ErrorKind::ConnectionReset {
+                    eprintln!("mediabox-tv.video recvmsg: {error}");
+                }
+                self.drop_client();
+                received.push(Incoming::Gone);
+                return received;
+            }
+        };
+        for (message, fds) in messages {
+            let read = message.len();
             let mut wire = [0u8; TIMED];
-            match recv_message(fd, &mut wire) {
-                Ok(None) => return received,
-                Err(error) => {
-                    // A player that exits without closing politely resets the
-                    // connection, and that is the ordinary end of a film rather
-                    // than a fault worth an error line.
-                    if error.kind() != io::ErrorKind::ConnectionReset {
-                        eprintln!("mediabox-tv.video recvmsg: {error}");
-                    }
-                    self.client = None;
-                    received.push(Incoming::Gone);
-                    return received;
-                }
-                Ok(Some((0, _))) => {
-                    eprintln!("mediabox-tv.video player disconnected");
-                    self.client = None;
-                    received.push(Incoming::Gone);
-                    return received;
-                }
-                Ok(Some((read, fds))) => {
+            wire[..read].copy_from_slice(&message);
+            {
                     let bytes: [u8; MESSAGE] = wire[..MESSAGE].try_into().expect("TIMED is longer");
                     let timed = u32_at(&bytes, 4) == KIND_FRAME_TIMED;
                     let due_ns = (timed && read == TIMED).then(|| u64::from_le_bytes(wire[MESSAGE..].try_into().expect("8 bytes")));
@@ -1345,34 +1303,64 @@ impl Server {
                         }
                         other => eprintln!("mediabox-tv.video unknown message {other}"),
                     }
-                }
             }
+        }
+        if closed {
+            eprintln!("mediabox-tv.video player disconnected");
+            self.drop_client();
+            received.push(Incoming::Gone);
+            return received;
+        }
+        self.flush_releases();
+        received
+    }
+
+    /// The connection is over: its partial message, its descriptors and the
+    /// releases still owed to it go with it. A release is never carried to
+    /// the next player, whose ids are its own.
+    fn drop_client(&mut self) {
+        if !self.releases.is_empty() {
+            mediabox_core::timeline!("release-dropped", "pid={} owed={}", self.peer, self.releases.len());
+        }
+        self.client = None;
+        self.receiver = Receiver::new();
+        self.releases = ReleaseQueue::default();
+        self.broken = false;
+    }
+
+    /// Tell the player it may draw into that frame's buffer again. Owed until
+    /// written: a socket that cannot take it now gets it when it is writable
+    /// (`wants_write`, POLLOUT), never dropped.
+    pub fn release(&mut self, id: u64) {
+        if self.client.is_none() {
+            return;
+        }
+        if self.releases.push(id).is_err() {
+            eprintln!(
+                "mediabox-tv.video the player has not read {} releases; closing its connection",
+                self.releases.len()
+            );
+            self.broken = true;
+            return;
+        }
+        self.flush_releases();
+    }
+
+    /// Write what the socket takes of the releases owed.
+    pub fn flush_releases(&mut self) {
+        let Some(client) = self.client.as_ref() else { return };
+        if let Err(error) = self.releases.flush(client.as_fd()) {
+            if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
+                eprintln!("mediabox-tv.video release: {error}");
+            }
+            // The next pump ends the connection.
+            self.broken = true;
         }
     }
 
-    /// Tell the player it may draw into that frame's buffer again.
-    pub fn release(&mut self, id: u64) {
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        let mut reply = [0u8; REPLY];
-        reply[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        reply[4..8].copy_from_slice(&KIND_RELEASE.to_le_bytes());
-        reply[8..16].copy_from_slice(&id.to_le_bytes());
-        let sent = unsafe {
-            libc::send(
-                client.as_raw_fd(),
-                reply.as_ptr().cast(),
-                REPLY,
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::WouldBlock {
-                eprintln!("mediabox-tv.video release: {error}");
-            }
-        }
+    /// Releases are waiting for the socket to take them.
+    pub fn wants_write(&self) -> bool {
+        self.client.is_some() && self.releases.wants_write()
     }
 }
 
@@ -1621,6 +1609,11 @@ impl<D: ControlDevice + Clone> Sink<D> {
 
     pub fn poll_fd(&self) -> RawFd {
         self.server.poll_fd()
+    }
+
+    /// Releases wait for the socket to take them: poll it for POLLOUT too.
+    pub fn wants_write(&self) -> bool {
+        self.server.wants_write()
     }
 
     /// Whether there is a film on the panel right now.
@@ -2406,7 +2399,13 @@ impl<D: ControlDevice + Clone> Sink<D> {
         } else {
             self.drop_veil(device, crtc, planes);
         }
-        while let Some((id, _)) = self.shown.pop_front() {
+        while let Some((id, imported)) = self.shown.pop_front() {
+            // The framebuffer goes first: DRM_IOCTL_MODE_RMFB takes it off any
+            // plane still scanning it out and returns when it is off (the
+            // kernel flushes its plane-disable work). Only then may the
+            // player's decoder draw into that buffer again -- whether or not
+            // the `hide` above was refused.
+            drop(imported);
             self.server.release(id);
         }
         if self.on {
@@ -4083,15 +4082,17 @@ mod tests {
         player.write_all(&hdr).unwrap();
         player.write_all(&frame).unwrap();
         interface.set_nonblocking(true).unwrap();
-        let mut wire = [0u8; TIMED];
-        let (read, _) = recv_message(interface.as_raw_fd(), &mut wire).unwrap().unwrap();
-        assert_eq!((read, u32::from_le_bytes(wire[4..8].try_into().unwrap())), (MESSAGE, KIND_HDR));
-        let (read, _) = recv_message(interface.as_raw_fd(), &mut wire).unwrap().unwrap();
-        assert_eq!(read, TIMED);
-        assert_eq!(u32::from_le_bytes(wire[0..4].try_into().unwrap()), MAGIC);
-        assert_eq!(u64::from_le_bytes(wire[8..16].try_into().unwrap()), 7);
-        assert_eq!(u64::from_le_bytes(wire[MESSAGE..].try_into().unwrap()), 123_456_789);
-        assert!(recv_message(interface.as_raw_fd(), &mut wire).unwrap().is_none());
+        let mut receiver = Receiver::new();
+        let Polled::Messages(got) = receiver.poll(interface.as_fd()).unwrap() else { panic!("closed") };
+        assert_eq!(got.len(), 2);
+        let (hdr, frame) = (&got[0].0, &got[1].0);
+        assert_eq!((hdr.len(), u32::from_le_bytes(hdr[4..8].try_into().unwrap())), (MESSAGE, KIND_HDR));
+        assert_eq!(frame.len(), TIMED);
+        assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()), MAGIC);
+        assert_eq!(u64::from_le_bytes(frame[8..16].try_into().unwrap()), 7);
+        assert_eq!(u64::from_le_bytes(frame[MESSAGE..].try_into().unwrap()), 123_456_789);
+        let Polled::Messages(more) = receiver.poll(interface.as_fd()).unwrap() else { panic!("closed") };
+        assert!(more.is_empty());
     }
 
     #[test]
@@ -4139,7 +4140,7 @@ mod tests {
     #[test]
     fn the_wire_is_the_size_both_ends_agree_on() {
         assert_eq!(MESSAGE, 88);
-        assert_eq!(REPLY, 16);
+        assert_eq!(mediabox_mbv1::wire::REPLY, 16);
         assert_eq!(MAGIC, u32::from_le_bytes(*b"MBV1"));
     }
 
@@ -4157,7 +4158,7 @@ mod tests {
         use std::io::Write;
         let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
-        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut file = std::fs::File::from(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
         file.write_all(contents).unwrap();
         OwnedFd::from(file)
     }
