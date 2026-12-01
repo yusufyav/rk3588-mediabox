@@ -503,6 +503,19 @@ struct Session {
     stopping: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// The next page of the account list on screen.
+struct YtCursor {
+    /// `feed_gen` of the page it belongs to.
+    gen: u64,
+    /// `Lists::generation` (the account) it belongs to.
+    lists_gen: u64,
+    feed: Option<yt_lists::Feed>,
+    playlist: Option<String>,
+    token: String,
+    /// Library: the playlists shown so far (the grid is redrawn with them).
+    lists: Vec<(String, String, Option<u64>)>,
+}
+
 struct Player {
     ui: Ui,
     s: RefCell<Session>,
@@ -554,7 +567,17 @@ struct Player {
     yt_signed: Cell<Option<bool>>,
     /// The signed-in account's own lists, through the WebKit session.
     yt_lists: yt_lists::Lists,
-    chain_web: Cell<bool>,
+    /// The YouTube channel handle of the web session / of the Data API
+    /// account: the Data API's personal pages run only for the same account.
+    web_handle: RefCell<Option<String>>,
+    oauth_handle: RefCell<Option<String>>,
+    /// The channel the Data API's personal requests are bound to now.
+    oauth_bound: RefCell<Option<String>>,
+    /// Card thumbnails of the page on screen; aborted when the page changes.
+    card_thumbs: RefCell<Option<webkit::soup::Session>>,
+    /// Where the account list on screen continues ("Daha fazla göster").
+    yt_cursor: RefCell<Option<YtCursor>>,
+    yt_more: RefCell<Option<gtk::Box>>,
     signin_closing: Cell<bool>,
     follow_session: RefCell<Option<webkit::soup::Session>>,
     follow_rows: RefCell<Vec<(String, gtk::Button, gtk::Button)>>,
@@ -1613,14 +1636,9 @@ impl Player {
             ui.lists_list.set_visible(false);
         }
         ui.acct_logout.set_visible(phase == AcctPhase::Connected);
-        ui.top_signin.set_visible(phase != AcctPhase::Connected);
+        // "Oturum aç" is the YouTube session, the one account authority.
         ui.top_signin
-            .set_sensitive(phase == AcctPhase::Idle && self.acct_cfg.is_some());
-        ui.top_signin.set_label(if phase == AcctPhase::Idle {
-            "Oturum aç"
-        } else {
-            "Bekleniyor…"
-        });
+            .set_visible(self.yt_signed.get() != Some(true));
         ui.top_acct.set_visible(phase == AcctPhase::Connected);
         ui.subs_more
             .set_visible(phase == AcctPhase::Connected && a.next_page.is_some());
@@ -1676,6 +1694,8 @@ impl Player {
             a.next_page = None;
             a.phase = AcctPhase::Idle;
         }
+        self.oauth_handle.replace(None);
+        self.oauth_bound.replace(None);
         self.channel_gen.set(self.channel_gen.get() + 1);
         self.render_subs();
         self.vinfo_reset();
@@ -2083,9 +2103,6 @@ impl Player {
             self.ui.nav.select_row(row.as_ref());
             self.nav_go("home");
             self.acct_me();
-            if self.chain_web.replace(false) && self.yt_signed.get() != Some(true) {
-                self.yt_web_signin();
-            }
         }
     }
 
@@ -2111,6 +2128,9 @@ impl Player {
     /// çerezsiz ayrı oturum) → tekilleştirilmiş, yeniden eskiye sıralı en fazla 100 video.
     /// Kişisel öneri DEĞİLDİR. Kanal kimlikleri ve adları loglanmaz (yalnız sayılar).
     fn acct_feed(self: &P) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("feed");
+        }
         if self.acct.borrow().phase != AcctPhase::Connected {
             return;
         }
@@ -2412,18 +2432,28 @@ impl Player {
                         })
                     })
                     .unwrap_or(false);
-                me.yt_signed.set(Some(signed));
-                if !signed {
-                    me.yt_lists.clear();
-                }
+                let was = me.yt_signed.replace(Some(signed));
+                let changed = was != Some(signed);
+                me.ui.top_signin.set_visible(!signed);
                 // The page on screen follows the session: the account's own
                 // lists once signed in, the sign-in hint once signed out.
                 let mode = me.nav_mode.borrow().clone();
-                if Self::yt_page(&mode).is_some()
-                    && me.ui.content_stack.visible_child_name().as_deref() != Some("tools")
-                {
-                    if signed {
+                let on_page = Self::yt_page(&mode).is_some()
+                    && me.ui.content_stack.visible_child_name().as_deref() != Some("tools");
+                if signed && changed {
+                    if on_page {
                         me.yt_show(&mode);
+                    }
+                    me.yt_fetch_handle();
+                } else if !signed && changed {
+                    me.yt_lists.clear();
+                    me.web_handle.replace(None);
+                    me.yt_clear_personal();
+                    me.acct_rebind();
+                    // The page is drawn again without the session: the Data
+                    // API account's, or the sign-in page.
+                    if on_page {
+                        me.nav_go(&mode);
                     }
                 }
                 log_line(json!({"event": "yt-web-state", "signed_in": signed}));
@@ -2629,30 +2659,71 @@ impl Player {
 
     /// YouTube web oturumunu bu cihazdan sil (Google/YouTube çerezleri + oturum dizini).
     fn yt_web_signout(self: &P, why: &str) {
-        self.yt_lists.clear();
+        // Nothing of the account stays on screen, and nothing new is asked
+        // for, while the cookies go.
+        self.yt_lists.begin_signout();
+        self.yt_signed.set(None);
+        self.web_handle.replace(None);
+        self.yt_clear_personal();
+        self.acct_rebind();
+        self.search_set_status("YouTube oturumu kapatılıyor…", false);
         self.stop_web("yt-signout");
         let s = self.yt_web_session();
         let me = self.clone();
         let why = why.to_string();
         glib::spawn_future_local(async move {
-            let mut n = 0;
-            if let Some(cm) = s.cookie_manager() {
-                for u in [
-                    "https://www.youtube.com/",
-                    "https://youtube.com/",
-                    "https://accounts.google.com/",
-                    "https://www.google.com/",
-                    "https://accounts.youtube.com/",
-                ] {
-                    if let Ok(cs) = cm.cookies_future(u).await {
-                        for c in cs {
-                            let _ = cm.delete_cookie_future(&c).await;
-                            n += 1;
+            let (mut n, mut failed) = (0, 0);
+            match s.cookie_manager() {
+                None => failed += 1,
+                Some(cm) => {
+                    for u in [
+                        "https://www.youtube.com/",
+                        "https://youtube.com/",
+                        "https://accounts.google.com/",
+                        "https://www.google.com/",
+                        "https://accounts.youtube.com/",
+                    ] {
+                        match cm.cookies_future(u).await {
+                            Ok(cs) => {
+                                for c in cs {
+                                    match cm.delete_cookie_future(&c).await {
+                                        Ok(_) => n += 1,
+                                        Err(_) => failed += 1,
+                                    }
+                                }
+                            }
+                            Err(_) => failed += 1,
                         }
+                    }
+                    // Signed out only if nothing naming a session is left.
+                    match cm.cookies_future("https://www.youtube.com/").await {
+                        Ok(cs) => {
+                            if cs.into_iter().any(|mut c| {
+                                matches!(
+                                    c.name().as_deref(),
+                                    Some("LOGIN_INFO")
+                                        | Some("SAPISID")
+                                        | Some("__Secure-3PAPISID")
+                                )
+                            }) {
+                                failed += 1;
+                            }
+                        }
+                        Err(_) => failed += 1,
                     }
                 }
             }
-            log_line(json!({"event": "yt-web-signout", "why": why, "cookies_deleted": n}));
+            log_line(
+                json!({"event": "yt-web-signout", "why": why, "cookies_deleted": n,
+                "ok": failed == 0, "failed": failed}),
+            );
+            me.yt_lists.end_signout();
+            if failed > 0 {
+                // Not shown as signed out: the session may still be there.
+                me.yt_signed.set(Some(true));
+                me.search_set_status("⚠ YouTube oturumu kapatılamadı: çerezler silinemedi.", true);
+                me.yt_fetch_handle();
+            }
             me.yt_web_check();
         });
     }
@@ -2861,6 +2932,9 @@ impl Player {
     }
 
     fn acct_load_subs(self: &P, more: bool) {
+        if !self.oauth_personal_ok() {
+            return;
+        }
         if self.acct_needs_refresh() {
             return self.acct_refresh_then(Box::new(move |p| p.acct_load_subs(more)));
         }
@@ -2970,6 +3044,9 @@ impl Player {
 
     /// Listelerim: channels.list(mine) → beğenilenler; playlists.list(mine) → kendi listeleri.
     fn acct_load_lists(self: &P) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("lists");
+        }
         if self.acct_needs_refresh() {
             return self.acct_refresh_then(Box::new(|p| p.acct_load_lists()));
         }
@@ -3063,6 +3140,9 @@ impl Player {
 
     /// Bir oynatma listesinin ilk 25 videosu → sonuç satırları (İzle / Sıraya ekle).
     fn acct_open_playlist(self: &P, playlist_id: &str, title: &str) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("playlist");
+        }
         if self.acct_needs_refresh() {
             let (a, b) = (playlist_id.to_string(), title.to_string());
             return self.acct_refresh_then(Box::new(move |p| p.acct_open_playlist(&a, &b)));
@@ -3692,6 +3772,9 @@ impl Player {
         }
         let cancel = gio::Cancellable::new();
         *self.search_cancel.borrow_mut() = Some(cancel.clone());
+        // A list still being read does not draw over the results.
+        self.feed_gen.set(self.feed_gen.get() + 1);
+        self.yt_cursor.replace(None);
         self.render_hits(vec![], 0, controlled);
         self.search_set_status("Aranıyor…", false);
         let session = self
@@ -3951,14 +4034,39 @@ impl Player {
     /// Video kartları (YouTube düzeni): küçük resim, başlık (2 satır), kanal · tarih, Sıraya ekle.
     /// Küçük resimler yalnız kullanıcının açtığı liste için, çerezsiz ayrı oturumla i.ytimg.com'dan.
     fn render_hits(self: &P, hits: Vec<search::Hit>, _bad: usize, _controlled: bool) {
+        self.render_cards(hits, false, true);
+    }
+
+    /// Kartsız ızgara: kartlar, küçük resim istekleri ve "Daha fazla göster" kalkar.
+    fn cards_reset(&self) {
         let grid = &self.ui.search_grid;
         while let Some(c) = grid.first_child() {
             grid.remove(&c);
         }
         self.thumb_gen.set(self.thumb_gen.get() + 1);
+        if let Some(s) = self.card_thumbs.borrow().as_ref() {
+            s.abort();
+        }
         self.card_meta.borrow_mut().clear();
+        self.search_hits.borrow_mut().clear();
+        self.search_rows.borrow_mut().clear();
+        self.yt_more.replace(None);
+    }
+
+    /// `append`: sonraki sayfa mevcut kartların arkasına. `enrich`: Data API ayrıntısı
+    /// (kişisel YouTube listeleri zaten ayrıntılı gelir; tekrar istenmez).
+    fn render_cards(self: &P, hits: Vec<search::Hit>, append: bool, enrich: bool) {
+        let grid = &self.ui.search_grid;
+        if let Some(m) = self.yt_more.take() {
+            grid.remove(&m);
+        }
+        if !append {
+            self.cards_reset();
+        }
+        let start = self.search_hits.borrow().len();
         let mut rows = vec![];
-        for (i, h) in hits.iter().enumerate() {
+        for (j, h) in hits.iter().enumerate() {
+            let i = start + j;
             let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
             card.set_size_request(320, -1);
             let b = gtk::Button::new();
@@ -4020,11 +4128,13 @@ impl Player {
             self.load_thumb(&pic, &h.video_id);
             rows.push((b, q));
         }
-        grid.set_visible(!hits.is_empty());
+        self.search_hits.borrow_mut().extend(hits);
+        self.search_rows.borrow_mut().extend(rows);
+        grid.set_visible(!self.search_hits.borrow().is_empty());
         self.ui.content_stack.set_visible_child_name("grid");
-        *self.search_hits.borrow_mut() = hits;
-        *self.search_rows.borrow_mut() = rows;
-        self.enrich_cards();
+        if enrich {
+            self.enrich_cards();
+        }
     }
 
     fn load_thumb(self: &P, pic: &gtk::Picture, vid: &str) {
@@ -4036,7 +4146,7 @@ impl Player {
         }
         let gen = self.thumb_gen.get();
         let s = self
-            .thumb_session
+            .card_thumbs
             .borrow_mut()
             .get_or_insert_with(|| {
                 let s = webkit::soup::Session::new();
@@ -4110,29 +4220,93 @@ impl Player {
     }
 
     fn grid_clear(&self, title: &str) {
-        let grid = &self.ui.search_grid;
-        while let Some(c) = grid.first_child() {
-            grid.remove(&c);
-        }
-        self.thumb_gen.set(self.thumb_gen.get() + 1);
-        self.search_hits.borrow_mut().clear();
-        self.search_rows.borrow_mut().clear();
+        self.cards_reset();
         self.ui.grid_title.set_label(title);
         self.ui.content_stack.set_visible_child_name("grid");
     }
 
-    /// Sağ üst "Oturum aç": önce Google hesabı (sistem tarayıcısında Google onayı), dönüşte oynatıcı
-    /// için YouTube girişi (YuTube'un kendi oturumunda Google'ın giriş sayfası).
+    /// Sağ üst "Oturum aç": YouTube oturumu (YuTube'un kendi oturumunda Google'ın giriş sayfası).
+    /// Hesaba ait sayfaların tek otoritesi bu oturumdur.
     fn signin_all(self: &P) {
-        if self.acct.borrow().phase == AcctPhase::Connected {
-            if self.yt_signed.get() != Some(true) {
-                self.yt_web_signin();
-            }
+        if self.yt_signed.get() != Some(true) {
+            self.yt_web_signin();
+        }
+    }
+
+    /// Data API'nin kişisel işlevleri (abonelik, liste, beğeni, yorum…) yalnız YouTube oturumu
+    /// açıkken ve Google bağlantısı aynı kanala aitken. Oturum kapalıyken eski Google
+    /// bağlantısına geri dönülmez: kişisel içeriğin otoritesi YouTube oturumudur.
+    fn oauth_personal_ok(&self) -> bool {
+        if self.yt_signed.get() != Some(true) {
+            return false;
+        }
+        let w = self.web_handle.borrow();
+        let o = self.oauth_handle.borrow();
+        matches!((&*w, &*o), (Some(a), Some(b)) if a == b)
+    }
+
+    fn oauth_refused(&self, what: &str) {
+        log_line(json!({"event": "acct-personal-refused", "what": what}));
+        self.acct_set_status(
+            "Hesap işlemleri YouTube oturumuyla yapılır: Google bağlantısı bu oturumun kanalıyla eşleşmiyor ya da henüz doğrulanmadı.",
+            true,
+        );
+    }
+
+    /// Hesap durumu değişti: Data API'nin kişisel verisi yalnız aynı hesapsa kalır.
+    /// Bağlantı değiştiyse önceki bağlantının her Data API isteği (bekleyen yenileme, yolda
+    /// yanıt, zincirleme sayfa) burada biter: nesil artar, yanıtlar teslimde düşer.
+    fn acct_rebind(self: &P) {
+        if self.acct.borrow().phase != AcctPhase::Connected {
             return;
         }
-        self.chain_web.set(true);
-        self.ui.content_stack.set_visible_child_name("welcome");
-        self.acct_connect_requested();
+        let bound = if self.oauth_personal_ok() {
+            self.web_handle.borrow().clone()
+        } else {
+            None
+        };
+        if *self.oauth_bound.borrow() == bound {
+            return;
+        }
+        self.oauth_bound.replace(bound.clone());
+        {
+            let mut a = self.acct.borrow_mut();
+            a.gen += 1;
+            a.refreshing = false;
+            a.pending.clear();
+            if let Some(c) = a.cancel.take() {
+                c.cancel();
+            }
+        }
+        self.channel_gen.set(self.channel_gen.get() + 1);
+        log_line(json!({"event": "acct-rebind", "personal": bound.is_some()}));
+        if bound.is_some() {
+            self.acct_load_subs(false);
+        } else {
+            // Kanal eşleşmesi için kimlik yolda kaldıysa yeniden sorulur.
+            if self.oauth_handle.borrow().is_none() {
+                self.acct_me();
+            }
+            {
+                let mut v = self.vinfo.borrow_mut();
+                v.rating = None;
+                v.sub_id = None;
+                v.lists.clear();
+                v.lists_loaded = false;
+            }
+            self.vinfo_render();
+            {
+                let mut a = self.acct.borrow_mut();
+                a.subs.clear();
+                a.next_page = None;
+            }
+            self.render_subs();
+            while let Some(r) = self.ui.lists_list.first_child() {
+                self.ui.lists_list.remove(&r);
+            }
+            self.ui.lists_list.set_visible(false);
+            self.acct_refresh_ui();
+        }
     }
 
     /// Sol menü.
@@ -4160,6 +4334,22 @@ impl Player {
         })
     }
 
+    /// Nothing of the YouTube account stays on screen: its cards, their
+    /// thumbnails, its playlists and the requests for more.
+    fn yt_clear_personal(self: &P) {
+        self.feed_gen.set(self.feed_gen.get() + 1);
+        self.yt_cursor.replace(None);
+        if Self::yt_page(&self.nav_mode.borrow()).is_some()
+            || matches!(self.nav_mode.borrow().as_str(), "playlist")
+        {
+            self.cards_reset();
+        }
+        while let Some(r) = self.ui.lists_list.first_child() {
+            self.ui.lists_list.remove(&r);
+        }
+        self.ui.lists_list.set_visible(false);
+    }
+
     fn yt_show(self: &P, key: &str) {
         let Some((feed, title)) = Self::yt_page(key) else {
             return;
@@ -4168,60 +4358,161 @@ impl Player {
         self.grid_clear(title);
         let gen = self.feed_gen.get() + 1;
         self.feed_gen.set(gen);
-        self.render_hits(vec![], 0, false);
+        self.yt_cursor.replace(None);
         self.search_set_status(&format!("{title} yükleniyor…"), false);
         let net = self.yt_web_session();
         let me = self.clone();
         glib::spawn_future_local(async move {
             let r = me.yt_lists.page(&net, feed, None).await;
             if me.feed_gen.get() == gen {
-                me.yt_render(key_lists(feed), title, r);
+                me.yt_render(gen, Some(feed), None, false, r);
             }
         });
-        fn key_lists(f: yt_lists::Feed) -> bool {
-            f == yt_lists::Feed::Library
-        }
     }
 
     fn yt_open_playlist(self: &P, id: &str, title: &str) {
         let gen = self.feed_gen.get() + 1;
         self.feed_gen.set(gen);
-        self.render_hits(vec![], 0, false);
+        self.yt_cursor.replace(None);
+        self.cards_reset();
         self.search_set_status(&format!("Liste açılıyor: {title}…"), false);
         let net = self.yt_web_session();
-        let (me, id, title) = (self.clone(), id.to_string(), title.to_string());
+        let (me, id) = (self.clone(), id.to_string());
         glib::spawn_future_local(async move {
             let r = me.yt_lists.playlist(&net, &id, None).await;
             if me.feed_gen.get() == gen {
-                me.yt_render(false, &title, r);
+                me.yt_render(gen, None, Some(id), false, r);
+            }
+        });
+    }
+
+    /// Next page of the list on screen, on the viewer's request.
+    fn yt_more(self: &P) {
+        let Some((gen, lists_gen, feed, playlist, token)) =
+            self.yt_cursor.borrow().as_ref().map(|c| {
+                (
+                    c.gen,
+                    c.lists_gen,
+                    c.feed,
+                    c.playlist.clone(),
+                    c.token.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        // Another page, or another account, since: the continuation is not theirs.
+        if gen != self.feed_gen.get() || lists_gen != self.yt_lists.generation() {
+            self.yt_cursor.replace(None);
+            return;
+        }
+        // The card is the request: while it is out there is none to press again.
+        let Some(m) = self.yt_more.take() else {
+            return;
+        };
+        self.ui.search_grid.remove(&m);
+        self.search_set_status("Sonraki sayfa yükleniyor…", false);
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let r = match (&feed, &playlist) {
+                (Some(f), _) => me.yt_lists.page(&net, *f, Some(&token)).await,
+                (None, Some(id)) => me.yt_lists.playlist(&net, id, Some(&token)).await,
+                (None, None) => return,
+            };
+            if me.feed_gen.get() == gen {
+                me.yt_render(gen, feed, playlist, true, r);
             }
         });
     }
 
     fn yt_render(
         self: &P,
-        playlists: bool,
-        title: &str,
+        gen: u64,
+        feed: Option<yt_lists::Feed>,
+        playlist: Option<String>,
+        append: bool,
         r: Result<yt_lists::Page, yt_lists::ListError>,
     ) {
-        match r {
-            Ok(p) if playlists => {
-                let rows: Vec<(String, String, Option<u64>)> = p
-                    .items
-                    .iter()
-                    .filter(|i| i.playlist)
-                    .map(|i| (i.id.clone(), i.title.clone(), None))
-                    .collect();
-                log_line(json!({"event": "yt-page", "title": title, "playlists": rows.len()}));
-                let n = rows.len();
-                self.render_list_cards(&rows);
-                self.search_set_status(&format!("{n} oynatma listesi"), false);
+        // Only the list's key is logged: titles and ids are the account's.
+        let key = feed.map(|f| f.name()).unwrap_or("playlist");
+        let page = match r {
+            Ok(p) => p,
+            Err(yt_lists::ListError::Cancelled) => return,
+            Err(e) => {
+                log_line(json!({"event": "yt-page", "list": key, "result": format!("{e:?}")}));
+                let transient = matches!(
+                    e,
+                    yt_lists::ListError::Network
+                        | yt_lists::ListError::Http(_)
+                        | yt_lists::ListError::Malformed
+                );
+                if append && transient && self.yt_cursor.borrow().is_some() {
+                    // The same continuation can be asked for again.
+                    self.yt_more_card();
+                    self.search_set_status("⚠ Sonraki sayfa alınamadı: yeniden deneyin.", true);
+                    return;
+                }
+                self.yt_cursor.replace(None);
+                if matches!(
+                    e,
+                    yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged
+                ) {
+                    self.yt_session_lost(&e);
+                }
+                self.search_set_status(
+                    match e {
+                        yt_lists::ListError::SignedOut => {
+                            "YouTube oturumu kapalı: sağ üstten “Oturum aç”."
+                        }
+                        yt_lists::ListError::AccountChanged => {
+                            "YouTube hesabı değişti: önceki hesabın listesi gösterilmez. Sayfayı yeniden açın."
+                        }
+                        yt_lists::ListError::Unverified => {
+                            "YouTube yanıtı hangi hesaba ait olduğunu söylemedi: liste gösterilmedi."
+                        }
+                        _ => "⚠ Liste alınamadı.",
+                    },
+                    true,
+                );
+                return;
             }
-            Ok(p) => {
-                let hits: Vec<search::Hit> = p
-                    .items
+        };
+        let next = page.next.clone();
+        let mut lists = if append {
+            self.yt_cursor
+                .borrow_mut()
+                .take()
+                .map(|c| c.lists)
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let (shown, added) = if feed == Some(yt_lists::Feed::Library) {
+            let before = lists.len();
+            for i in page.items.iter().filter(|i| i.playlist) {
+                if !lists.iter().any(|l| l.0 == i.id) {
+                    lists.push((i.id.clone(), i.title.clone(), None));
+                }
+            }
+            self.render_list_cards(&lists);
+            (lists.len(), lists.len() - before)
+        } else {
+            // History lists a video each time it was watched and a playlist
+            // may hold a video twice: every entry the server sent stays. Only
+            // the home and subscription grids repeat cards across pages.
+            let keep_all = !matches!(
+                feed,
+                Some(yt_lists::Feed::Home) | Some(yt_lists::Feed::Subscriptions)
+            );
+            let hits: Vec<search::Hit> = {
+                let on_screen = self.search_hits.borrow();
+                page.items
                     .iter()
                     .filter(|i| !i.playlist)
+                    .filter(|i| {
+                        keep_all || !append || !on_screen.iter().any(|h| h.video_id == i.id)
+                    })
                     .map(|i| search::Hit {
                         video_id: i.id.clone(),
                         title: i.title.clone(),
@@ -4232,24 +4523,82 @@ impl Player {
                             (None, None) => String::new(),
                         },
                     })
-                    .collect();
-                log_line(json!({"event": "yt-page", "title": title, "videos": hits.len()}));
-                let n = hits.len();
-                self.render_hits(hits, 0, false);
-                self.search_set_status(&format!("{n} video"), false);
+                    .collect()
+            };
+            let added = hits.len();
+            self.render_cards(hits, append, false);
+            (self.search_hits.borrow().len(), added)
+        };
+        log_line(
+            json!({"event": "yt-page", "list": key, "append": append, "added": added,
+            "shown": shown, "more": next.is_some()}),
+        );
+        let noun = if feed == Some(yt_lists::Feed::Library) {
+            "oynatma listesi"
+        } else {
+            "video"
+        };
+        self.search_set_status(&format!("{shown} {noun}"), false);
+        if let Some(token) = next {
+            self.yt_cursor.replace(Some(YtCursor {
+                gen,
+                lists_gen: self.yt_lists.generation(),
+                feed,
+                playlist,
+                token,
+                lists,
+            }));
+            self.yt_more_card();
+        }
+    }
+
+    fn yt_more_card(self: &P) {
+        let (card, b) = self.text_card("Daha fazla göster", "Sonraki sayfa");
+        let me = self.clone();
+        b.connect_clicked(move |_| me.yt_more());
+        self.ui.search_grid.insert(&card, -1);
+        self.yt_more.replace(Some(card));
+    }
+
+    /// Whose session it is: the Data API account is compared with it. Until
+    /// YouTube names it again, no earlier name stands for it.
+    fn yt_fetch_handle(self: &P) {
+        self.web_handle.replace(None);
+        self.acct_rebind();
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let h = me.yt_lists.handle(&net).await;
+            log_line(
+                json!({"event": "yt-web-handle", "known": matches!(h, Ok(Some(_))),
+                "result": match &h { Ok(_) => "ok".to_string(), Err(e) => format!("{e:?}") }}),
+            );
+            match h {
+                Ok(h) if me.yt_signed.get() == Some(true) => {
+                    me.web_handle.replace(h);
+                    me.acct_rebind();
+                }
+                Err(e @ yt_lists::ListError::SignedOut)
+                | Err(e @ yt_lists::ListError::AccountChanged) => me.yt_session_lost(&e),
+                _ => {}
             }
-            Err(yt_lists::ListError::Cancelled) | Err(yt_lists::ListError::AccountChanged) => {}
-            Err(yt_lists::ListError::SignedOut) => {
-                log_line(json!({"event": "yt-page", "title": title, "result": "SignedOut"}));
-                self.search_set_status(
-                    "YouTube oturumu kapalı: hesap menüsünden “YouTube'a giriş yap…”",
-                    true,
-                );
-            }
-            Err(e) => {
-                log_line(json!({"event": "yt-page", "title": title, "result": format!("{e:?}")}));
-                self.search_set_status(&format!("⚠ {title} alınamadı ({e:?})"), true);
-            }
+        });
+    }
+
+    /// YouTube answered for nobody, or for another account: nothing of the
+    /// earlier account stays (cards, continuation, requests, channel match).
+    fn yt_session_lost(self: &P, e: &yt_lists::ListError) {
+        self.yt_lists.clear();
+        self.yt_clear_personal();
+        self.web_handle.replace(None);
+        if *e == yt_lists::ListError::SignedOut && !self.yt_lists.signing_out() {
+            self.yt_signed.set(Some(false));
+            self.ui.top_signin.set_visible(true);
+            self.acct_rebind();
+        } else if *e == yt_lists::ListError::AccountChanged {
+            self.yt_fetch_handle();
+        } else {
+            self.acct_rebind();
         }
     }
 
@@ -4261,41 +4610,31 @@ impl Player {
                 self.go_home();
             }
         }
-        // Signed in to YouTube in the app (yt_web_signin): the account's own
-        // lists, from YouTube itself.
-        if self.yt_signed.get() == Some(true) && Self::yt_page(key).is_some() {
-            return self.yt_show(key);
-        }
-        let connected = self.acct.borrow().phase == AcctPhase::Connected;
+        // A list being read for the page left behind does not draw on this one.
+        self.feed_gen.set(self.feed_gen.get() + 1);
+        self.yt_cursor.replace(None);
         let need_acct = matches!(
             key,
             "home" | "subs" | "lists" | "liked" | "channels" | "history" | "watch_later"
         );
-        if need_acct && !connected {
+        // The account's pages come only from the app's own YouTube session;
+        // without it, the sign-in page (no fallback to a Data API account).
+        if need_acct && self.yt_signed.get() != Some(true) {
             self.ui.grid_title.set_label("");
             self.ui.content_stack.set_visible_child_name("welcome");
             return;
         }
+        if Self::yt_page(key).is_some() {
+            return self.yt_show(key);
+        }
         match key {
-            "home" => {
-                self.grid_clear("Ana sayfa — aboneliklerinden en yeniler");
-                self.acct_feed();
-            }
-            "subs" => {
-                self.grid_clear("Abonelikler");
-                self.acct_feed();
-            }
-            "lists" => {
-                self.grid_clear("Oynatma listeleri");
-                self.acct_load_lists();
-            }
-            "liked" => {
-                self.grid_clear("Beğenilen videolar");
-                self.acct_open_playlist("LL", "Beğenilen videolar");
-            }
             "channels" => {
                 self.grid_clear("Kanallar");
-                self.acct_load_subs(false);
+                if self.oauth_personal_ok() {
+                    self.acct_load_subs(false);
+                } else {
+                    self.oauth_refused("channels");
+                }
             }
             "follows" => {
                 self.grid_clear("Takip Ettiklerim — yerel liste (YouTube hesabından değil)");
@@ -4429,12 +4768,15 @@ impl Player {
             "me",
             |me, st, b| {
                 if let Ok((title, handle, _)) = account::parse_me(st, &b) {
+                    let h = handle.trim().to_lowercase();
+                    me.oauth_handle.replace((!h.is_empty()).then_some(h));
                     me.ui.top_acct_label.set_label(&if handle.is_empty() {
                         title
                     } else {
                         format!("{title}\n{handle}")
                     });
                     log_line(json!({"event": "acct-me", "ok": true}));
+                    me.acct_rebind();
                 }
             },
         );
@@ -4479,10 +4821,8 @@ impl Player {
         if self.nav_mode.borrow().as_str() != "lists" {
             return;
         }
+        self.cards_reset();
         let grid = &self.ui.search_grid;
-        while let Some(c) = grid.first_child() {
-            grid.remove(&c);
-        }
         for (id, title, count) in rows {
             let sub = match count {
                 Some(n) => format!("Oynatma listesi · {n} video"),
@@ -5041,6 +5381,9 @@ impl Player {
     }
 
     fn vinfo_check_rating(self: &P) {
+        if !self.oauth_personal_ok() {
+            return;
+        }
         let vid = self.vinfo.borrow().video_id.clone();
         if vid.is_empty() {
             return;
@@ -5069,6 +5412,9 @@ impl Player {
     }
 
     fn vinfo_check_sub(self: &P) {
+        if !self.oauth_personal_ok() {
+            return;
+        }
         let (vid, cid) = {
             let v = self.vinfo.borrow();
             (v.video_id.clone(), v.channel_id.clone())
@@ -5144,6 +5490,9 @@ impl Player {
 
     /// Beğen / Beğenme: aynı düğmeye ikinci basış geri alır. Sonuç hesaptan yeniden okunur.
     fn vinfo_rate(self: &P, target: &'static str) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("rate");
+        }
         let (vid, rating, busy) = {
             let v = self.vinfo.borrow();
             (v.video_id.clone(), v.rating.clone(), v.busy_like)
@@ -5189,6 +5538,9 @@ impl Player {
     }
 
     fn vinfo_sub(self: &P) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("subscribe");
+        }
         let (vid, cid, sub, busy) = {
             let v = self.vinfo.borrow();
             (
@@ -5259,6 +5611,9 @@ impl Player {
 
     /// "Kaydet…" açılınca: kendi listeler + bu videonun her listedeki üyeliği (hesaptan).
     fn vinfo_load_lists(self: &P) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("lists");
+        }
         let vid = self.vinfo.borrow().video_id.clone();
         if vid.is_empty() {
             return;
@@ -5299,6 +5654,9 @@ impl Player {
     }
 
     fn vinfo_check_member(self: &P, pl: &str) {
+        if !self.oauth_personal_ok() {
+            return;
+        }
         let vid = self.vinfo.borrow().video_id.clone();
         let p2 = pl.to_string();
         self.acct_call(
@@ -5377,6 +5735,9 @@ impl Player {
     }
 
     fn vinfo_toggle_member(self: &P, pl: &str, want: bool) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("playlist-member");
+        }
         let (vid, row) = {
             let v = self.vinfo.borrow();
             (
@@ -5456,6 +5817,9 @@ impl Player {
     }
 
     fn vinfo_comment(self: &P) {
+        if !self.oauth_personal_ok() {
+            return self.oauth_refused("comment");
+        }
         let (vid, busy) = {
             let v = self.vinfo.borrow();
             (v.video_id.clone(), v.busy_comment)
@@ -7266,7 +7630,12 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         tele_filter: RefCell::new(None),
         yt_signed: Cell::new(None),
         yt_lists: yt_lists::Lists::new(),
-        chain_web: Cell::new(false),
+        web_handle: RefCell::new(None),
+        oauth_handle: RefCell::new(None),
+        oauth_bound: RefCell::new(None),
+        card_thumbs: RefCell::new(None),
+        yt_cursor: RefCell::new(None),
+        yt_more: RefCell::new(None),
         signin_closing: Cell::new(false),
         follow_session: RefCell::new(None),
         follow_rows: RefCell::new(Vec::new()),
@@ -8054,11 +8423,24 @@ mod autotest {
         }
     }
 
-    /// The account's own lists from this process, counts only.
+    /// The account's own lists from this process, counts only. Read-only:
+    /// nothing is written to the account or to the cookie store.
     async fn yt_lists_flow(c: &Rc<Ctx>) {
+        for _ in 0..100 {
+            if c.p.yt_signed.get().is_some() {
+                break;
+            }
+            sleep(100).await;
+        }
         let net = c.p.yt_web_session();
+        let mut first_list = None;
         for feed in yt_lists::Feed::ALL {
             let r = c.p.yt_lists.page(&net, feed, None).await;
+            if let Ok(p) = &r {
+                if feed == yt_lists::Feed::Library {
+                    first_list = p.items.iter().find(|i| i.playlist).map(|i| i.id.clone());
+                }
+            }
             let page2 = match &r {
                 Ok(p)
                     if p.next.is_some()
@@ -8074,54 +8456,230 @@ mod autotest {
             };
             yt_list_log(feed, &r, page2);
         }
+        // One of the account's playlists, opened by its id.
+        let pl = match &first_list {
+            Some(id) => match c.p.yt_lists.playlist(&net, id, None).await {
+                Ok(p) => json!({"ok": true, "items": p.items.len(), "next": p.next.is_some()}),
+                Err(e) => json!({"ok": false, "result": format!("{e:?}")}),
+            },
+            None => json!({"ok": false, "result": "no playlist"}),
+        };
+        log_line(json!({"event": "yt-list-playlist", "playlist": pl}));
+        let h = c.p.yt_lists.handle(&net).await;
+        log_line(
+            json!({"event": "yt-list-handle", "known": matches!(h, Ok(Some(_))),
+            "result": match &h { Ok(_) => "ok".to_string(), Err(e) => format!("{e:?}") }}),
+        );
         log_line(
             json!({"event": "yt-list-account", "server_verified": c.p.yt_lists.server_verified()}),
         );
+
+        // A clear() (account change) while the cookies are read: the answer
+        // is dropped. Only memory is cleared; the store is not touched.
+        let (p2, net2) = (c.p.clone(), net.clone());
+        let raced = glib::spawn_future_local(async move {
+            p2.yt_lists.page(&net2, yt_lists::Feed::History, None).await
+        });
+        sleep(5).await;
+        c.p.yt_lists.clear();
+        let raced = raced.await.ok().map(|r| match r {
+            Ok(_) => "DELIVERED".to_string(),
+            Err(e) => format!("{e:?}"),
+        });
+        log_line(json!({"event": "yt-list-race-clear", "result": raced}));
+
+        // The menu, as the viewer uses it: a page, then "Daha fazla göster".
+        for key in ["history", "subs"] {
+            let row = c.p.nav_row(key);
+            c.p.ui.nav.select_row(row.as_ref());
+            c.p.nav_go(key);
+            let _ = wait_grid(&c.p, 20).await;
+            let first = c.p.search_hits.borrow().len();
+            let more = c.p.yt_more.borrow().is_some();
+            if more {
+                c.p.yt_more();
+                for _ in 0..200 {
+                    if c.p.yt_more.borrow().is_some()
+                        || !c.p.ui.search_status.label().ends_with('…')
+                    {
+                        break;
+                    }
+                    sleep(100).await;
+                }
+            }
+            log_line(
+                json!({"event": "yt-ui-page", "list": key, "first": first, "more": more,
+                "after_more": c.p.search_hits.borrow().len(), "cards": grid_count(&c.p)}),
+            );
+        }
+
+        // The page changes while a list is out: its answer does not draw.
+        let row = c.p.nav_row("history");
+        c.p.ui.nav.select_row(row.as_ref());
+        c.p.nav_go("history");
+        sleep(5).await;
+        c.p.nav_go("follows");
+        let local = c.p.search_hits.borrow().len();
+        sleep(6000).await;
+        log_line(
+            json!({"event": "yt-ui-page-change", "mode": c.p.nav_mode.borrow().clone(),
+            "cards_at_switch": local, "cards_after": c.p.search_hits.borrow().len()}),
+        );
+
+        // "Daha fazla göster" pressed twice: one request.
+        c.p.nav_go("history");
+        let _ = wait_grid(&c.p, 20).await;
+        let appends = || {
+            std::fs::read_to_string(c.dir.join("autotest.jsonl"))
+                .map(|t| t.lines().filter(|l| l.contains("\"append\":true")).count())
+                .unwrap_or(0)
+        };
+        let (before, first) = (appends(), c.p.search_hits.borrow().len());
+        c.p.yt_more();
+        c.p.yt_more();
+        sleep(6000).await;
+        log_line(
+            json!({"event": "yt-ui-double-more", "requests": appends() - before,
+            "first": first, "after": c.p.search_hits.borrow().len()}),
+        );
+
+        // Another account since the continuation was given: not asked for.
+        let had = c.p.yt_cursor.borrow().is_some();
+        c.p.yt_lists.clear();
+        let before = appends();
+        c.p.yt_more();
+        sleep(3000).await;
+        log_line(json!({"event": "yt-ui-stale-cursor", "had_cursor": had,
+            "cursor_now": c.p.yt_cursor.borrow().is_some(), "requests": appends() - before}));
     }
 
-    /// Every account page as the user reaches it from the menu, photographed.
-    async fn yt_pages_flow(c: &Rc<Ctx>) {
-        for _ in 0..50 {
+    /// A Data API answer, or a token refresh, still out when the binding to
+    /// the YouTube session's channel goes: dropped. Synthetic account and
+    /// server (YUTUBE_TEST_GOOGLE_BASE); nothing is written anywhere.
+    #[cfg(feature = "test-transport")]
+    async fn acct_rebind_race_flow(c: &Rc<Ctx>) {
+        let p = &c.p;
+        for _ in 0..100 {
+            if p.yt_signed.get().is_some() {
+                break;
+            }
+            sleep(100).await;
+        }
+        let gen = p.acct.borrow().gen;
+        p.acct_connected(
+            gen,
+            account::Token {
+                access: "synthetic".into(),
+                expires_in_s: 3600,
+                refresh: Some("synthetic".into()),
+                write: false,
+            },
+        );
+        let bind = |on: bool| {
+            p.yt_signed.set(Some(true));
+            p.web_handle.replace(on.then(|| "@synthetic".to_string()));
+            p.oauth_handle.replace(Some("@synthetic".into()));
+            p.acct_rebind();
+        };
+        let snap = |what: &str| {
+            let a = p.acct.borrow();
+            log_line(json!({"event": "race", "case": what, "subs": a.subs.len(),
+                "has_token": a.token.is_some(), "bound": p.oauth_bound.borrow().is_some()}));
+        };
+        // Control: bound all the while, the late answer is delivered.
+        bind(true);
+        sleep(4500).await;
+        snap("bound-delivered");
+        // The binding goes while the (3 s late) answer is out.
+        bind(false);
+        bind(true);
+        sleep(500).await;
+        bind(false);
+        sleep(4500).await;
+        snap("unbound-late-answer");
+        // A token refresh out, with a request waiting on it, when it goes.
+        bind(true);
+        sleep(4500).await;
+        p.acct.borrow_mut().token = None;
+        p.acct_load_subs(false);
+        sleep(500).await;
+        bind(false);
+        sleep(4500).await;
+        snap("unbound-late-refresh");
+        // Signed out of YouTube: no fallback to the Google account.
+        p.yt_signed.set(Some(false));
+        p.web_handle.replace(None);
+        p.acct_rebind();
+        p.nav_go("subs");
+        log_line(
+            json!({"event": "race", "case": "signed-out-nav", "personal_ok": p.oauth_personal_ok(),
+            "page": p.ui.content_stack.visible_child_name().map(|s| s.to_string())}),
+        );
+    }
+
+    /// Signed in, then a request cut off by a sign-out, then signed out.
+    /// Signs the store out: runs only on a copy in RAM, never on the
+    /// product's store, and only in the test binary.
+    #[cfg(feature = "test-transport")]
+    async fn yt_lists_signout_flow(c: &Rc<Ctx>) {
+        let dir = std::env::var_os("YUTUBE_STATE_DIR").and_then(|d| std::fs::canonicalize(d).ok());
+        let isolated = dir
+            .as_ref()
+            .is_some_and(|d| d.starts_with("/run/") || d.starts_with("/tmp/"));
+        if !isolated {
+            log_line(
+                json!({"event": "yt-lists-signout-refused", "why": "state dir is not a copy in /run or /tmp"}),
+            );
+            return;
+        }
+        for _ in 0..100 {
             if c.p.yt_signed.get().is_some() {
                 break;
             }
             sleep(100).await;
         }
-        log_line(json!({"event": "yt-pages-state", "signed_in": c.p.yt_signed.get()}));
-        for (i, key) in ["home", "subs", "history", "lists", "watch_later", "liked"]
-            .iter()
-            .enumerate()
-        {
-            let row = c.p.nav_row(key);
-            c.p.ui.nav.select_row(row.as_ref());
-            c.p.nav_go(key);
-            let _ = wait_grid(&c.p, 15).await;
-            sleep(2500).await;
-            c.shot(&format!("yt-{}-{key}.png", i + 1));
-        }
-    }
-
-    /// Signed in, then a request cut off by a sign-out, then signed out.
-    async fn yt_lists_signout_flow(c: &Rc<Ctx>) {
         let net = c.p.yt_web_session();
         let r = c.p.yt_lists.page(&net, yt_lists::Feed::History, None).await;
         yt_list_log(yt_lists::Feed::History, &r, None);
+        // The account's page on screen.
+        let row = c.p.nav_row("history");
+        c.p.ui.nav.select_row(row.as_ref());
+        c.p.nav_go("history");
+        let _ = wait_grid(&c.p, 20).await;
+        let before = c.p.search_hits.borrow().len();
         let (p2, net2) = (c.p.clone(), net.clone());
         let inflight = glib::spawn_future_local(async move {
             p2.yt_lists.page(&net2, yt_lists::Feed::Home, None).await
         });
         sleep(5).await;
         c.p.yt_web_signout("autotest");
+        // Cleared the moment sign-out begins, not when the cookies are gone.
+        log_line(json!({"event": "yt-signout-ui", "cards_before": before,
+            "cards_now": c.p.search_hits.borrow().len(), "grid": grid_count(&c.p),
+            "more": c.p.yt_more.borrow().is_some(), "cursor": c.p.yt_cursor.borrow().is_some()}));
+        // Asked for while the cookies go: refused.
+        let during = c.p.yt_lists.page(&net, yt_lists::Feed::History, None).await;
+        log_line(json!({"event": "yt-list-during-signout",
+            "result": match &during { Ok(_) => "DELIVERED".to_string(), Err(e) => format!("{e:?}") }}));
         if let Ok(r) = inflight.await {
             log_line(
                 json!({"event": "yt-list-inflight-at-signout", "result": match &r { Ok(_) => "DELIVERED".to_string(), Err(e) => format!("{e:?}") }}),
             );
         }
-        sleep(1500).await;
+        for _ in 0..100 {
+            if c.p.yt_signed.get() == Some(false) {
+                break;
+            }
+            sleep(100).await;
+        }
         for feed in [yt_lists::Feed::Home, yt_lists::Feed::History] {
             let r = c.p.yt_lists.page(&net, feed, None).await;
             yt_list_log(feed, &r, None);
         }
+        log_line(
+            json!({"event": "yt-signout-after", "signed": c.p.yt_signed.get(),
+            "cards": c.p.search_hits.borrow().len(), "top_signin": c.p.ui.top_signin.is_visible()}),
+        );
     }
 
     pub fn run(p: P, dir: PathBuf) {
@@ -8170,8 +8728,12 @@ mod autotest {
                 "mini-auto" => mini_auto_flow(&c).await,
                 "tv-fit" => tv_fit_flow(&c).await,
                 "yt-lists" => yt_lists_flow(&c).await,
+                // Signs the store out, and binds a synthetic Google account:
+                // compiled into the test binary only.
+                #[cfg(feature = "test-transport")]
                 "yt-lists-signout" => yt_lists_signout_flow(&c).await,
-                "yt-pages" => yt_pages_flow(&c).await,
+                #[cfg(feature = "test-transport")]
+                "acct-rebind-race" => acct_rebind_race_flow(&c).await,
                 _ => {}
             }
             c.step("kapat", json!({}));

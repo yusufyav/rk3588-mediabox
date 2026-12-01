@@ -489,14 +489,23 @@ mod tests {
     #[test]
     fn released_by_the_error_path_when_gtk_never_calls() {
         let (sock, peer) = pair();
-        let fd = frame_fd();
-        let raw = fd.as_raw_fd();
-        let h = Held::new(fd, sock, 9);
+        // The frame is the write end of a pipe: once its last owner closes
+        // it, the read end sees end-of-file. (A descriptor number can be
+        // reused at once by a parallel test; end-of-file cannot be faked.)
+        let mut ends = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let h = Held::new(wr, sock, 9);
         let _never_called = h.clone();
         h.give_back();
         assert_eq!(received(&peer), vec![9]);
         // The descriptor is closed with it.
-        assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1);
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(rd.as_raw_fd(), b.as_mut_ptr() as *mut libc::c_void, 1) };
+        assert_eq!(n, 0);
     }
 }
 

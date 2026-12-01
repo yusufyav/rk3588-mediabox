@@ -6,7 +6,6 @@ members = [
     "crates/mediabox-cec",
     "crates/mediabox-input",
     "crates/mediabox-mbv1",
-    "crates/yutube-service",
     "crates/mediabox-platform",
     "crates/mediaboxd-rs",
     "crates/mediaboxctl",
