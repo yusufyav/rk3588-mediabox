@@ -513,7 +513,10 @@ fn walk(v: &Value, page: &mut Page, depth: usize, section: Option<&str>, main_li
             if let Some(l) = o.get("lockupViewModel") {
                 let playlist = match l["contentType"].as_str() {
                     Some("LOCKUP_CONTENT_TYPE_VIDEO") => false,
-                    Some("LOCKUP_CONTENT_TYPE_PLAYLIST") => true,
+                    // A course is a playlist (its id opens as one).
+                    Some("LOCKUP_CONTENT_TYPE_PLAYLIST") | Some("LOCKUP_CONTENT_TYPE_COURSE") => {
+                        true
+                    }
                     // Podcasts, albums, anything new: not taken for a playlist.
                     _ => return,
                 };
@@ -610,14 +613,16 @@ mod tests {
             video("../../etc/x"),
             {"lockupViewModel": {"contentId": "PLabc", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
                 "metadata": {"lockupMetadataViewModel": {"title": {"content": "L"}}}}},
+            {"lockupViewModel": {"contentId": "PLcourse", "contentType": "LOCKUP_CONTENT_TYPE_COURSE",
+                "metadata": {"lockupMetadataViewModel": {"title": {"content": "C"}}}}},
             {"lockupViewModel": {"contentId": "PLpod", "contentType": "LOCKUP_CONTENT_TYPE_PODCAST",
                 "metadata": {"lockupMetadataViewModel": {"title": {"content": "P"}}}}},
             {"lockupViewModel": {"contentId": "x y", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST"}}
         ]}}));
         let p = parse_page(&v).unwrap();
         let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, vec!["aaaaaaaaaaa", "PLabc"]);
-        assert!(p.items[1].playlist);
+        assert_eq!(ids, vec!["aaaaaaaaaaa", "PLabc", "PLcourse"]);
+        assert!(p.items[1].playlist && p.items[2].playlist);
     }
 
     #[test]

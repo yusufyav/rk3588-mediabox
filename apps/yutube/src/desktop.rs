@@ -6851,6 +6851,20 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     search_grid.set_row_spacing(20);
     search_grid.set_valign(gtk::Align::Start);
     search_grid.set_visible(false);
+    // OK/Enter on a card (the arrows focus the FlowBoxChild) does what a
+    // click on the card does: its first button (watch, open, next page),
+    // never the queue button beside the title. A mouse click reaches the
+    // button itself; the grid is not activated by a single click as well.
+    search_grid.set_activate_on_single_click(false);
+    search_grid.connect_child_activated(|_, child| {
+        if let Some(b) = child
+            .child()
+            .and_then(|card| card.first_child())
+            .and_then(|w| w.downcast::<gtk::Button>().ok())
+        {
+            b.emit_clicked();
+        }
+    });
     // Google hesabı (salt okunur): bağlan / iptal / Aboneliklerim / bağlantıyı kaldır.
     let acct_head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let acct_title = gtk::Label::new(Some("Google hesabı"));
@@ -7150,13 +7164,11 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     for (key, label) in [
         ("home", "Ana sayfa"),
         ("subs", "Abonelikler"),
-        ("-", "Siz"),
         ("history", "Geçmiş"),
         ("lists", "Oynatma listeleri"),
         ("watch_later", "Daha sonra izle"),
         ("liked", "Beğenilen videolar"),
         ("channels", "Kanallar"),
-        ("-", "YuTube"),
         ("follows", "Takip Ettiklerim"),
         ("tools", "Yerel videolar"),
     ] {
@@ -7165,16 +7177,24 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&l));
         row.set_widget_name(key);
-        if key == "-" {
-            l.add_css_class("dim-label");
-            l.add_css_class("caption-heading");
-            l.set_margin_top(12);
-            row.set_activatable(false);
-            row.set_selectable(false);
-            row.set_focusable(false);
-        }
         nav.append(&row);
     }
+    // Section headings are the list's headers, not rows: the arrows move
+    // from item to item and never stop on a heading.
+    nav.set_header_func(|row, _| {
+        let heading = match row.widget_name().as_str() {
+            "history" => "Siz",
+            "follows" => "YuTube",
+            _ => return row.set_header(gtk::Widget::NONE),
+        };
+        let l = gtk::Label::new(Some(heading));
+        l.set_xalign(0.0);
+        l.add_css_class("dim-label");
+        l.add_css_class("caption-heading");
+        l.set_margin_top(12);
+        l.set_margin_start(12);
+        row.set_header(Some(&l));
+    });
     let nav_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
     nav_col.append(&nav);
     let nav_subs_head = gtk::Label::new(Some("Abonelikler"));
@@ -7767,10 +7787,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     });
     let p = player.clone();
     nav.connect_row_activated(move |_, row| {
-        let key = row.widget_name().to_string();
-        if key != "-" {
-            p.nav_go(&key);
-        }
+        p.nav_go(row.widget_name().as_str());
     });
     let p = player.clone();
     home.connect_clicked(move |_| {
@@ -10274,8 +10291,10 @@ mod autotest {
             sleep(1000).await;
             c.step("mini-ile-gezinme", json!({"mini": p.ui.mini.is_visible(), "page": p.ui.stack.visible_child_name().map(|s| s.to_string())}));
         }
-        for (idx, what) in [(3, "lists"), (4, "liked"), (5, "channels")] {
-            nav_click(c, idx, what).await;
+        for what in ["lists", "liked", "channels"] {
+            if let Some(r) = p.nav_row(what) {
+                c.click(&r, what).await;
+            }
             let ok = wait_grid(p, 30).await;
             sleep(1500).await;
             let n = grid_count(p);
