@@ -274,6 +274,12 @@ struct Film {
     /// asked for this language: nothing fetched fits this release and the
     /// file has no track in it. Cleared by anything put on.
     nothing_for: Option<String>,
+    /// The automatic choice put the file's own track on, in this language:
+    /// said once at the start of the film. Cleared by anything else put on.
+    own_for: Option<String>,
+    /// The automatic choice ended on a fetched subtitle AutoSync could not
+    /// time, shown as it came: its id. Said once.
+    untimed: Option<String>,
     /// The worker's subtitle providers and addons that are not taking part
     /// (name, state): `not-configured`, `quota-exhausted`, `suspended`,
     /// `failed`. Ones that answered are not listed.
@@ -491,6 +497,8 @@ impl Subtitles {
             film.selected = Some(id.to_owned());
             film.manual_delay = false;
             film.nothing_for = None;
+            film.own_for = None;
+            film.untimed = None;
         });
         true
     }
@@ -810,6 +818,7 @@ impl Subtitles {
                 if on != Some(true) {
                     self.put_on(number, &undecided).await;
                 }
+                self.with_film(number, |film| film.untimed = Some(undecided));
                 return;
             }
             (choice, None) => choice,
@@ -964,14 +973,18 @@ impl Subtitles {
                 self.with_film(number, |film| {
                     film.selected = Some("off".into());
                     film.nothing_for = wanted;
+                    film.own_for = None;
                 });
             }
             Choice::Embedded(id) => {
                 self.player.select_subtitle(Some(id)).await;
                 self.player.subtitle_timing(0.0, 1.0).await;
+                // Only ever the preferred language's own track (`auto_choice`).
+                let language = self.preferences().language;
                 self.with_film(number, |film| {
                     film.selected = Some(format!("emb:{id}"));
                     film.nothing_for = None;
+                    film.own_for = language;
                 });
             }
         }
@@ -1096,7 +1109,7 @@ impl Subtitles {
         let number = self.player.film();
         let film = self.film.lock().unwrap();
         let Some(film) = film.as_ref().filter(|film| film.number == number) else {
-            return json!({"outcome": null, "language": null, "providers": []});
+            return json!({"outcome": null, "language": null, "own": null, "own_ready": 0, "untimed": null, "providers": []});
         };
         let providers: Vec<Value> = film
             .providers
@@ -1117,9 +1130,36 @@ impl Subtitles {
                 _ => None,
             }
         });
+        // The file's own track in the preferred language, put on by the
+        // automatic choice and still on: the language, for the interface to
+        // say once.
+        let own = film
+            .own_for
+            .as_deref()
+            .filter(|_| !film.manual && film.selected.as_deref().is_some_and(|s| s.starts_with("emb:")));
+        // Beside the film's own: how many fetched ones in the same language
+        // AutoSync has found to fit and keeps ready to be chosen instead.
+        let own_ready = own.map_or(0, |language| {
+            film.candidates
+                .iter()
+                .filter(|c| c.language.as_deref() == Some(language))
+                .filter(|c| film.timing.get(&c.id).is_some_and(|t| t.state == "ready"))
+                .count()
+        });
+        // A fetched subtitle on, untimed, because nothing could be timed:
+        // its language, for the interface to say once.
+        let untimed = film
+            .untimed
+            .as_deref()
+            .filter(|id| !film.manual && film.selected.as_deref() == Some(*id))
+            .and_then(|id| film.candidates.iter().find(|c| c.id == id))
+            .and_then(|c| c.language.as_deref());
         json!({
             "outcome": outcome.map(|(what, _)| what),
             "language": outcome.map(|(_, language)| language),
+            "own": own,
+            "own_ready": own_ready,
+            "untimed": untimed,
             "providers": providers,
         })
     }

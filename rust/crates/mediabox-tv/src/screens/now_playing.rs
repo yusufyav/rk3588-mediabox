@@ -279,6 +279,14 @@ pub struct NowPlaying {
     /// The subtitle providers not taking part, as the panel says them
     /// ("OpenSubtitles.com yapılandırılmadı").
     pub subtitle_providers: String,
+    /// The automatic choice's putting on the film's own track in the
+    /// preferred language has been said, for this film.
+    pub own_said: bool,
+    /// That fetched ones in the language fit and are ready has been said.
+    pub own_ready_said: bool,
+    /// That a fetched one is on untimed, because none could be timed, has
+    /// been said.
+    pub untimed_said: bool,
     /// "Tercih edilen ses dili", as the control plane keeps it. None until
     /// it has said; it says English until one is chosen.
     pub audio_language: Option<String>,
@@ -528,6 +536,24 @@ impl NowPlaying {
             Menu::None => 0,
         };
         true
+    }
+
+    /// What was said about one film, gone before the next. The pill only
+    /// times out while a picture is up, so one raised just before the viewer
+    /// left sat over the next film's opening -- measured: "Otomatik eşitleme"
+    /// from a film closed 1.6 s after it, on a film eight minutes later with
+    /// no subtitle in the language at all. The subtitle list and outcome go
+    /// too: a new film's first answer is compared with its own, never with
+    /// the last film's.
+    pub fn forget_film(&mut self) {
+        self.pill.clear();
+        self.pill_until = None;
+        self.subtitles.clear();
+        self.subtitle_outcome.clear();
+        self.subtitle_providers.clear();
+        self.own_said = false;
+        self.own_ready_said = false;
+        self.untimed_said = false;
     }
 
     pub fn close_menu(&mut self) -> bool {
@@ -1026,6 +1052,35 @@ impl NowPlaying {
                 }
                 self.subtitle_outcome = outcome;
                 self.subtitle_providers = idle_providers(subtitle_status);
+                // The film's own track in the preferred language was put on
+                // by the automatic choice: said once, at the start.
+                if let Some(language) = subtitle_status.get("own").and_then(Value::as_str)
+                    && !self.own_said
+                {
+                    self.own_said = true;
+                    self.pill = format!("Orijinal {} altyazı seçildi", language_name(language));
+                    self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+                }
+                if let Some(language) = subtitle_status.get("untimed").and_then(Value::as_str)
+                    && !self.untimed_said
+                {
+                    self.untimed_said = true;
+                    self.pill = format!("{} altyazı eşitlenemedi · eşitlemesiz gösteriliyor", language_name(language));
+                    self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+                }
+                // Then, and only after that has had its moment, that fetched
+                // ones in the language fit and are ready in the menu.
+                let ready = subtitle_status.get("own_ready").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(language) = subtitle_status.get("own").and_then(Value::as_str)
+                    && self.own_said
+                    && !self.own_ready_said
+                    && ready > 0
+                    && self.pill.is_empty()
+                {
+                    self.own_ready_said = true;
+                    self.pill = format!("Uygun harici {} altyazı hazır", language_name(language));
+                    self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+                }
             }
             self.audio = read_tracks(tracks, "audio");
         }

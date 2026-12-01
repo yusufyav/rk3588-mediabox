@@ -3579,6 +3579,7 @@ impl App {
             ..Playing::new()
         });
         self.now.film = true;
+        self.now.forget_film();
         // Between here and the first frame there is nothing on the panel: the
         // decoder has to open the source, and on a torrent behind a debrid
         // that is seconds, not milliseconds. The screen used to be the film's
@@ -4629,6 +4630,7 @@ impl App {
         self.now.film = false;
         self.now.state = None;
         self.now.close_menu();
+        self.now.forget_film();
         if self.route() == Route::NowPlaying {
             self.back();
         }
