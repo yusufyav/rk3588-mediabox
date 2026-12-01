@@ -52,6 +52,7 @@ LANGUAGE_BCP47 = 0x22B59D
 NAME = 0x536E
 FLAG_DEFAULT = 0x88
 FLAG_FORCED = 0x55AA
+FLAG_HEARING_IMPAIRED = 0x55AB
 DEFAULT_DURATION = 0x23E383
 CUES = 0x1C53BB6B
 CUE_POINT = 0xBB
@@ -228,6 +229,7 @@ class Track:
     name: str | None = None
     default: bool = True
     forced: bool = False
+    hearing_impaired: bool = False
     default_duration_ns: int | None = None
 
 
@@ -364,6 +366,8 @@ def _read_tracks(data: bytes, begin: int, size: int) -> list[Track]:
                 track.default = bool(_uint(data, a, m))
             elif child == FLAG_FORCED:
                 track.forced = bool(_uint(data, a, m))
+            elif child == FLAG_HEARING_IMPAIRED:
+                track.hearing_impaired = bool(_uint(data, a, m))
             elif child == DEFAULT_DURATION:
                 track.default_duration_ns = _uint(data, a, m)
         found.append(track)
@@ -422,10 +426,22 @@ _NOT_DIALOGUE = re.compile(
 )
 
 
+#: Track names for the deaf and hard of hearing: the dialogue and, between
+#: its lines, the sounds ("[music]", "[door slams]") -- events the film's
+#: speech does not have, so not a timing reference.
+_DESCRIBED = re.compile(
+    r"\bsdh\b|\bhoh\b|\bcc\b|\bsme\b|hearing|closed.?caption|işitme|sağır|"
+    r"malentendant|sourds|hörgeschädigt|gehörlos|non.?udenti|sordos",
+    re.IGNORECASE,
+)
+
+
 def is_dialogue(track: Track) -> bool:
-    """Whether a subtitle track carries the film's dialogue, as far as its
-    flags and name say."""
-    return not track.forced and not (track.name and _NOT_DIALOGUE.search(track.name))
+    """Whether a subtitle track carries the film's dialogue and only that,
+    as far as its flags and name say."""
+    if track.forced or track.hearing_impaired:
+        return False
+    return not (track.name and (_NOT_DIALOGUE.search(track.name) or _DESCRIBED.search(track.name)))
 
 
 def subtitle_kind(codec: str) -> str | None:

@@ -74,10 +74,27 @@ PROVIDER_SEARCH_SECONDS = 20.0
 #: references, and a contradicted track is passed over for the next.
 #: mbidx-3: the reference is the busiest track of the largest group that
 #: confirm one another pairwise, at one timeline.
-REFERENCE_VERSION = "mbidx-3"
+REFERENCE_VERSION = "mbidx-4"
 
-#: Dialogue tracks tried as the reference, busiest first.
+#: Dialogue tracks tried as the reference, in `reference_order`.
 REFERENCE_TRIES = 3
+
+
+def reference_order(reference: Reference) -> tuple[int, int, int]:
+    """Which dialogue track is asked first to be the timing reference.
+
+    English before any other language -- most films carry it, as the
+    original's own -- and a text track before a picture one; between two of
+    the same, the busier. Not the busiest overall: a picture track counts a
+    show and a clear per line, and that made Drive's reference a Chinese
+    PGS track ahead of its English text. A track still has to be confirmed
+    by another to be taken (`_consensus`).
+    """
+    return (
+        0 if reference.language == "en" else 1,
+        0 if reference.kind == "text" else 1,
+        -len(reference.times),
+    )
 
 #: Two embedded tracks of one file that "confirm" each other this far apart
 #: are not one timeline: one of them is off by itself.
@@ -918,7 +935,7 @@ class SubtitleService:
                 continue
             times = tuple(t for t in index.cues.get(track.number, []) if t > 0.5)
             tracks.append(Reference(kind, times, track.number, canonical(track.language), track.codec))
-        tracks.sort(key=lambda r: len(r.times), reverse=True)
+        tracks.sort(key=reference_order)
         th = eligibility.DEFAULT
         usable = [r for r in tracks if len(r.times) >= th.min_reference_events]
         if not usable:
@@ -928,9 +945,9 @@ class SubtitleService:
     def _consensus(
         self, usable: list[Reference], tracks: list[Reference], rate: float | None, read: int
     ) -> ReferenceInfo:
-        """The reference: the busiest track of the largest group of dialogue
+        """The reference: the first, in `reference_order`, of the largest group of dialogue
         tracks that confirm one another, pair by pair, at ratio 1 and one
-        timeline; else the busiest that nothing contradicts; else none.
+        timeline; else the first that nothing contradicts; else none.
 
         One track can be off on its own (Drive's German one sat 24 s from
         the rest). Asking every track only against the busiest went wrong
@@ -982,7 +999,7 @@ class SubtitleService:
             if best is None or key > (len(best), sum(len(pool[n].times) for n in best)):
                 best = members
         if best is not None:
-            chosen = max((pool[n] for n in best if pool[n] in usable), key=lambda r: len(r.times), default=None)
+            chosen = min((pool[n] for n in best if pool[n] in usable), key=reference_order, default=None)
             if chosen is not None:
                 found = Reference(chosen.kind, chosen.times, chosen.track, chosen.language, chosen.codec, "confirmed")
                 return ReferenceInfo(found, rate, "", read)

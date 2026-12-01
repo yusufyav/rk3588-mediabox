@@ -45,7 +45,7 @@ from typing import Any, Sequence
 
 #: Part of every cache key an answer of this module goes into. mbelig-2: an
 #: accepted subtitle is timed by the reference's own offset.
-VERSION = "mbelig-2"
+VERSION = "mbelig-4"
 
 
 class Eligibility(str, Enum):
@@ -113,6 +113,12 @@ class Thresholds:
     #: The reference's density just after that end, as a share of its mean:
     #: at or above it, people are still talking.
     partial_continues: float = 0.5
+    #: This much of the reference left after an abrupt end is a missing part
+    #: whatever the five minutes after it hold: no closing credits are that
+    #: much of a film's dialogue. Barry Lyndon's Turkish part one left 47 %
+    #: of it, and its English text track was quiet over the intermission
+    #: where `partial_continues` looked.
+    partial_dominant: float = 0.4
     #: With a CD1/Part 1 name, this little uncovered reference is enough ...
     partial_named_uncovered: float = 0.15
     #: ... and without a reference, ending before this share of the film is.
@@ -324,26 +330,47 @@ def _rms(values: Sequence[float]) -> float:
 
 
 def _step(times: Sequence[float], offsets: Sequence[float], th: Thresholds) -> dict[str, float] | None:
-    """Two plateaus, if the window offsets are that rather than one line."""
+    """Plateaus -- two, else three -- if the window offsets are that rather
+    than one line: another cut of the film, a scene longer or shorter at each
+    jump. Three because one cut is rarely the only one: on Drive a fetched
+    subtitle sat at 62.7 s, 71.8 s and 74.7 s, and two plateaus fitted it
+    only just worse than the rule asks, so it was called drift instead."""
     n = len(offsets)
     if n < 2 * th.step_min_side:
         return None
     slope, intercept = _line(times, offsets)
     line_rms = _rms([o - (slope * t + intercept) for t, o in zip(times, offsets)])
-    best: dict[str, float] | None = None
-    for k in range(th.step_min_side, n - th.step_min_side + 1):
-        left, right = offsets[:k], offsets[k:]
-        ml, mr = _median(left), _median(right)
-        rms = _rms([o - ml for o in left] + [o - mr for o in right])
-        jump = mr - ml
-        if abs(jump) < th.step_min:
-            continue
+
+    def fit(cuts: tuple[int, ...]) -> dict[str, Any] | None:
+        bounds = (0, *cuts, n)
+        parts = [offsets[a:b] for a, b in zip(bounds, bounds[1:])]
+        if any(len(part) < th.step_min_side for part in parts):
+            return None
+        levels = [_median(part) for part in parts]
+        jumps = [b - a for a, b in zip(levels, levels[1:])]
+        if any(abs(jump) < th.step_min for jump in jumps):
+            return None
+        rms = _rms([o - level for part, level in zip(parts, levels) for o in part])
         if line_rms > 0 and rms > th.step_fit_advantage * line_rms:
-            continue
-        if best is None or rms < best["rms"]:
-            best = {"at": round((times[k - 1] + times[k]) / 2, 1), "jump": round(jump, 3), "rms": round(rms, 3),
-                    "lineRms": round(line_rms, 3)}
-    return best
+            return None
+        at = [round((times[k - 1] + times[k]) / 2, 1) for k in cuts]
+        return {"at": at[0], "jump": round(jumps[0], 3), "rms": round(rms, 3), "lineRms": round(line_rms, 3),
+                "steps": [[a, round(j, 3)] for a, j in zip(at, jumps)]}
+
+    for count in (1, 2):
+        best: dict[str, Any] | None = None
+        cuts_list = (
+            [(k,) for k in range(1, n)]
+            if count == 1
+            else [(i, j) for i in range(1, n) for j in range(i + 1, n)]
+        )
+        for cuts in cuts_list:
+            found = fit(cuts)
+            if found and (best is None or found["rms"] < best["rms"]):
+                best = found
+        if best:
+            return best
+    return None
 
 
 def _windows(
@@ -430,7 +457,7 @@ def partial(
     )
     abrupt = own_density > 0 and tail_density >= th.partial_abrupt * own_density
     continues = ref_density > 0 and after / th.partial_tail >= th.partial_continues * ref_density
-    if share >= th.partial_uncovered and abrupt and continues:
+    if share >= th.partial_uncovered and abrupt and (continues or share >= th.partial_dominant):
         return "reference-continues", metrics
     if named and share >= th.partial_named_uncovered:
         return "first-part-name", metrics
@@ -539,6 +566,17 @@ def evaluate(
         windowRms=round(_rms(residual), 3),
         windowMax=round(max(abs(r) for r in residual), 3),
     )
+    # Another timebase, found clearly (the ratio margin above): the subtitle
+    # is for another release whatever its windows do. Drift and steadiness
+    # qualify accepting one at ratio 1 only. Asked after them, a 25 fps
+    # subtitle whose last window sat 2 s off (The Dreamers: 8.7-9.0 s, then
+    # 11.1 s) came out "inconclusive" and was shown untimed, minutes adrift
+    # within the hour.
+    verdict.offset = _median(offsets)
+    if ratio != 1.0:
+        verdict.result, verdict.reason = Eligibility.REJECT_TIMEBASE_MISMATCH, "canonical-timebase"
+        return verdict
+    verdict.offset = None
     if abs(drift) > th.max_residual_drift:
         verdict.reason = "residual-drift"
         return verdict
@@ -547,10 +585,7 @@ def evaluate(
         return verdict
 
     verdict.offset = _median(offsets)
-    if ratio == 1.0:
-        verdict.result, verdict.reason = Eligibility.ACCEPT_TIMELINE_COMPATIBLE, "timeline-compatible"
-    else:
-        verdict.result, verdict.reason = Eligibility.REJECT_TIMEBASE_MISMATCH, "canonical-timebase"
+    verdict.result, verdict.reason = Eligibility.ACCEPT_TIMELINE_COMPATIBLE, "timeline-compatible"
     return verdict
 
 
