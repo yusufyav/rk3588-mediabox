@@ -42,6 +42,9 @@ struct Plane {
     picture: gtk::Picture,
     active: u64,
     rect: [f64; 4],
+    match_view_size: bool,
+    /// The frame's size (width, height); 0 until the first frame.
+    size: (u32, u32),
     frames: u64,
     failed: u64,
     /// Frames of an older connection given back unshown while a newer one holds the plane.
@@ -64,7 +67,7 @@ pub fn enabled() -> bool {
     socket_path().is_some()
 }
 
-/// The widget that carries the view: the plane holder when there is one, else the view.
+/// The widget that carries the view and its overlays.
 pub fn outer(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
     match view.parent().and_then(|p| p.downcast::<gtk::Overlay>().ok()) {
         Some(o) if o.widget_name() == HOLDER_NAME => o.upcast(),
@@ -72,14 +75,18 @@ pub fn outer(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
     }
 }
 
-/// Wrap the player view in the plane holder (once per view). Without the plane, the view.
-pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
-    if !enabled() {
-        return view.clone().upcast();
+/// Wrap the player view once, with an optional video plane underneath it.
+pub fn holder(view: &impl IsA<gtk::Widget>, match_view_size: bool) -> gtk::Overlay {
+    if let Ok(holder) = outer(view).downcast::<gtk::Overlay>() {
+        return holder;
     }
-    let o = outer(view);
-    if o.widget_name() == HOLDER_NAME {
-        return o;
+    let ov = gtk::Overlay::new();
+    ov.set_widget_name(HOLDER_NAME);
+    ov.set_hexpand(true);
+    ov.set_vexpand(true);
+    if !enabled() {
+        ov.set_child(Some(view));
+        return ov;
     }
     let picture = gtk::Picture::new();
     // Fill: the whole frame always goes to the subsurface (YouTube sizes the <video> box to
@@ -103,27 +110,56 @@ pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
     under.add_overlay(&offload);
     under.set_can_target(false);
     // The rectangle is clamped to the holder; when the holder changes size (full screen),
-    // the video is placed again.
-    let last = std::cell::Cell::new((0, 0));
-    under.add_tick_callback(move |u, _| {
-        let now = (u.width(), u.height());
-        if now != last.get() {
-            last.set(now);
-            PLANE.with(|p| {
-                if let Some(pl) = p.borrow().as_ref() {
-                    place(pl);
-                }
-            });
+    // the video is placed again. GTK drops a widget's tick callbacks when it is unrealized,
+    // which moving the holder (the mini player) does: the watch is set up again on every map,
+    // else the video stayed at its old size (measured on the Plus: a 1812x1019 crop in the
+    // mini player's 384x216).
+    let tick: std::rc::Rc<std::cell::RefCell<Option<gtk::TickCallbackId>>> = Default::default();
+    let watch = move |u: &gtk::Overlay| {
+        if let Some(id) = tick.borrow_mut().take() {
+            id.remove();
         }
-        glib::ControlFlow::Continue
-    });
-    let ov = gtk::Overlay::new();
-    ov.set_widget_name(HOLDER_NAME);
+        let last = std::cell::Cell::new((0, 0));
+        let id = u.add_tick_callback(move |u, _| {
+            let now = (u.width(), u.height());
+            if now != last.get() {
+                last.set(now);
+                PLANE.with(|p| {
+                    if let Some(pl) = p.borrow().as_ref() {
+                        place(pl);
+                    }
+                });
+            }
+            glib::ControlFlow::Continue
+        });
+        tick.borrow_mut().replace(id);
+    };
+    watch(&under);
+    under.connect_map(move |u| watch(u));
     ov.set_child(Some(&under));
     ov.add_overlay(view);
-    ov.set_measure_overlay(view, true);
-    ov.set_hexpand(true);
-    ov.set_vexpand(true);
+    // The watch layout sizes the native holder. WebKit's previous natural
+    // size must not enlarge it while returning from fullscreen.
+    ov.set_measure_overlay(view, !match_view_size);
+    // GTK (gskoffload.c) raises an offloaded video above the window whenever nothing drawn
+    // after it overlaps it, and nothing turns that off. Over a raised video YouTube's controls,
+    // drawn in the page, never show (Plus, GDK_DEBUG=offload and the VOP2 state: a 720p video
+    // attached above on every frame, the window's plane under it; a 1080p one lowered because
+    // the page overlapped it, its controls shown). One pixel at 1 % black at the centre, always
+    // inside the fitted video, keeps it under the page on every frame.
+    let keep = gtk::Picture::for_paintable(&gdk::MemoryTexture::new(
+        1,
+        1,
+        gdk::MemoryFormat::R8g8b8a8Premultiplied,
+        &glib::Bytes::from_static(&[0, 0, 0, 3]),
+        4,
+    ));
+    keep.set_halign(gtk::Align::Center);
+    keep.set_valign(gtk::Align::Center);
+    keep.set_can_target(false);
+    keep.set_can_focus(false);
+    keep.set_focusable(false);
+    ov.add_overlay(&keep);
     PLANE.with(|p| {
         *p.borrow_mut() = Some(Plane {
             under,
@@ -131,6 +167,8 @@ pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
             picture,
             active: 0,
             rect: [0.0; 4],
+            match_view_size,
+            size: (0, 0),
             frames: 0,
             failed: 0,
             stale: 0,
@@ -139,13 +177,30 @@ pub fn holder(view: &impl IsA<gtk::Widget>) -> gtk::Widget {
             shown_at: None,
         })
     });
-    ov.upcast()
+    ov
 }
 
 fn place(pl: &Plane) {
-    let [x, y, w, h] = pl.rect;
-    // Inside the holder: the video is never clipped (a clipped subsurface is not offloaded).
     let (aw, ah) = (pl.under.width() as f64, pl.under.height() as f64);
+    // The native watch page publishes its viewport after the controls have
+    // adopted it. A resize can reach GTK and WebKit in either order.
+    if pl.match_view_size && ((pl.rect[2] - aw).abs() > 2.0 || (pl.rect[3] - ah).abs() > 2.0) {
+        pl.offload.set_visible(false);
+        return;
+    }
+    // Where YouTube's player draws the video: the frame fitted into the player, centred
+    // (the embedded player fills the view). The page's own rectangle says only whether the
+    // video is shown: read inside the player's frame, it lagged a resize (full screen kept
+    // 1812x1019 of 2560x1440 on the Plus, the rest black).
+    let [x, y, w, h] = match (pl.size, pl.rect) {
+        ((fw, fh), [_, _, rw, rh]) if fw > 0 && fh > 0 && rw > 0.0 && rh > 0.0 && aw > 0.0 && ah > 0.0 => {
+            let s = (aw / fw as f64).min(ah / fh as f64);
+            let (w, h) = (fw as f64 * s, fh as f64 * s);
+            [((aw - w) / 2.0).floor(), ((ah - h) / 2.0).floor(), w.floor(), h.floor()]
+        }
+        _ => pl.rect,
+    };
+    // Inside the holder: the video is never clipped (a clipped subsurface is not offloaded).
     let (x, y) = (x.round().max(0.0), y.round().max(0.0));
     let w = if aw > 0.0 { w.round().min(aw - x) } else { w.round() };
     let h = if ah > 0.0 { h.round().min(ah - y) } else { h.round() };
@@ -153,9 +208,20 @@ fn place(pl: &Plane) {
         pl.offload.set_visible(false);
         return;
     }
+    // Filled and inset on all four sides: an overlay child gets its natural size otherwise,
+    // and the picture's is the frame's (1280x720), larger than the mini player's box (measured
+    // on the Plus: a 1280x720 crop in a 413x216 holder).
     pl.offload.set_margin_start(x as i32);
     pl.offload.set_margin_top(y as i32);
-    pl.offload.set_size_request(w as i32, h as i32);
+    if aw > 0.0 && ah > 0.0 {
+        pl.offload.set_halign(gtk::Align::Fill);
+        pl.offload.set_valign(gtk::Align::Fill);
+        pl.offload.set_margin_end((aw - x - w).max(0.0) as i32);
+        pl.offload.set_margin_bottom((ah - y - h).max(0.0) as i32);
+        pl.offload.set_size_request(-1, -1);
+    } else {
+        pl.offload.set_size_request(w as i32, h as i32);
+    }
     pl.offload.set_visible(true);
 }
 
@@ -267,6 +333,10 @@ fn on_msg(conn: u64, sock: Arc<OwnedFd>, m: Msg, fd: Option<OwnedFd>) {
                             "active": pl.active, "stale": pl.stale}));
                     }
                     return;
+                }
+                if pl.size != (m.width, m.height) {
+                    pl.size = (m.width, m.height);
+                    place(pl);
                 }
                 if pl.active != conn {
                     pl.active = conn;

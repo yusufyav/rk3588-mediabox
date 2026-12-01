@@ -30,6 +30,8 @@ mod follows;
 mod search;
 #[path = "plane.rs"]
 mod plane;
+#[path = "web_osd.rs"]
+mod web_osd;
 #[path = "yt_lists.rs"]
 mod yt_lists;
 
@@ -57,6 +59,8 @@ struct VState {
     likes: Option<u64>,
     /// none | live | upcoming (videos.list liveBroadcastContent)
     live: String,
+    /// The actions go through the YouTube session (youtubei), not the Data API account.
+    yt: bool,
 }
 
 struct SaveRow {
@@ -134,6 +138,8 @@ const WEB_READY_TIMEOUT_MS: i64 = 25_000;
 
 struct WebState {
     view: webkit::WebView,
+    osd: Option<Rc<web_osd::Osd>>,
+    native_watch: bool,
     url: String,
     video_id: String,
     opened_ms: i64,
@@ -148,6 +154,7 @@ struct WebFs {
     hidden: Vec<gtk::Widget>,
     margins: Vec<(gtk::Widget, [i32; 4])>,
     made_fullscreen: bool,
+    watch_height: i32,
 }
 
 /// Görünümü bulunduğu kaptan (tam panel ya da mini) çıkar.
@@ -177,13 +184,57 @@ fn embed_html(w: &youtube::WatchUrl, no_referrer: bool) -> String {
 <body><div id="p"></div><script>
 function post(o){{window.webkit.messageHandlers.yutube.postMessage(JSON.stringify(o));}}
 var player=null;
+var ready=false, captionRequest=0, captionsOn=false, captionsPending=false;
+function captionTrack(){{
+  try {{ return player.getOption('captions','track') || {{}}; }} catch(e) {{ return {{}}; }}
+}}
+function toggleCaptions(){{
+  var request=++captionRequest;
+  if(captionsOn||captionsPending){{
+    captionsOn=false;
+    captionsPending=false;
+    player.setOption('captions','track',{{}});
+    player.unloadModule('captions');
+    post({{ev:'cc',on:false}});
+    return;
+  }}
+  captionsPending=true;
+  player.loadModule('captions');
+  function selectTrack(attempts){{
+    if(request!==captionRequest)return;
+    var tracks=[];
+    try {{ tracks=player.getOption('captions','tracklist') || []; }} catch(e) {{}}
+    var lang=(navigator.language||'').split('-')[0];
+    var track=tracks.find(function(t){{return t.languageCode===lang;}})||tracks[0]||captionTrack();
+    if(track.languageCode){{
+      player.setOption('captions','track',{{languageCode:track.languageCode}});
+      captionsOn=true;
+      captionsPending=false;
+      post({{ev:'cc',on:true,lang:track.languageCode,tracks:tracks.length}});
+    }} else if(attempts>0){{
+      setTimeout(function(){{selectTrack(attempts-1);}},250);
+    }} else {{
+      captionsPending=false;
+      post({{ev:'cc',tracks:0}});
+    }}
+  }}
+  setTimeout(function(){{selectTrack(7);}},250);
+}}
+function tick(){{
+  if(!ready)return;
+  post({{ev:'tick',t:player.getCurrentTime(),duration:player.getDuration(),
+    state:player.getPlayerState(),muted:player.isMuted(),volume:player.getVolume(),
+    rate:player.getPlaybackRate(),rates:player.getAvailablePlaybackRates(),
+    cc:captionsOn}});
+}}
 function onYouTubeIframeAPIReady(){{
   player=new YT.Player('p',{{width:'100%',height:'100%',videoId:'{id}',
-    playerVars:{{autoplay:1,playsinline:1,start:{start},origin:'{origin}'}},
-    events:{{onReady:function(e){{post({{ev:'ready'}});e.target.playVideo();}},
-      onStateChange:function(e){{post({{ev:'state',state:e.data,t:player.getCurrentTime()}});}},
+    playerVars:{{autoplay:1,playsinline:1,controls:0,start:{start},origin:'{origin}'}},
+    events:{{onReady:function(e){{ready=true;post({{ev:'ready'}});e.target.playVideo();if(e.target.isMuted())e.target.unMute();tick();}},
+      onStateChange:function(e){{if(e.data==1&&!window.__yutubeUnmuted){{window.__yutubeUnmuted=true;if(player.isMuted())player.unMute();}}post({{ev:'state',state:e.data,t:player.getCurrentTime()}});}},
+      onPlaybackRateChange:function(e){{post({{ev:'rate',rate:e.data}});}},
       onError:function(e){{post({{ev:'error',code:e.data}});}}}}}});
-  setInterval(function(){{ if(player&&player.getPlayerState){{ post({{ev:'tick',t:player.getCurrentTime(),state:player.getPlayerState()}}); }} }},1000);
+  setInterval(tick,1000);
 }}
 var s=document.createElement('script');s.src='https://www.youtube.com/iframe_api';
 s.onerror=function(){{post({{ev:'api-load-error'}});}};document.head.appendChild(s);
@@ -447,11 +498,13 @@ struct Ui {
     top_web_btn: gtk::Button,
     welcome_status: gtk::Label,
     side_box: gtk::Box,
+    /// The watch page sidebar's width now (youtube.com's rule, `watch_sidebar_width`).
+    side_scroll_w: Rc<Cell<i32>>,
     nav_subs: gtk::ListBox,
     nav_subs_head: gtk::Label,
     top_acct_label: gtk::Label,
     info_share: gtk::Button,
-    info_avatar: gtk::Picture,
+    info_avatar: gtk::Image,
     info_dislike: gtk::Button,
     info_desc: gtk::Label,
     info_more: gtk::Button,
@@ -481,6 +534,15 @@ struct Ui {
     follow_filter: gtk::Entry,
     follow_list: gtk::ListBox,
     follow_videos_note: gtk::Label,
+    /// The home page's category chips (from YouTube's own answer).
+    chip_scroll: gtk::ScrolledWindow,
+    chip_box: gtk::Box,
+    nav_scroll: gtk::ScrolledWindow,
+    top_avatar: gtk::Image,
+    comment_row: gtk::Box,
+    info_subs: gtk::Label,
+    info_stats: gtk::Label,
+    info_like_count: gtk::Label,
 }
 
 #[derive(Default)]
@@ -562,6 +624,10 @@ struct Player {
     nav_subs_all: Cell<bool>,
     card_meta: RefCell<Vec<(String, gtk::Label, gtk::Label, String)>>,
     side_ids: RefCell<Vec<String>>,
+    /// The open video's chapter starts (ms), from its watch page.
+    chapters: RefCell<Vec<u64>>,
+    /// The videos watched before the open one, latest last (Shift+P goes back).
+    web_back: RefCell<Vec<String>>,
     web_net: RefCell<Option<webkit::NetworkSession>>,
     tele_filter: RefCell<Option<webkit::UserContentFilter>>,
     yt_signed: Cell<Option<bool>>,
@@ -581,6 +647,24 @@ struct Player {
     signin_closing: Cell<bool>,
     follow_session: RefCell<Option<webkit::soup::Session>>,
     follow_rows: RefCell<Vec<(String, gtk::Button, gtk::Button)>>,
+    /// Thumbnail height of the grid's cards, from the grid's width (logical pixels).
+    card_h: Cell<i32>,
+    /// The next page was asked for with the remote on its button.
+    more_focus: Cell<bool>,
+    /// The next-page button while its page is being read.
+    more_loading: RefCell<Option<gtk::Widget>>,
+    /// The web search on screen (query, live only): its next page is asked for with it.
+    yt_query: RefCell<Option<(String, bool)>>,
+    /// The side menu's subscriptions from youtube.com's `guide` (the web session's).
+    yt_guide: RefCell<Vec<yt_lists::GuideSub>>,
+    /// The side menu's "Keşfet" pages from the same answer.
+    yt_explore: RefCell<Vec<yt_lists::GuideLink>>,
+    /// The channel whose videos are on the grid (its continuation follows it).
+    yt_channel: RefCell<Option<String>>,
+    /// Library: the thumbnail and badge each playlist entry carried.
+    list_meta: RefCell<std::collections::HashMap<String, (Option<String>, Option<String>)>>,
+    /// The side menu as icons with a word under each (YouTube's mini guide).
+    nav_compact: Cell<bool>,
 }
 
 type P = Rc<Player>;
@@ -791,6 +875,16 @@ impl Player {
         self.refresh_recents();
         self.ui.stack.set_visible_child_name("empty");
         self.ui.home.set_visible(false);
+        // The remote needs somewhere to be: the watch page that had the focus is gone. The
+        // guide's chosen row takes it (as youtube.com's back button lands on the page left).
+        if gtk::prelude::GtkWindowExt::focus(&self.ui.window).is_none_or(|f| !f.is_mapped()) {
+            let row = self.ui.nav.selected_row().or_else(|| self.ui.nav.row_at_index(0));
+            if let Some(r) = row {
+                glib::idle_add_local_once(move || {
+                    r.grab_focus();
+                });
+            }
+        }
         log_line(json!({"event": "home"}));
     }
 
@@ -1287,72 +1381,142 @@ impl Player {
     /// Full-screen video: everything around the view is hidden and the window goes full
     /// screen; the view stays where it is. Moving it into another container would tear down
     /// the video plane's subsurface (plane.rs) and the page's GL surface on every switch.
-    fn web_fullscreen(&self, view: &webkit::WebView, on: bool) {
+    fn web_fullscreen(self: &P, view: &webkit::WebView, on: bool) {
+        let Some((native_watch, osd)) = self.web.borrow().as_ref()
+            .filter(|ws| &ws.view == view).map(|ws| (ws.native_watch, ws.osd.clone())) else {
+            return;
+        };
+        if !on {
+            if native_watch {
+                web_osd::command(view, "window.__yutubeFullscreen?.(false);");
+            }
+            self.leave_web_fullscreen(view, native_watch);
+            if let Some(osd) = osd {
+                osd.set_fullscreen(false);
+            }
+            return;
+        }
+        if self.web_fs.borrow().is_some() {
+            return;
+        }
+        let from_mini = self.ui.mini.is_visible();
+        if from_mini {
+            self.expand_web();
+        }
         let win = &self.ui.window;
-        if on != self.web_fs.borrow().is_some() {
+        let made_fullscreen = !win.is_fullscreen();
+        if native_watch {
+            web_osd::command(view, "window.__yutubeFullscreen?.(true);");
+        }
+        if !native_watch {
             plane::suspend(400);
         }
-        if on {
-            if self.web_fs.borrow().is_some() {
-                return;
+        let mut hidden: Vec<gtk::Widget> = Vec::new();
+        let mut margins: Vec<(gtk::Widget, [i32; 4])> = Vec::new();
+        let mut watch_height = -1;
+        // The player box gives up its 16:9 size and fills the window.
+        if let Some(b) = class_ancestor(&plane::outer(view), "yutube-video") {
+            watch_height = b.height_request();
+            b.add_css_class("yt-fs");
+            b.set_size_request(-1, -1);
+            b.set_halign(gtk::Align::Fill);
+            b.set_valign(gtk::Align::Fill);
+            b.set_vexpand(true);
+        }
+        let mut w: gtk::Widget = plane::outer(view);
+        while let Some(parent) = w.parent() {
+            if parent == *win.upcast_ref::<gtk::Widget>() {
+                break;
             }
-            let mut hidden: Vec<gtk::Widget> = Vec::new();
-            let mut margins: Vec<(gtk::Widget, [i32; 4])> = Vec::new();
-            let mut w: gtk::Widget = plane::outer(view);
-            while let Some(parent) = w.parent() {
-                if parent == *win.upcast_ref::<gtk::Widget>() {
-                    break;
-                }
-                margins.push((
-                    w.clone(),
-                    [w.margin_start(), w.margin_end(), w.margin_top(), w.margin_bottom()],
-                ));
-                w.set_margin_start(0);
-                w.set_margin_end(0);
-                w.set_margin_top(0);
-                w.set_margin_bottom(0);
-                if !parent.is::<gtk::Stack>() {
-                    let mut c = parent.first_child();
-                    while let Some(ch) = c {
-                        c = ch.next_sibling();
-                        if ch != w && ch.is_visible() {
-                            ch.set_visible(false);
-                            hidden.push(ch);
-                        }
+            margins.push((
+                w.clone(),
+                [w.margin_start(), w.margin_end(), w.margin_top(), w.margin_bottom()],
+            ));
+            w.set_margin_start(0);
+            w.set_margin_end(0);
+            w.set_margin_top(0);
+            w.set_margin_bottom(0);
+            if !parent.is::<gtk::Stack>() {
+                let mut c = parent.first_child();
+                while let Some(ch) = c {
+                    c = ch.next_sibling();
+                    if ch != w && ch.is_visible() {
+                        ch.set_visible(false);
+                        hidden.push(ch);
                     }
                 }
-                if let Some(sc) = parent.downcast_ref::<gtk::ScrolledWindow>() {
-                    sc.vadjustment().set_value(0.0);
-                    sc.hadjustment().set_value(0.0);
-                }
-                w = parent;
             }
-            // On the television the window is already full screen; only a window this made full
-            // screen goes back.
-            let made_fullscreen = !win.is_fullscreen();
-            *self.web_fs.borrow_mut() = Some(WebFs { hidden, margins, made_fullscreen });
-            if made_fullscreen {
-                win.fullscreen();
+            if let Some(sc) = parent.downcast_ref::<gtk::ScrolledWindow>() {
+                sc.vadjustment().set_value(0.0);
+                sc.hadjustment().set_value(0.0);
             }
-            view.grab_focus();
-        } else {
-            let Some(fs) = self.web_fs.borrow_mut().take() else {
-                return;
-            };
-            for (w, m) in fs.margins {
-                w.set_margin_start(m[0]);
-                w.set_margin_end(m[1]);
-                w.set_margin_top(m[2]);
-                w.set_margin_bottom(m[3]);
-            }
-            for w in fs.hidden {
-                w.set_visible(true);
-            }
-            if fs.made_fullscreen {
-                win.unfullscreen();
-            }
+            w = parent;
         }
-        log_line(json!({"event": "web-fullscreen", "on": on}));
+        // On the television the window is already full screen; only a window this made full
+        // screen goes back.
+        *self.web_fs.borrow_mut() = Some(WebFs {
+            hidden, margins, made_fullscreen, watch_height,
+        });
+        if made_fullscreen {
+            win.fullscreen();
+        }
+        view.grab_focus();
+        if let Some(osd) = osd {
+            osd.set_fullscreen(true);
+        }
+        log_line(json!({"event": "web-fullscreen", "on": true}));
+    }
+
+    fn leave_web_fullscreen(&self, view: &webkit::WebView, native_watch: bool) {
+        let Some(fs) = self.web_fs.borrow_mut().take() else {
+            return;
+        };
+        if !native_watch {
+            plane::suspend(400);
+        }
+        if let Some(b) = class_ancestor(&plane::outer(view), "yutube-video") {
+            b.remove_css_class("yt-fs");
+            // Restore the watch height before showing its siblings. In the kiosk,
+            // the window size is unchanged and an unconstrained frame in between
+            // briefly stretches the WebView almost to the full screen height.
+            let height = if native_watch && !fs.made_fullscreen { fs.watch_height } else { -1 };
+            b.set_size_request(-1, height);
+            b.set_vexpand(false);
+            b.set_valign(gtk::Align::Start);
+        }
+        for (w, m) in fs.margins {
+            w.set_margin_start(m[0]);
+            w.set_margin_end(m[1]);
+            w.set_margin_top(m[2]);
+            w.set_margin_bottom(m[3]);
+        }
+        for w in fs.hidden {
+            w.set_visible(true);
+        }
+        if fs.made_fullscreen {
+            self.ui.window.unfullscreen();
+        }
+        log_line(json!({"event": "web-fullscreen", "on": false}));
+    }
+
+    fn toggle_web_fullscreen(self: &P, view: &webkit::WebView) {
+        if self.web.borrow().as_ref().is_some_and(|ws| ws.native_watch && &ws.view == view) {
+            let enter = self.web_fs.borrow().is_none();
+            self.web_fullscreen(view, enter);
+            return;
+        }
+        if self.web_fs.borrow().is_some() {
+            web_osd::command(view, "if(document.fullscreenElement)document.exitFullscreen();");
+            self.web_fullscreen(view, false);
+        } else {
+            web_osd::command(view, "const frame=player.getIframe?.()||player;if(!document.fullscreenElement)frame.requestFullscreen().catch(()=>{});");
+            let (me, view) = (Rc::downgrade(self), view.downgrade());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                if let (Some(me), Some(view)) = (me.upgrade(), view.upgrade()) {
+                    me.web_fullscreen(&view, true);
+                }
+            });
+        }
     }
 
     fn set_fullscreen(&self, on: bool, source: &str) {
@@ -1587,7 +1751,8 @@ impl Player {
             st.add_css_class("error");
         }
         st.set_label(msg);
-        st.set_visible(!msg.is_empty());
+        // youtube.com shows no counts ("37 video"): only loading, notices and problems.
+        st.set_visible(!msg.is_empty() && !msg.starts_with(|c: char| c.is_ascii_digit()));
     }
 
     fn acct_token(&self) -> Option<String> {
@@ -1639,7 +1804,8 @@ impl Player {
         // "Oturum aç" is the YouTube session, the one account authority.
         ui.top_signin
             .set_visible(self.yt_signed.get() != Some(true));
-        ui.top_acct.set_visible(phase == AcctPhase::Connected);
+        ui.top_acct
+            .set_visible(phase == AcctPhase::Connected || self.yt_signed.get() == Some(true));
         ui.subs_more
             .set_visible(phase == AcctPhase::Connected && a.next_page.is_some());
         ui.subs_list
@@ -2253,6 +2419,7 @@ impl Player {
                                 v.channel_title,
                                 v.published.chars().take(10).collect::<String>()
                             ),
+                            ..Default::default()
                         })
                         .collect();
                     let n = hits.len();
@@ -2439,13 +2606,23 @@ impl Player {
                 // lists once signed in, the sign-in hint once signed out.
                 let mode = me.nav_mode.borrow().clone();
                 let on_page = Self::yt_page(&mode).is_some()
-                    && me.ui.content_stack.visible_child_name().as_deref() != Some("tools");
+                    && me.ui.content_stack.visible_child_name().as_deref() != Some("tools")
+                    // Only the browsing page is drawn again: a video opened meanwhile stays.
+                    && me.ui.stack.visible_child_name().as_deref() == Some("empty");
                 if signed && changed {
                     if on_page {
                         me.yt_show(&mode);
                     }
                     me.yt_fetch_handle();
+                    me.yt_load_guide();
                 } else if !signed && changed {
+                    me.yt_guide.borrow_mut().clear();
+                    me.yt_explore.borrow_mut().clear();
+                    me.render_nav_subs();
+                    me.ui.top_avatar.clear();
+                    me.ui.top_acct_label.set_label("Google hesabı bağlı");
+                    me.ui.top_acct
+                        .set_visible(me.acct.borrow().phase == AcctPhase::Connected);
                     me.yt_lists.clear();
                     me.web_handle.replace(None);
                     me.yt_clear_personal();
@@ -2457,6 +2634,14 @@ impl Player {
                     }
                 }
                 log_line(json!({"event": "yt-web-state", "signed_in": signed}));
+                // A video already open: its watch page answer follows the session now known.
+                if changed && me.web.borrow().is_some() {
+                    me.side_load("", "");
+                }
+                // Signed out: the menu youtube.com shows to anyone ("Keşfet").
+                if changed && !signed {
+                    me.yt_load_guide();
+                }
                 me.ui.acct_web_status.set_label(if signed {
                 "YouTube oynatıcısı: hesabınla oturum açık (Premium ve geçmiş oynatıcıda çalışır)."
             } else {
@@ -3728,6 +3913,34 @@ impl Player {
         self.refresh_queue();
     }
 
+    /// youtube.com's own search through the signed-in session (`Lists::search`); its
+    /// continuation is the grid's next page like any list's.
+    fn yt_search(self: &P, q: String, via: &str) {
+        let live = self.ui.search_live.is_active();
+        self.search_gen.set(self.search_gen.get() + 1);
+        if let Some(c) = self.search_cancel.borrow_mut().take() {
+            c.cancel();
+        }
+        let gen = self.feed_gen.get() + 1;
+        self.feed_gen.set(gen);
+        self.yt_cursor.replace(None);
+        self.render_hits(vec![], 0, false);
+        self.ui.grid_title.set_label("");
+        self.ui.chip_scroll.set_visible(false);
+        self.search_set_status("Aranıyor…", false);
+        log_line(json!({"event": "search-start", "via": via, "query_chars": q.chars().count(), "web": true}));
+        self.yt_query.replace(Some((q.clone(), live)));
+        self.yt_channel.replace(None);
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.search(&net, &q, live, None).await;
+            if me.feed_gen.get() == gen {
+                me.yt_render(gen, None, None, false, r);
+            }
+        });
+    }
+
     fn search_keyless_notice(&self) {
         self.search_set_status("Aramak için sağ üstten oturum açın.", false);
     }
@@ -3754,6 +3967,10 @@ impl Player {
         let bearer = self.acct_token();
         let key = Self::search_key();
         if key.is_none() && bearer.is_none() {
+            // Signed in on YouTube itself: its own search, as the home page is read.
+            if self.yt_signed.get() == Some(true) {
+                return self.yt_search(q, via);
+            }
             self.search_keyless_notice();
             log_line(json!({"event": "search-no-key", "via": via}));
             return;
@@ -3776,6 +3993,8 @@ impl Player {
         self.feed_gen.set(self.feed_gen.get() + 1);
         self.yt_cursor.replace(None);
         self.render_hits(vec![], 0, controlled);
+        self.ui.grid_title.set_label("");
+        self.ui.chip_scroll.set_visible(false);
         self.search_set_status("Aranıyor…", false);
         let session = self
             .search_session
@@ -3893,14 +4112,12 @@ impl Player {
                         if *id != d.id {
                             continue;
                         }
-                        let mut m = chan.clone();
-                        if let Some(v) = d.views {
-                            m += &format!(" · {} görüntülenme", fmt_count(v));
-                        }
-                        if let Some(t) = follows::iso_to_unix(&d.published) {
-                            m += &format!(" · {}", account::ago(t, now));
-                        }
+                        // The channel sits before it on the same line.
+                        let views = d.views.map(|v| format!("{} görüntülenme", fmt_count(v)));
+                        let age = follows::iso_to_unix(&d.published).map(|t| account::ago(t, now));
+                        let m = meta_line(chan, &stats_text(views.as_deref(), age.as_deref()));
                         meta.set_label(&m);
+                        meta.set_visible(!m.is_empty());
                         match (d.live.as_str(), d.duration_s) {
                             ("live", _) => {
                                 dur.set_label("CANLI");
@@ -3919,8 +4136,9 @@ impl Player {
         }
     }
 
-    /// İzleme sayfası sağ sütun: "Sırada" (izleme sırası) + "Bu yükleyiciden" (kanalın son
-    /// yüklemeleri). Tıklayınca o video açılır.
+    /// İzleme sayfası sağ sütun: "Sırada" (izleme sırası), sonra YouTube oturumu açıksa izleme
+    /// sayfasının kendi ilgili videoları (`watch_next`), değilse kanalın son yüklemeleri
+    /// (Data API). Tıklayınca o video açılır.
     fn side_load(self: &P, channel_id: &str, channel_title: &str) {
         let vid = self.vinfo.borrow().video_id.clone();
         let box_ = &self.ui.side_box;
@@ -3941,8 +4159,17 @@ impl Player {
                     .get(&w.video_id)
                     .cloned()
                     .unwrap_or_else(|| w.short());
-                self.side_card(&w.video_id, &title, "İzleme sırası");
+                self.side_card(&w.video_id, &title, "İzleme sırası", "", None, None);
             }
+        }
+        if self.yt_signed.get() == Some(true) && !vid.is_empty() {
+            // One answer for the page: the details too when no Data API account gave them.
+            let fill = self.acct.borrow().phase != AcctPhase::Connected;
+            return self.watch_next(&vid, fill, false);
+        }
+        // No YouTube session: the watch page youtube.com shows to anyone (no account sent).
+        if self.yt_signed.get() == Some(false) && !vid.is_empty() {
+            return self.watch_next(&vid, true, true);
         }
         if channel_id.is_empty() {
             return;
@@ -3980,7 +4207,7 @@ impl Player {
                         };
                         let mut n = 0;
                         for h in hits.iter().filter(|h| h.video_id != v2) {
-                            me.side_card(&h.video_id, &h.title, &ctitle);
+                            me.side_card(&h.video_id, &h.title, &ctitle, "", None, None);
                             n += 1;
                         }
                         log_line(json!({"event": "side-loaded", "uploads": n}));
@@ -3990,32 +4217,156 @@ impl Player {
         );
     }
 
-    fn side_card(self: &P, video_id: &str, title: &str, sub: &str) {
+    /// The watch page's own answer (YouTube session, one read per video): the related videos
+    /// YouTube lists beside the player and, with `fill`, the details under it. An answer for
+    /// a video no longer open is dropped. Only counts are logged.
+    fn watch_next(self: &P, vid: &str, fill: bool, public: bool) {
+        let net = self.yt_web_session();
+        let (me, vid) = (self.clone(), vid.to_string());
+        glib::spawn_future_local(async move {
+            let r = if public {
+                me.yt_lists.watch_public(&vid).await
+            } else {
+                me.yt_lists.watch(&net, &vid).await
+            };
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            let w = match r {
+                Ok(w) => {
+                    me.chapters.replace(w.chapters.iter().map(|c| c.0).collect());
+                    w
+                }
+                Err(yt_lists::ListError::Cancelled) => return,
+                Err(e) => {
+                    log_line(json!({"event": "watch-next", "result": format!("{e:?}")}));
+                    if !public && matches!(
+                        e,
+                        yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged
+                    ) {
+                        me.yt_session_lost(&e);
+                    }
+                    return;
+                }
+            };
+            // No Data API account: the account's actions through the YouTube session, for what
+            // this signed answer said of the account.
+            if fill && !public {
+                me.yt_vinfo_set(&w);
+            }
+            if fill {
+                if !w.title.is_empty() {
+                    me.ui.info_title.set_label(&w.title);
+                    me.titles.borrow_mut().insert(vid.clone(), w.title.clone());
+                    me.set_mini_title(&vid);
+                }
+                if !w.channel.is_empty() {
+                    me.ui.info_channel.set_label(&w.channel);
+                }
+                me.ui.info_subs.set_label(w.subscribers.as_deref().unwrap_or(""));
+                let stats: Vec<&str> = [w.views.as_deref(), w.published.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                me.ui.info_stats.set_label(&stats.join("  "));
+                me.ui.info_stats.set_visible(!stats.is_empty());
+                if let Some(a) = &w.avatar {
+                    let pic = me.ui.info_avatar.clone();
+                    me.load_image(&pic, a);
+                }
+                me.ui.info_desc.set_label(&w.description);
+                me.ui.info_desc.set_visible(!w.description.is_empty());
+                me.ui.info_more.set_visible(
+                    w.description.lines().count() > 3 || w.description.chars().count() > 300,
+                );
+                me.ui.info_box.set_visible(true);
+            }
+            if !w.related.is_empty() {
+                let head = gtk::Label::new(Some("İlgili videolar"));
+                head.add_css_class("yt-side-head");
+                head.set_xalign(0.0);
+                head.set_margin_top(8);
+                me.ui.side_box.append(&head);
+            }
+            for i in &w.related {
+                let stats = stats_text(i.views.as_deref(), i.published.as_deref());
+                me.side_card(
+                    &i.id,
+                    &i.title,
+                    i.channel.as_deref().unwrap_or(""),
+                    &stats,
+                    i.thumb.as_deref(),
+                    i.badge.as_deref(),
+                );
+            }
+            log_line(json!({"event": "watch-next", "related": w.related.len(), "filled": fill, "public": public, "chapters": w.chapters.len()}));
+        });
+    }
+
+    /// Sağ sütun kartı (YouTube'un 168×94 yan kartı): küçük resim (rozetiyle), başlık, kanal,
+    /// "görüntülenme • zaman"; yanıtta olmayan satır yok.
+    fn side_card(
+        self: &P,
+        video_id: &str,
+        title: &str,
+        sub: &str,
+        stats: &str,
+        thumb: Option<&str>,
+        badge: Option<&str>,
+    ) {
         let b = gtk::Button::new();
         b.add_css_class("flat");
         b.add_css_class("yt-card");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        // The size is the sizer's: a 9:16 Short would make the picture as tall as its image.
+        let sizer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // youtube.com: 62.5 % of the sidebar (web_watch_compact_thumbnail_width_string), 16:9.
+        let tw = (self.ui.side_scroll_w.get() * 5 / 8).max(168);
+        sizer.set_size_request(tw, tw * 9 / 16);
+        sizer.add_css_class("yt-side-sizer");
         let pic = gtk::Picture::new();
-        pic.set_size_request(168, 94);
         pic.set_content_fit(gtk::ContentFit::Cover);
         pic.set_overflow(gtk::Overflow::Hidden);
         pic.add_css_class("yt-thumb");
+        let ov = gtk::Overlay::new();
+        ov.set_child(Some(&sizer));
+        ov.add_overlay(&pic);
+        // The picture draws itself unclipped; its parent cuts the round corners (youtube.com: 12 px).
+        ov.set_overflow(gtk::Overflow::Hidden);
+        ov.add_css_class("yt-thumb-clip");
+        ov.set_valign(gtk::Align::Start);
+        if let Some(t) = badge {
+            let l = gtk::Label::new(Some(t));
+            l.add_css_class("yt-duration");
+            l.set_halign(gtk::Align::End);
+            l.set_valign(gtk::Align::End);
+            l.set_margin_end(4);
+            l.set_margin_bottom(4);
+            ov.add_overlay(&l);
+        }
         let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        txt.set_hexpand(true);
         let t = gtk::Label::new(Some(title));
         t.set_xalign(0.0);
         t.set_wrap(true);
+        t.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         t.set_lines(2);
         t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        t.set_max_width_chars(26);
-        t.add_css_class("heading");
-        let s = gtk::Label::new(Some(sub));
-        s.set_xalign(0.0);
-        s.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        s.set_max_width_chars(26);
-        s.add_css_class("dim-label");
+        t.set_max_width_chars(1);
+        t.add_css_class("yt-title-s");
         txt.append(&t);
-        txt.append(&s);
-        row.append(&pic);
+        for line in [sub, stats] {
+            if line.is_empty() {
+                continue;
+            }
+            let s = gtk::Label::new(Some(line));
+            s.set_xalign(0.0);
+            s.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            s.set_max_width_chars(1);
+            s.add_css_class("yt-meta");
+            txt.append(&s);
+        }
+        row.append(&ov);
         row.append(&txt);
         b.set_child(Some(&row));
         let me = self.clone();
@@ -4028,7 +4379,10 @@ impl Player {
         });
         self.ui.side_box.append(&b);
         self.side_ids.borrow_mut().push(video_id.to_string());
-        self.load_thumb(&pic, video_id);
+        match thumb {
+            Some(u) => self.load_thumb_url(&pic, u),
+            None => self.load_thumb(&pic, video_id),
+        }
     }
 
     /// Video kartları (YouTube düzeni): küçük resim, başlık (2 satır), kanal · tarih, Sıraya ekle.
@@ -4039,6 +4393,7 @@ impl Player {
 
     /// Kartsız ızgara: kartlar, küçük resim istekleri ve "Daha fazla göster" kalkar.
     fn cards_reset(&self) {
+        self.more_loading.replace(None);
         let grid = &self.ui.search_grid;
         while let Some(c) = grid.first_child() {
             grid.remove(&c);
@@ -4055,6 +4410,10 @@ impl Player {
 
     /// `append`: sonraki sayfa mevcut kartların arkasına. `enrich`: Data API ayrıntısı
     /// (kişisel YouTube listeleri zaten ayrıntılı gelir; tekrar istenmez).
+    ///
+    /// Masaüstü YouTube kartı: 16:9 küçük resim (köşesinde süre rozeti), altında kanal resmi,
+    /// iki satır başlık, kanal ve "görüntülenme • zaman". Yanıtta olmayan alan gösterilmez.
+    /// Kartın genişliği ızgaranın (`grid_fit`), yüksekliği 16:9'dur.
     fn render_cards(self: &P, hits: Vec<search::Hit>, append: bool, enrich: bool) {
         let grid = &self.ui.search_grid;
         if let Some(m) = self.yt_more.take() {
@@ -4067,65 +4426,110 @@ impl Player {
         let mut rows = vec![];
         for (j, h) in hits.iter().enumerate() {
             let i = start + j;
-            let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            card.set_size_request(320, -1);
             let b = gtk::Button::new();
             b.add_css_class("flat");
             b.add_css_class("yt-card");
-            let v = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            let pic = gtk::Picture::new();
-            pic.set_size_request(320, 180);
-            pic.set_content_fit(gtk::ContentFit::Cover);
-            pic.set_overflow(gtk::Overflow::Hidden);
-            pic.add_css_class("yt-thumb");
+            let v = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            let (ov, pic) = self.card_picture();
+            let dur = gtk::Label::new(h.badge.as_deref());
+            dur.add_css_class("yt-duration");
+            if matches!(h.badge.as_deref(), Some("CANLI") | Some("LIVE") | Some("CANLI YAYIN")) {
+                dur.add_css_class("yt-live");
+            }
+            dur.set_halign(gtk::Align::End);
+            dur.set_valign(gtk::Align::End);
+            dur.set_margin_end(6);
+            dur.set_margin_bottom(6);
+            dur.set_visible(h.badge.is_some());
+            ov.add_overlay(&dur);
+            // youtube.com's red bar: how much of it this account has watched (as sent).
+            if let Some(pc) = h.progress.filter(|p| *p > 0) {
+                let bar = gtk::ProgressBar::new();
+                bar.set_fraction(f64::from(pc) / 100.0);
+                bar.add_css_class("yt-resume");
+                bar.set_valign(gtk::Align::End);
+                bar.set_can_target(false);
+                ov.add_overlay(&bar);
+            }
+            let info = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            if let Some(a) = &h.avatar {
+                let av = gtk::Image::new();
+                av.set_pixel_size(36);
+                av.set_overflow(gtk::Overflow::Hidden);
+                av.set_valign(gtk::Align::Start);
+                av.add_css_class("yt-avatar");
+                info.append(&av);
+                self.load_thumb_url(&av, a);
+            }
+            let txt = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            txt.set_hexpand(true);
+            txt.set_margin_end(28);
             let t = gtk::Label::new(Some(&h.title));
             t.set_xalign(0.0);
             t.set_wrap(true);
+            t.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             t.set_lines(2);
             t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            t.set_max_width_chars(36);
-            t.add_css_class("heading");
-            let ch = gtk::Label::new(Some(&h.channel));
-            ch.set_xalign(0.0);
-            ch.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            ch.set_max_width_chars(40);
-            ch.add_css_class("dim-label");
-            let ov = gtk::Overlay::new();
-            ov.set_child(Some(&pic));
-            let dur = gtk::Label::new(None);
-            dur.add_css_class("yt-duration");
-            dur.set_halign(gtk::Align::End);
-            dur.set_valign(gtk::Align::End);
-            dur.set_margin_end(8);
-            dur.set_margin_bottom(8);
-            dur.set_visible(false);
-            ov.add_overlay(&dur);
+            t.set_max_width_chars(1);
+            t.add_css_class("yt-title");
+            // As on youtube.com today: the channel, then "▷ views" and the age, on one line.
+            let line = meta_line(&h.channel, &stats_text(h.views.as_deref(), h.published.as_deref()));
+            let stats = gtk::Label::new(Some(&line));
+            stats.set_xalign(0.0);
+            stats.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            stats.set_max_width_chars(1);
+            stats.add_css_class("yt-meta");
+            stats.set_visible(!line.is_empty());
+            txt.append(&t);
+            txt.append(&stats);
+            info.append(&txt);
             v.append(&ov);
-            v.append(&t);
+            v.append(&info);
             b.set_child(Some(&v));
             self.card_meta.borrow_mut().push((
                 h.video_id.clone(),
-                ch.clone(),
+                stats.clone(),
                 dur.clone(),
                 h.channel.clone(),
             ));
-            let q = gtk::Button::from_icon_name("list-add-symbolic");
-            q.add_css_class("flat");
-            q.add_css_class("circular");
-            q.set_tooltip_text(Some("Sıraya ekle"));
-            let meta = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            ch.set_hexpand(true);
-            ch.set_margin_start(8);
-            meta.append(&ch);
-            meta.append(&q);
+            // youtube.com's hover action on the thumbnail: add to the queue (OK opens the card).
+            let q = icon_button(ico::QUEUE, 20, "Sıraya ekle");
+            q.remove_css_class("flat");
+            q.add_css_class("yt-queue");
+            q.set_halign(gtk::Align::End);
+            q.set_valign(gtk::Align::Start);
+            q.set_margin_top(8);
+            q.set_margin_end(8);
+            // The ⋮ beside the title: the card's menu.
+            let more = icon_button(ico::MORE, 20, "Diğer işlemler");
+            more.add_css_class("yt-more");
+            more.set_halign(gtk::Align::End);
+            more.set_valign(gtk::Align::Start);
+            more.set_margin_top(self.card_h.get() + 10);
+            let card = gtk::Overlay::new();
+            card.set_child(Some(&b));
+            card.add_overlay(&q);
+            card.add_overlay(&more);
+            // A playlist card (a Mix, a chart): it opens the list; the queue and the video menu
+            // are a video's. Its thumbnail stands on a stack, as youtube.com draws it.
+            if h.playlist {
+                q.set_visible(false);
+                more.set_visible(false);
+                ov.add_css_class("yt-stack");
+            }
             let p = self.clone();
             b.connect_clicked(move |_| p.search_hit_action(i, true));
             let p = self.clone();
             q.connect_clicked(move |_| p.search_hit_action(i, false));
-            card.append(&b);
-            card.append(&meta);
+            let p = self.clone();
+            let vid = h.video_id.clone();
+            more.connect_clicked(move |m| p.card_menu(m, i, &vid));
             grid.insert(&card, -1);
-            self.load_thumb(&pic, &h.video_id);
+            match &h.thumb {
+                Some(u) => self.load_thumb_url(&pic, u),
+                None if !h.playlist => self.load_thumb(&pic, &h.video_id),
+                None => {}
+            }
             rows.push((b, q));
         }
         self.search_hits.borrow_mut().extend(hits);
@@ -4134,6 +4538,228 @@ impl Player {
         self.ui.content_stack.set_visible_child_name("grid");
         if enrich {
             self.enrich_cards();
+        }
+        // The remote keeps a place: on the first new card after a page pressed for, on the
+        // first card when the page's own focus went with the cards it replaced.
+        // Lost: nowhere, or on a widget no longer on screen (the button the page came for).
+        let lost = gtk::prelude::GtkWindowExt::focus(&self.ui.window).is_none_or(|f| !f.is_mapped());
+        let tv = std::env::var_os("YUTUBE_TV").is_some();
+        let pressed = self.more_focus.replace(false);
+        let target = if append && (pressed || (lost && tv)) {
+            grid.child_at_index(start as i32)
+        } else if !append && lost && tv {
+            grid.child_at_index(0)
+        } else {
+            None
+        };
+        if let Some(c) = target {
+            // Once the new cards have a place: focused before, the viewport scrolls nowhere.
+            let w: gtk::Widget = match c.child().as_ref().and_then(card_button) {
+                Some(b) => b.upcast(),
+                None => c.upcast(),
+            };
+            glib::idle_add_local_once(move || {
+                w.grab_focus();
+                    });
+        }
+    }
+
+    /// The card's ⋮ menu: what can be done with it here (queue, copy its link).
+    fn card_menu(self: &P, at: &gtk::Button, idx: usize, video_id: &str) {
+        let pop = gtk::Popover::new();
+        pop.add_css_class("yt-menu");
+        back_closes(&pop);
+        pop.set_has_arrow(false);
+        pop.set_halign(gtk::Align::End);
+        let bx = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let entry = |path: &'static str, text: &str| {
+            let b = gtk::Button::new();
+            b.add_css_class("flat");
+            b.add_css_class("yt-menu-item");
+            let r = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+            r.append(&icon(path, 24));
+            let l = gtk::Label::new(Some(text));
+            l.set_xalign(0.0);
+            r.append(&l);
+            b.set_child(Some(&r));
+            bx.append(&b);
+            b
+        };
+        let q = entry(ico::QUEUE, "Sıraya ekle");
+        // youtube.com's second entry, with a YouTube session only.
+        let wl = (self.yt_signed.get() == Some(true)).then(|| entry(ico::CLOCK, "Daha sonra izle'ye kaydet"));
+        let s = entry(ico::SHARE, "Bağlantıyı kopyala");
+        pop.set_child(Some(&bx));
+        pop.set_parent(at);
+        let (p, pp) = (self.clone(), pop.clone());
+        q.connect_clicked(move |_| {
+            pp.popdown();
+            p.search_hit_action(idx, false);
+        });
+        if let Some(wl) = wl {
+            let (p, pp, id) = (self.clone(), pop.clone(), video_id.to_string());
+            wl.connect_clicked(move |_| {
+                pp.popdown();
+                p.yt_watch_later(&id);
+            });
+        }
+        let (p, pp, id) = (self.clone(), pop.clone(), video_id.to_string());
+        s.connect_clicked(move |b| {
+            pp.popdown();
+            b.clipboard().set_text(&format!("https://youtu.be/{id}"));
+            p.search_set_status("Bağlantı panoya kopyalandı", false);
+        });
+        // The menu is made for this press and goes when it closes.
+        pop.connect_closed(|pop| {
+            let pop = pop.clone();
+            glib::idle_add_local_once(move || pop.unparent());
+        });
+        pop.popup();
+        q.grab_focus();
+    }
+
+    /// A card's 16:9 picture, as tall as the grid's cards are now.
+    /// The picture lies over a sizer: a picture asks for its image's own shape (a Short is
+    /// 9:16) and would make every card of the row as tall; the sizer alone gives the size.
+    fn card_picture(&self) -> (gtk::Overlay, gtk::Picture) {
+        let sizer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sizer.set_size_request(-1, self.card_h.get());
+        sizer.set_hexpand(true);
+        sizer.add_css_class("yt-sizer");
+        let pic = gtk::Picture::new();
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_overflow(gtk::Overflow::Hidden);
+        pic.add_css_class("yt-thumb");
+        let ov = gtk::Overlay::new();
+        ov.set_child(Some(&sizer));
+        ov.add_overlay(&pic);
+        (ov, pic)
+    }
+
+    /// The grid follows its own width (logical pixels, so the output's scale is in it): as
+    /// many columns as cards of at least 300 fit, as on youtube.com, at most six; every
+    /// thumbnail 16:9 of the column. Only a change of width touches the cards, and the cards
+    /// on screen are resized, not made again.
+    /// Up and Down in the grid, a row at a time: GTK's own line movement (FlowBox
+    /// move-cursor) spun the main loop forever on a list page (caught on the Plus, the
+    /// stack in g_sequence_iter_next under the key binding), and the process died.
+    fn grid_step(&self, down: bool) -> glib::Propagation {
+        let grid = &self.ui.search_grid;
+        let Some(f) = gtk::prelude::GtkWindowExt::focus(&self.ui.window) else {
+            return glib::Propagation::Proceed;
+        };
+        let child = match f.clone().downcast::<gtk::FlowBoxChild>() {
+            Ok(c) => Some(c),
+            Err(f) => f
+                .ancestor(gtk::FlowBoxChild::static_type())
+                .and_then(|w| w.downcast::<gtk::FlowBoxChild>().ok()),
+        };
+        let Some(child) = child.filter(|c| c.parent().as_ref() == Some(grid.upcast_ref())) else {
+            return glib::Propagation::Proceed;
+        };
+        let cols = grid.max_children_per_line().max(1) as i32;
+        let idx = child.index();
+        let target = if down { idx + cols } else { idx - cols };
+        if target < 0 {
+            // Above the first row: the chips, as on youtube.com; else the search.
+            let mut on = None;
+            let mut c = self.ui.chip_box.first_child();
+            while let Some(w) = c {
+                if on.is_none() || w.has_css_class("yt-chip-on") {
+                    on = Some(w.clone());
+                }
+                c = w.next_sibling();
+            }
+            match on.filter(|_| self.ui.chip_scroll.is_visible()) {
+                Some(w) => w.grab_focus(),
+                None => self.ui.search_entry.grab_focus(),
+            };
+            return glib::Propagation::Stop;
+        }
+        let mut t = grid.child_at_index(target);
+        if t.is_none() && down {
+            // A last row shorter than this one: its last card.
+            let mut last = grid.last_child();
+            while let Some(w) = &last {
+                if w.is::<gtk::FlowBoxChild>() {
+                    break;
+                }
+                last = w.prev_sibling();
+            }
+            t = last
+                .and_then(|w| w.downcast::<gtk::FlowBoxChild>().ok())
+                .filter(|l| l.index() / cols > idx / cols);
+        }
+        if let Some(t) = t {
+            match t.child().as_ref().and_then(card_button) {
+                Some(b) => b.grab_focus(),
+                None => t.grab_focus(),
+            };
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Home and End in the grid: its first or last card (End on the last one asks for the
+    /// next page, as scrolling to the end does).
+    fn grid_edge(self: &P, end: bool) -> glib::Propagation {
+        let grid = &self.ui.search_grid;
+        let mut c = if end { grid.last_child() } else { grid.first_child() };
+        while let Some(w) = &c {
+            if let Some(fc) = w.downcast_ref::<gtk::FlowBoxChild>() {
+                let focusable = fc.child().as_ref().and_then(card_button).map(|b| b.upcast::<gtk::Widget>());
+                let at = focusable.unwrap_or_else(|| fc.clone().upcast());
+                if at.grab_focus() {
+                    break;
+                }
+            }
+            c = if end { w.prev_sibling() } else { w.next_sibling() };
+        }
+        if end && self.yt_more.borrow().is_some() {
+            self.more_focus.set(true);
+            self.yt_more();
+        }
+        glib::Propagation::Stop
+    }
+
+    /// youtube.com's own rich-grid sizing (its desktop code, `_.Qb` with STANDARD sizing and
+    /// the server's flags as of 2026-12: min item 310, max item 700, dynamic offset anchored
+    /// at 1200 with 20 px per 100 px, never below -40): the gutter is 16 (8 under 600), the
+    /// columns floor((W + gutter) / (310 + offset + gutter)), 1 to 6, at least 2 from 600 up.
+    fn grid_fit(&self, width: i32) {
+        let w = width - 48;
+        if w <= 0 {
+            return;
+        }
+        let gap = if w >= 600 { 16 } else { 8 };
+        let offset = ((w as f64 - 1200.0) / 100.0 * 20.0).max(-40.0);
+        let mut cols = (((w + gap) as f64 / (310.0 + offset + gap as f64)).floor() as i32).clamp(1, 6);
+        if w >= 600 {
+            cols = cols.max(2);
+        }
+        let content = w.min((700 + gap) * cols - gap);
+        let card_w = ((content - gap * (cols - 1)) / cols).min(700);
+        let grid = &self.ui.search_grid;
+        if grid.column_spacing() != gap as u32 {
+            grid.set_column_spacing(gap as u32);
+        }
+        let h = card_w * 9 / 16;
+        if grid.max_children_per_line() != cols as u32 {
+            grid.set_min_children_per_line(cols as u32);
+            grid.set_max_children_per_line(cols as u32);
+        }
+        if h == self.card_h.get() {
+            return;
+        }
+        self.card_h.set(h);
+        let mut c = grid.first_child();
+        while let Some(child) = c {
+            if let Some(t) = find_class(&child, "yt-sizer") {
+                t.set_size_request(-1, h);
+            }
+            if let Some(m) = find_class(&child, "yt-more") {
+                m.set_margin_top(h + 10);
+            }
+            c = child.next_sibling();
         }
     }
 
@@ -4144,24 +4770,35 @@ impl Player {
         {
             return;
         }
+        self.load_thumb_url(pic, &format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+    }
+
+    /// A card's picture from YouTube's own image hosts only (i.ytimg.com for thumbnails, the
+    /// channel picture hosts for avatars), in the cookie-less card session: aborted with the
+    /// page, and an answer for an earlier page is dropped.
+    fn load_thumb_url(self: &P, pic: &impl IsA<gtk::Widget>, url: &str) {
+        if !(yt_lists::ytimg_ok(url) || account::avatar_ok(url)) {
+            return;
+        }
         let gen = self.thumb_gen.get();
         let s = self
             .card_thumbs
             .borrow_mut()
             .get_or_insert_with(|| {
-                let s = webkit::soup::Session::new();
-                s.set_timeout(10);
-                s.set_user_agent("YuTube/0.9");
-                s
+                // A page asks for dozens of thumbnails at once: libsoup's default of two
+                // connections to a host fetched them two at a time. Six, as browsers.
+                glib::Object::builder::<webkit::soup::Session>()
+                    .property("max-conns", 24i32)
+                    .property("max-conns-per-host", 6i32)
+                    .property("timeout", 10u32)
+                    .property("user-agent", "YuTube/0.9")
+                    .build()
             })
             .clone();
-        let Ok(msg) = webkit::soup::Message::new(
-            "GET",
-            &format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"),
-        ) else {
+        let Ok(msg) = webkit::soup::Message::new("GET", url) else {
             return;
         };
-        let pic = pic.downgrade();
+        let pic = pic.upcast_ref::<gtk::Widget>().downgrade();
         let me = self.clone();
         glib::spawn_future_local(async move {
             let r = s.send_and_read_future(&msg, glib::Priority::LOW).await;
@@ -4175,7 +4812,7 @@ impl Player {
             };
             match gdk::Texture::from_bytes(&b) {
                 Ok(t) => {
-                    pic.set_paintable(Some(&t));
+                    set_texture(&pic, &t);
                     me.thumb_ok.set(me.thumb_ok.get() + 1);
                 }
                 Err(_) => me.thumb_fail.set(me.thumb_fail.get() + 1),
@@ -4183,35 +4820,62 @@ impl Player {
         });
     }
 
-    /// Kanal / oynatma listesi kartı (küçük resimsiz; baş harf).
-    fn text_card(&self, title: &str, subtitle: &str) -> (gtk::Box, gtk::Button) {
+    /// Kanal / oynatma listesi kartı: yanıt küçük resim verdiyse o (rozetiyle), yoksa baş harf.
+    fn text_card(
+        self: &P,
+        title: &str,
+        subtitle: &str,
+        thumb: Option<&str>,
+        badge: Option<&str>,
+    ) -> (gtk::Box, gtk::Button) {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        card.set_size_request(320, -1);
         let b = gtk::Button::new();
         b.add_css_class("flat");
         b.add_css_class("yt-card");
-        let v = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let ph = gtk::Label::new(Some(
-            &title
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "▶".into()),
-        ));
-        ph.set_size_request(320, 180);
-        ph.add_css_class("yt-thumb");
-        ph.add_css_class("title-1");
+        let v = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        match thumb {
+            Some(u) => {
+                let (ov, pic) = self.card_picture();
+                if let Some(t) = badge {
+                    let l = gtk::Label::new(Some(t));
+                    l.add_css_class("yt-duration");
+                    l.set_halign(gtk::Align::End);
+                    l.set_valign(gtk::Align::End);
+                    l.set_margin_end(6);
+                    l.set_margin_bottom(6);
+                    ov.add_overlay(&l);
+                }
+                v.append(&ov);
+                self.load_thumb_url(&pic, u);
+            }
+            None => {
+                let ph = gtk::Label::new(Some(
+                    &title
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "▶".into()),
+                ));
+                ph.set_size_request(-1, self.card_h.get());
+                ph.add_css_class("yt-thumb");
+                ph.add_css_class("yt-sizer");
+                ph.add_css_class("title-1");
+                v.append(&ph);
+            }
+        }
         let t = gtk::Label::new(Some(title));
         t.set_xalign(0.0);
         t.set_wrap(true);
+        t.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         t.set_lines(2);
         t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        t.set_max_width_chars(36);
-        t.add_css_class("heading");
+        t.set_max_width_chars(1);
+        t.add_css_class("yt-title");
         let s = gtk::Label::new(Some(subtitle));
         s.set_xalign(0.0);
-        s.add_css_class("dim-label");
-        v.append(&ph);
+        s.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        s.set_max_width_chars(1);
+        s.add_css_class("yt-meta");
         v.append(&t);
         v.append(&s);
         b.set_child(Some(&v));
@@ -4221,6 +4885,7 @@ impl Player {
 
     fn grid_clear(&self, title: &str) {
         self.cards_reset();
+        self.ui.chip_scroll.set_visible(false);
         self.ui.grid_title.set_label(title);
         self.ui.content_stack.set_visible_child_name("grid");
     }
@@ -4309,6 +4974,74 @@ impl Player {
         }
     }
 
+    /// The side menu as YouTube's icon column (each icon with its word under it, no section
+    /// headings or subscriptions) or at full width. The same rows are turned; none is made.
+    fn nav_set_compact(&self, compact: bool) {
+        self.nav_compact.set(compact);
+        let nav = &self.ui.nav;
+        if compact {
+            nav.add_css_class("yt-nav-compact");
+        } else {
+            nav.remove_css_class("yt-nav-compact");
+        }
+        let mut i = 0;
+        while let Some(r) = nav.row_at_index(i) {
+            let key = r.widget_name();
+            // youtube.com's icon column: Ana Sayfa, Abonelikler, Siz. The rest is in the
+            // full guide (the menu button).
+            r.set_visible(!compact || matches!(key.as_str(), "home" | "subs" | "lists"));
+            // The subscriptions under "Abonelikler" are rows too; only their own layout.
+            if key.starts_with("sub:") || key == "subs-more" || key.starts_with("exp:") {
+                i += 1;
+                continue;
+            }
+            if let Some(item) = r.child().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+                item.set_orientation(if compact {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+                item.set_spacing(if compact { 6 } else { 24 });
+                if key == "lists" {
+                    if let (Some(pl), Some(you)) = (
+                        item.first_child(),
+                        item.first_child().and_then(|w| w.next_sibling()),
+                    ) {
+                        pl.set_visible(!compact);
+                        you.set_visible(compact);
+                    }
+                }
+                if let Some(l) = item
+                    .last_child()
+                    .and_then(|l| l.downcast::<gtk::Label>().ok())
+                {
+                    if key == "lists" {
+                        l.set_label(if compact { "Siz" } else { "Oynatma listeleri" });
+                    }
+                    l.set_xalign(if compact { 0.5 } else { 0.0 });
+                    l.set_justify(if compact {
+                        gtk::Justification::Center
+                    } else {
+                        gtk::Justification::Left
+                    });
+                    l.set_wrap(false);
+                    l.set_max_width_chars(if compact { 10 } else { -1 });
+                }
+            }
+            if let Some(h) = r.header() {
+                h.set_visible(!compact);
+            }
+            i += 1;
+        }
+        self.ui.nav_subs_head.set_visible(false);
+        self.ui.nav_subs.set_visible(false);
+        // A size of its own: the grid beside it would squeeze it to its labels' ellipsis.
+        self.ui
+            .nav_scroll
+            .set_size_request(if compact { 72 } else { 240 }, -1);
+        log_line(json!({"event": "nav-layout", "compact": compact}));
+    }
+
     /// Sol menü.
     fn nav_row(&self, key: &str) -> Option<gtk::ListBoxRow> {
         let mut i = 0;
@@ -4356,6 +5089,10 @@ impl Player {
         };
         *self.nav_mode.borrow_mut() = key.to_string();
         self.grid_clear(title);
+        if key == "home" {
+            // youtube.com's home page has no heading: the chips are its top.
+            self.ui.grid_title.set_label("");
+        }
         let gen = self.feed_gen.get() + 1;
         self.feed_gen.set(gen);
         self.yt_cursor.replace(None);
@@ -4370,7 +5107,53 @@ impl Player {
         });
     }
 
+    /// The side menu as youtube.com lists it for this session: its subscriptions and its
+    /// "Keşfet" pages. Signed out, the menu it shows to anyone (no account sent).
+    fn yt_load_guide(self: &P) {
+        let public = match self.yt_signed.get() {
+            Some(true) => false,
+            Some(false) => true,
+            None => return,
+        };
+        let net = self.yt_web_session();
+        let (me, lists_gen) = (self.clone(), self.yt_lists.generation());
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.guide(&net, public).await;
+            log_line(json!({"event": "yt-guide", "public": public,
+                "subs": r.as_ref().map(|s| s.0.len()).ok(), "explore": r.as_ref().map(|s| s.1.len()).ok()}));
+            if let Ok((subs, explore)) = r {
+                if lists_gen == me.yt_lists.generation() && me.yt_signed.get() == Some(!public) {
+                    me.yt_guide.replace(subs);
+                    me.yt_explore.replace(explore);
+                    me.render_nav_subs();
+                }
+            }
+        });
+    }
+
+    /// A channel from the side menu: its videos, as its "Videolar" tab on youtube.com; a
+    /// "Keşfet" page (`videos` false) as its own home.
+    fn yt_open_channel(self: &P, id: &str, title: &str, videos: bool) {
+        self.grid_clear(title);
+        *self.nav_mode.borrow_mut() = "channel".into();
+        let gen = self.feed_gen.get() + 1;
+        self.feed_gen.set(gen);
+        self.yt_cursor.replace(None);
+        self.yt_channel.replace(Some(id.to_string()));
+        self.search_set_status(&format!("{title} yükleniyor…"), false);
+        let net = self.yt_web_session();
+        let public = self.yt_signed.get() != Some(true);
+        let (me, id) = (self.clone(), id.to_string());
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.channel(&net, &id, None, videos, public).await;
+            if me.feed_gen.get() == gen {
+                me.yt_render(gen, None, None, false, r);
+            }
+        });
+    }
+
     fn yt_open_playlist(self: &P, id: &str, title: &str) {
+        self.ui.chip_scroll.set_visible(false);
         let gen = self.feed_gen.get() + 1;
         self.feed_gen.set(gen);
         self.yt_cursor.replace(None);
@@ -4379,7 +5162,7 @@ impl Player {
         let net = self.yt_web_session();
         let (me, id) = (self.clone(), id.to_string());
         glib::spawn_future_local(async move {
-            let r = me.yt_lists.playlist(&net, &id, None).await;
+            let r = me.yt_lists.playlist(&net, &id, None, me.yt_signed.get() != Some(true)).await;
             if me.feed_gen.get() == gen {
                 me.yt_render(gen, None, Some(id), false, r);
             }
@@ -4410,15 +5193,32 @@ impl Player {
         let Some(m) = self.yt_more.take() else {
             return;
         };
-        self.ui.search_grid.remove(&m);
+        // Pressed with the remote: the first new card takes the focus when it comes.
+        let focused = m.parent().is_some_and(|c| c.has_focus()) || m.focus_child().is_some();
+        self.more_focus.set(focused || self.more_focus.get());
+        // The button stays where it is, saying so, until the page is here: removed now, the
+        // remote's focus would have nowhere to be and the view would jump to the top.
+        if let Some(b) = find_class(m.upcast_ref(), "yt-more-page").and_then(|w| w.downcast::<gtk::Button>().ok()) {
+            b.set_label("Yükleniyor…");
+        }
+        self.more_loading.replace(Some(m.upcast()));
         self.search_set_status("Sonraki sayfa yükleniyor…", false);
         let net = self.yt_web_session();
         let me = self.clone();
         glib::spawn_future_local(async move {
             let r = match (&feed, &playlist) {
                 (Some(f), _) => me.yt_lists.page(&net, *f, Some(&token)).await,
-                (None, Some(id)) => me.yt_lists.playlist(&net, id, Some(&token)).await,
-                (None, None) => return,
+                (None, Some(id)) => me.yt_lists.playlist(&net, id, Some(&token), me.yt_signed.get() != Some(true)).await,
+                (None, None) if me.yt_channel.borrow().is_some() => {
+                    let id = me.yt_channel.borrow().clone().unwrap_or_default();
+                    let public = me.yt_signed.get() != Some(true);
+                    me.yt_lists.channel(&net, &id, Some(&token), true, public).await
+                }
+                (None, None) => match me.yt_query.borrow().clone() {
+                    Some((q, live)) => me.yt_lists.search(&net, &q, live, Some(&token)).await,
+                    None => return,
+                },
+
             };
             if me.feed_gen.get() == gen {
                 me.yt_render(gen, feed, playlist, true, r);
@@ -4434,8 +5234,15 @@ impl Player {
         append: bool,
         r: Result<yt_lists::Page, yt_lists::ListError>,
     ) {
+        if let Some(w) = self.more_loading.take() {
+            if w.parent().is_some() {
+                self.ui.search_grid.remove(&w);
+            }
+        }
         // Only the list's key is logged: titles and ids are the account's.
-        let key = feed.map(|f| f.name()).unwrap_or("playlist");
+        let key = feed
+            .map(|f| f.name())
+            .unwrap_or(if playlist.is_some() { "playlist" } else { "search" });
         let page = match r {
             Ok(p) => p,
             Err(yt_lists::ListError::Cancelled) => return,
@@ -4488,11 +5295,22 @@ impl Player {
         } else {
             vec![]
         };
+        // The home page's own chips, when its answer has them (a chip's answer may not repeat
+        // them: those on screen stay).
+        if feed == Some(yt_lists::Feed::Home) && !append && !page.chips.is_empty() {
+            self.render_chips(&page.chips);
+        }
         let (shown, added) = if feed == Some(yt_lists::Feed::Library) {
             let before = lists.len();
+            if !append {
+                self.list_meta.borrow_mut().clear();
+            }
             for i in page.items.iter().filter(|i| i.playlist) {
                 if !lists.iter().any(|l| l.0 == i.id) {
                     lists.push((i.id.clone(), i.title.clone(), None));
+                    self.list_meta
+                        .borrow_mut()
+                        .insert(i.id.clone(), (i.thumb.clone(), i.badge.clone()));
                 }
             }
             self.render_list_cards(&lists);
@@ -4509,7 +5327,9 @@ impl Player {
                 let on_screen = self.search_hits.borrow();
                 page.items
                     .iter()
-                    .filter(|i| !i.playlist)
+                    // Inside a playlist only its videos; elsewhere (home, a channel, Müzik) the
+                    // playlists youtube.com mixes in are cards too.
+                    .filter(|i| playlist.is_none() || !i.playlist)
                     .filter(|i| {
                         keep_all || !append || !on_screen.iter().any(|h| h.video_id == i.id)
                     })
@@ -4522,6 +5342,13 @@ impl Player {
                             (None, Some(s)) => s.clone(),
                             (None, None) => String::new(),
                         },
+                        thumb: i.thumb.clone(),
+                        badge: i.badge.clone(),
+                        views: i.views.clone(),
+                        published: i.published.clone(),
+                        avatar: i.avatar.clone(),
+                        progress: i.progress,
+                        playlist: i.playlist,
                     })
                     .collect()
             };
@@ -4552,12 +5379,69 @@ impl Player {
         }
     }
 
+    /// Where the list goes on: loaded by itself when the grid is scrolled near its end (as on
+    /// youtube.com), or with OK on this button.
     fn yt_more_card(self: &P) {
-        let (card, b) = self.text_card("Daha fazla göster", "Sonraki sayfa");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        card.set_valign(gtk::Align::Center);
+        let b = gtk::Button::with_label("Daha fazla göster");
+        b.add_css_class("yt-card");
+        b.add_css_class("yt-more-page");
+        b.set_halign(gtk::Align::Center);
+        card.append(&b);
         let me = self.clone();
         b.connect_clicked(move |_| me.yt_more());
         self.ui.search_grid.insert(&card, -1);
         self.yt_more.replace(Some(card));
+    }
+
+    /// The home page's category chips, as its answer lists them; only chips that open here.
+    fn render_chips(self: &P, chips: &[yt_lists::Chip]) {
+        let bx = &self.ui.chip_box;
+        while let Some(c) = bx.first_child() {
+            bx.remove(&c);
+        }
+        for c in chips {
+            let b = gtk::Button::with_label(&c.title);
+            b.add_css_class("yt-chip");
+            if c.selected {
+                b.add_css_class("yt-chip-on");
+            }
+            let me = self.clone();
+            let token = c.token.clone();
+            b.connect_clicked(move |b| me.yt_chip(b, token.clone()));
+            bx.append(&b);
+        }
+        self.ui.chip_scroll.set_visible(!chips.is_empty());
+        log_line(json!({"event": "yt-chips", "count": chips.len()}));
+    }
+
+    /// A chip: the home list again for it (its continuation), the chip bar staying.
+    fn yt_chip(self: &P, chip: &gtk::Button, token: Option<String>) {
+        let Some(token) = token else {
+            // The chip the page opened on: the page itself.
+            return self.yt_show("home");
+        };
+        let mut c = self.ui.chip_box.first_child();
+        while let Some(w) = c {
+            w.remove_css_class("yt-chip-on");
+            c = w.next_sibling();
+        }
+        chip.add_css_class("yt-chip-on");
+        let gen = self.feed_gen.get() + 1;
+        self.feed_gen.set(gen);
+        self.yt_cursor.replace(None);
+        self.cards_reset();
+        self.search_set_status("Ana sayfa yükleniyor…", false);
+        let net = self.yt_web_session();
+        let me = self.clone();
+        let feed = yt_lists::Feed::Home;
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.page(&net, feed, Some(&token)).await;
+            if me.feed_gen.get() == gen {
+                me.yt_render(gen, Some(feed), None, false, r);
+            }
+        });
     }
 
     /// Whose session it is: the Data API account is compared with it. Until
@@ -4575,7 +5459,20 @@ impl Player {
             );
             match h {
                 Ok(h) if me.yt_signed.get() == Some(true) => {
-                    me.web_handle.replace(h);
+                    // The account's own name and picture at the top right (never logged).
+                    if let Some(a) = &h {
+                        me.ui.top_acct_label.set_label(&if a.name.is_empty() {
+                            a.handle.clone()
+                        } else {
+                            format!("{}\n{}", a.name, a.handle)
+                        });
+                        if let Some(u) = &a.photo {
+                            let pic = me.ui.top_avatar.clone();
+                            me.load_image(&pic, u);
+                        }
+                        me.ui.top_acct.set_visible(true);
+                    }
+                    me.web_handle.replace(h.map(|a| a.handle));
                     me.acct_rebind();
                 }
                 Err(e @ yt_lists::ListError::SignedOut)
@@ -4594,6 +5491,10 @@ impl Player {
         if *e == yt_lists::ListError::SignedOut && !self.yt_lists.signing_out() {
             self.yt_signed.set(Some(false));
             self.ui.top_signin.set_visible(true);
+            self.ui.top_avatar.clear();
+            self.ui
+                .top_acct
+                .set_visible(self.acct.borrow().phase == AcctPhase::Connected);
             self.acct_rebind();
         } else if *e == yt_lists::ListError::AccountChanged {
             self.yt_fetch_handle();
@@ -4604,6 +5505,7 @@ impl Player {
 
     fn nav_go(self: &P, key: &str) {
         *self.nav_mode.borrow_mut() = key.to_string();
+        self.ui.chip_scroll.set_visible(false);
         log_line(json!({"event": "nav", "to": key}));
         if self.ui.stack.visible_child_name().as_deref() != Some("empty") {
             if !self.minimize_web() {
@@ -4651,6 +5553,7 @@ impl Player {
                             v.channel_title,
                             v.published.chars().take(10).collect::<String>()
                         ),
+                        ..Default::default()
                     })
                     .collect();
                 let n = hits.len();
@@ -4671,66 +5574,147 @@ impl Player {
         }
     }
 
-    /// Sol menü: kanal resimleriyle abonelikler (ilk 7; "Daha fazla göster").
+    /// Sol menü: kanal resimleriyle abonelikler (ilk 7; "Daha fazla göster"), youtube.com'daki
+    /// gibi "Abonelikler"in hemen altında ve menünün kendi satırları olarak (kumandanın okları
+    /// onlara da gider).
     fn render_nav_subs(self: &P) {
-        let l = &self.ui.nav_subs;
-        while let Some(c) = l.first_child() {
-            l.remove(&c);
+        let nav = &self.ui.nav;
+        let mut i = 0;
+        while let Some(r) = nav.row_at_index(i) {
+            let n = r.widget_name();
+            if n.starts_with("sub:") || n == "subs-more" || n.starts_with("exp:") {
+                nav.remove(&r);
+            } else {
+                i += 1;
+            }
         }
-        let subs = self.acct.borrow().subs.clone();
-        self.ui.nav_subs_head.set_visible(!subs.is_empty());
+        self.ui.nav_subs_head.set_visible(false);
+        // (channel id, name, picture, something new, from the Google link). The Google link's
+        // list when it has one; otherwise youtube.com's own side menu for the web session.
+        let oauth: Vec<(String, String, String, bool, bool)> = self
+            .acct
+            .borrow()
+            .subs
+            .iter()
+            .map(|s| (s.channel_id.clone(), s.title.clone(), s.thumb.clone(), false, true))
+            .collect();
+        let subs = if oauth.is_empty() {
+            self.yt_guide
+                .borrow()
+                .iter()
+                .map(|g| (g.id.clone(), g.title.clone(), g.thumb.clone().unwrap_or_default(), g.new, false))
+                .collect()
+        } else {
+            oauth
+        };
+        let Some(at) = self.nav_row("subs").map(|r| r.index() + 1) else {
+            return;
+        };
+        let compact = self.nav_compact.get();
         let all = self.nav_subs_all.get();
-        for s in subs.iter().take(if all { usize::MAX } else { 7 }) {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let pic = gtk::Picture::new();
-            pic.set_size_request(24, 24);
-            pic.set_content_fit(gtk::ContentFit::Cover);
+        let mut k = 0;
+        for (cid, title, thumb, new, via_oauth) in subs.iter().take(if all { usize::MAX } else { 7 }) {
+            let item = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+            let pic = gtk::Image::new();
+            pic.set_pixel_size(24);
             pic.set_overflow(gtk::Overflow::Hidden);
             pic.add_css_class("yt-avatar");
-            let t = gtk::Label::new(Some(&s.title));
+            let t = gtk::Label::new(Some(title));
             t.set_xalign(0.0);
+            t.set_hexpand(true);
             t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            t.set_max_width_chars(18);
-            row.append(&pic);
-            row.append(&t);
-            let b = gtk::Button::new();
-            b.add_css_class("flat");
-            b.set_child(Some(&row));
-            let me = self.clone();
-            let (cid, title) = (s.channel_id.clone(), s.title.clone());
-            b.connect_clicked(move |_| {
-                if !me.minimize_web()
-                    && me.ui.stack.visible_child_name().as_deref() != Some("empty")
-                {
-                    me.go_home();
-                }
-                me.grid_clear(&title);
-                *me.nav_mode.borrow_mut() = "channel".into();
-                me.acct_open_channel(&cid, &title);
-            });
-            l.append(&b);
-            if !s.thumb.is_empty() {
-                self.load_image(&pic, &s.thumb);
+            item.append(&pic);
+            item.append(&t);
+            // youtube.com's blue dot: the channel has something new since the last visit.
+            if *new {
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("yt-new-dot");
+                dot.set_size_request(4, 4);
+                dot.set_valign(gtk::Align::Center);
+                item.append(&dot);
+            }
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&item));
+            row.set_widget_name(&format!("sub:{}:{}", if *via_oauth { "g" } else { "w" }, cid));
+            row.set_tooltip_text(Some(title));
+            row.set_visible(!compact);
+            nav.insert(&row, at + k);
+            k += 1;
+            if !thumb.is_empty() {
+                self.load_image(&pic, thumb);
             }
         }
         if subs.len() > 7 {
-            let b = gtk::Button::with_label(if all {
-                "Daha az göster"
-            } else {
-                "Daha fazla göster"
-            });
-            b.add_css_class("flat");
-            let me = self.clone();
-            b.connect_clicked(move |_| {
-                me.nav_subs_all.set(!me.nav_subs_all.get());
-                me.render_nav_subs();
-            });
-            l.append(&b);
+            let l = gtk::Label::new(Some(if all { "Daha az göster" } else { "Daha fazla göster" }));
+            l.set_xalign(0.0);
+            l.set_margin_start(48);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&l));
+            row.set_widget_name("subs-more");
+            row.set_visible(!compact);
+            nav.insert(&row, at + k);
+        }
+        // youtube.com's "Keşfet": its destination pages, before this app's own section.
+        let Some(at) = self.nav_row("channels").map(|r| r.index()) else {
+            return;
+        };
+        for (k, e) in self.yt_explore.borrow().iter().enumerate() {
+            let item = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+            let path = match e.icon.as_str() {
+                "MUSIC_CAIRO" => ico::MUSIC,
+                "LIVE_CAIRO" => ico::LIVE,
+                "GAMING_LOGO_CAIRO" => ico::GAMING,
+                _ => ico::CHANNELS,
+            };
+            item.append(&icon(path, 24));
+            let t = gtk::Label::new(Some(&e.title));
+            t.set_xalign(0.0);
+            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            item.append(&t);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&item));
+            row.set_widget_name(&format!("exp:{}", e.id));
+            row.set_tooltip_text(Some(&e.title));
+            row.set_visible(!compact);
+            nav.insert(&row, at + k as i32);
+        }
+    }
+
+    /// A row of the side menu's subscriptions (or its "Daha fazla göster").
+    fn nav_open_sub(self: &P, name: &str) {
+        if name == "subs-more" {
+            self.nav_subs_all.set(!self.nav_subs_all.get());
+            return self.render_nav_subs();
+        }
+        if let Some(id) = name.strip_prefix("exp:") {
+            let title = self.nav_row(name).and_then(|r| r.tooltip_text()).map(|t| t.to_string()).unwrap_or_default();
+            if !self.minimize_web() && self.ui.stack.visible_child_name().as_deref() != Some("empty") {
+                self.go_home();
+            }
+            return self.yt_open_channel(id, &title, false);
+        }
+        let Some((via, cid)) = name.strip_prefix("sub:").and_then(|r| r.split_once(':')) else {
+            return;
+        };
+        let title = self
+            .nav_row(name)
+            .and_then(|r| r.tooltip_text())
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        if !self.minimize_web() && self.ui.stack.visible_child_name().as_deref() != Some("empty") {
+            self.go_home();
+        }
+        if via == "g" {
+            self.grid_clear(&title);
+            *self.nav_mode.borrow_mut() = "channel".into();
+            self.acct_open_channel(cid, &title);
+        } else {
+            self.yt_open_channel(cid, &title, true);
         }
     }
 
     /// Kanal resmi / hesap resmi (yalnız YouTube resim alanları; çerezsiz oturum).
-    fn load_image(self: &P, pic: &gtk::Picture, url: &str) {
+    fn load_image(self: &P, pic: &impl IsA<gtk::Widget>, url: &str) {
         if !account::avatar_ok(url) {
             return;
         }
@@ -4738,22 +5722,25 @@ impl Player {
             .thumb_session
             .borrow_mut()
             .get_or_insert_with(|| {
-                let s = webkit::soup::Session::new();
-                s.set_timeout(10);
-                s.set_user_agent("YuTube/0.9");
-                s
+                // Shared with load_thumb_url: six connections a host, as browsers.
+                glib::Object::builder::<webkit::soup::Session>()
+                    .property("max-conns", 24i32)
+                    .property("max-conns-per-host", 6i32)
+                    .property("timeout", 10u32)
+                    .property("user-agent", "YuTube/0.9")
+                    .build()
             })
             .clone();
         let Ok(msg) = webkit::soup::Message::new("GET", url) else {
             return;
         };
-        let pic = pic.downgrade();
+        let pic = pic.upcast_ref::<gtk::Widget>().downgrade();
         glib::spawn_future_local(async move {
             let r = s.send_and_read_future(&msg, glib::Priority::LOW).await;
             let status = glib::translate::IntoGlib::into_glib(msg.status()) as u32;
             if let (Ok(b), 200, Some(pic)) = (r, status, pic.upgrade()) {
                 if let Ok(t) = gdk::Texture::from_bytes(&b) {
-                    pic.set_paintable(Some(&t));
+                    set_texture(&pic, &t);
                 }
             }
         });
@@ -4770,11 +5757,14 @@ impl Player {
                 if let Ok((title, handle, _)) = account::parse_me(st, &b) {
                     let h = handle.trim().to_lowercase();
                     me.oauth_handle.replace((!h.is_empty()).then_some(h));
-                    me.ui.top_acct_label.set_label(&if handle.is_empty() {
-                        title
-                    } else {
-                        format!("{title}\n{handle}")
-                    });
+                    // The YouTube session names the account when it is open (the one authority).
+                    if me.web_handle.borrow().is_none() {
+                        me.ui.top_acct_label.set_label(&if handle.is_empty() {
+                            title
+                        } else {
+                            format!("{title}\n{handle}")
+                        });
+                    }
                     log_line(json!({"event": "acct-me", "ok": true}));
                     me.acct_rebind();
                 }
@@ -4796,7 +5786,7 @@ impl Player {
             (a.subs.clone(), a.next_page.is_some())
         };
         for s in subs.iter() {
-            let (card, b) = self.text_card(&s.title, "Kanal");
+            let (card, b) = self.text_card(&s.title, "Kanal", None, None);
             let me = self.clone();
             let (cid, title) = (s.channel_id.clone(), s.title.clone());
             b.connect_clicked(move |_| {
@@ -4807,7 +5797,7 @@ impl Player {
             grid.insert(&card, -1);
         }
         if more {
-            let (card, b) = self.text_card("Daha fazla kanal", "Sonraki sayfa");
+            let (card, b) = self.text_card("Daha fazla kanal", "Sonraki sayfa", None, None);
             let me = self.clone();
             b.connect_clicked(move |_| me.acct_load_subs(true));
             grid.insert(&card, -1);
@@ -4829,7 +5819,9 @@ impl Player {
                 None if id.starts_with("LL") => "Beğenilen videolar".into(),
                 None => "Oynatma listesi".into(),
             };
-            let (card, b) = self.text_card(title, &sub);
+            // The YouTube session's Library entry: its own thumbnail and size badge.
+            let (thumb, badge) = self.list_meta.borrow().get(id).cloned().unwrap_or_default();
+            let (card, b) = self.text_card(title, &sub, thumb.as_deref(), badge.as_deref());
             let me = self.clone();
             let (id, title) = (id.clone(), title.clone());
             b.connect_clicked(move |_| {
@@ -4852,6 +5844,15 @@ impl Player {
         let Some(h) = self.search_hits.borrow().get(idx).cloned() else {
             return;
         };
+        if h.playlist {
+            if watch {
+                log_line(json!({"event": "search-list", "index": idx}));
+                self.grid_clear(&h.title);
+                *self.nav_mode.borrow_mut() = "playlist".into();
+                self.yt_open_playlist(&h.video_id, &h.title);
+            }
+            return;
+        }
         let Ok(w) = youtube::parse(&format!("https://youtu.be/{}", h.video_id)) else {
             return;
         };
@@ -4890,13 +5891,38 @@ impl Player {
     }
 
     fn open_web(self: &P, w: youtube::WatchUrl, via: &str) {
+        // Shift+P's way back: the video this one replaces (not when going back itself).
+        let cur = self.web.borrow().as_ref().map(|x| x.video_id.clone());
+        if let Some(c) = cur.filter(|c| *c != w.video_id && via != "key-prev") {
+            let mut b = self.web_back.borrow_mut();
+            b.push(c);
+            let n = b.len();
+            if n > 50 {
+                b.drain(..n - 50);
+            }
+        }
+        self.chapters.borrow_mut().clear();
         self.teardown("web-open");
         self.s.borrow_mut().path = PathBuf::new();
         self.ui.picture.set_paintable(gdk::Paintable::NONE);
         self.stop_web("replace");
         *self.auto_last.borrow_mut() = None;
         let no_ref = test_env("YUTUBE_TEST_NO_REFERRER").is_some();
-        let session = self.yt_web_session();
+        let native_probe = cfg!(feature = "test-transport")
+            && std::env::var_os("YUTUBE_TEST_NATIVE_WATCH").is_some();
+        // The real watch player supplies the controls. The IFrame wrapper remains
+        // available to the transport tests that exercise its origin and bridge.
+        let native_watch = !cfg!(feature = "test-transport") || native_probe;
+        let allowed_document = if native_watch {
+            format!("https://www.youtube.com/watch?v={}", w.video_id)
+        } else {
+            format!("{WEB_ORIGIN}/")
+        };
+        let session = if native_probe {
+            webkit::NetworkSession::new_ephemeral()
+        } else {
+            self.yt_web_session()
+        };
         let ucm = webkit::UserContentManager::new();
         match self.tele_filter.borrow().as_ref() {
             _ if test_env("YUTUBE_TEST_NO_TELEMETRY_FILTER").is_some() => {
@@ -4906,25 +5932,72 @@ impl Player {
             None => log_line(json!({"event": "telemetry-filter-not-ready"})),
         }
         ucm.register_script_message_handler("yutube", None);
+        if native_watch {
+            ucm.add_style_sheet(&webkit::UserStyleSheet::new(
+                "html,body{overflow:hidden!important;background:transparent!important}
+                 body:not([data-yutube-player-path]) > *,[data-yutube-player-path] > :not([data-yutube-player-path],#movie_player){visibility:hidden!important}
+                 #cinematics,#cinematics-container{display:none!important}
+                 [data-yutube-player-path]{background:transparent!important}
+                 #movie_player{visibility:visible!important;position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;background:transparent!important}
+                 #movie_player:not([data-yutube-ready]),#movie_player:not([data-yutube-ready]) *{visibility:hidden!important}
+                 #movie_player .ytp-chrome-bottom{width:calc(100% - 24px)!important}
+                 #movie_player .html5-video-container,#movie_player video{background:transparent!important}
+                 #movie_player video{inset:0!important;width:100%!important;height:100%!important;object-fit:contain!important}
+                 #movie_player .ytp-settings-menu{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}",
+                webkit::UserContentInjectedFrames::TopFrame,
+                webkit::UserStyleLevel::User, &[], &[],
+            ));
+            ucm.add_script(&webkit::UserScript::new(
+                include_str!("native_watch.js"),
+                webkit::UserContentInjectedFrames::TopFrame,
+                webkit::UserScriptInjectionTime::End, &[], &[],
+            ));
+        }
+        if !native_watch {
+            // youtube.com's watch player has none of the embedded player's own extras: the title bar
+            // over the video (title, Watch later, Share), the YouTube button and watermark, the
+            // "More videos" shelf on pause.
+            ucm.add_style_sheet(&webkit::UserStyleSheet::new(
+                ".ytp-chrome-top,.ytp-youtube-button,.ytp-watermark,.ytp-pause-overlay,.ytp-impression-link{display:none!important}",
+                webkit::UserContentInjectedFrames::AllFrames,
+                webkit::UserStyleLevel::User,
+                &[],
+                &[],
+            ));
+            // The keys reach the player as on youtube.com only when it has the focus: given to it
+            // whenever its frame gets the focus and nothing in it has it.
+            ucm.add_script(&webkit::UserScript::new(
+                "(function(){if(!/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname))return;function f(){var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');if(!p)return;var a=document.activeElement;if(a&&a!==document.body&&a!==document.documentElement)return;p.focus({preventScroll:true});}window.addEventListener('focus',f);setInterval(function(){if(document.hasFocus())f();},500);})();",
+                webkit::UserContentInjectedFrames::AllFrames,
+                webkit::UserScriptInjectionTime::End,
+                &[],
+                &[],
+            ));
+        }
         if plane::enabled() {
+            // Full screen too: WebKit paints the full-screen element and its ::backdrop black, an
+            // opaque page over the plane (Plus, GDK_DEBUG=offload: in full screen only WebKit's
+            // 2560x1440 layer was attached, the video's never; the screen black, the video playing).
             // The video is on a plane under the page: the page is transparent around it, and
             // the <video> element's box (CSS px of the player frame, which fills the view) says
             // where the plane goes.
             ucm.add_style_sheet(&webkit::UserStyleSheet::new(
-                "html,body,.html5-video-player,.html5-video-container,video{background:transparent!important}",
+                "html,body,.html5-video-player,.html5-video-container,video,:fullscreen,:-webkit-full-screen,iframe{background:transparent!important}::backdrop{background:transparent!important}",
                 webkit::UserContentInjectedFrames::AllFrames,
                 webkit::UserStyleLevel::User,
                 &[],
                 &[],
             ));
             let js = "(function(){if(!/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname))return;var l='';setInterval(function(){var v=document.querySelector('video');var r=v?v.getBoundingClientRect():null;var k=(r&&r.width>0&&r.height>0&&!v.hidden)?[r.left,r.top,r.width,r.height].map(function(x){return Math.round(x*100)/100;}).join(','):'0,0,0,0';if(k!==l){l=k;try{window.webkit.messageHandlers.yutube.postMessage(JSON.stringify({ev:'vrect',r:k}));}catch(e){}}},150);})();";
-            ucm.add_script(&webkit::UserScript::new(
-                js,
-                webkit::UserContentInjectedFrames::AllFrames,
-                webkit::UserScriptInjectionTime::End,
-                &[],
-                &[],
-            ));
+            if !native_watch {
+                ucm.add_script(&webkit::UserScript::new(
+                    js,
+                    webkit::UserContentInjectedFrames::AllFrames,
+                    webkit::UserScriptInjectionTime::End,
+                    &[],
+                    &[],
+                ));
+            }
         }
         if vbox_file().is_some() {
             let js = "(function(){if(!/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname))return;var lw=0,lh=0;setInterval(function(){var v=document.querySelector('video');if(!v)return;var r=v.getBoundingClientRect(),d=window.devicePixelRatio||1;var w=Math.round(r.width*d),h=Math.round(r.height*d);if(w!==lw||h!==lh){lw=w;lh=h;try{window.webkit.messageHandlers.yutube.postMessage(JSON.stringify({ev:'vbox',w:w,h:h}));}catch(e){}}},500);})();";
@@ -4949,9 +6022,13 @@ impl Player {
             ));
         }
         let me = Rc::downgrade(self);
-        ucm.connect_script_message_received(Some("yutube"), move |_, v| {
+        ucm.connect_script_message_received(Some("yutube"), move |manager, v| {
             if let Some(me) = me.upgrade() {
-                me.on_web_message(&v.to_str());
+                let current = me.web.borrow().as_ref()
+                    .and_then(|w| w.view.user_content_manager()).as_ref() == Some(manager);
+                if current {
+                    me.on_web_message(&v.to_str());
+                }
             }
         });
         // Panel başına ayrı WebContext: panel kapanınca bağlam da düşer ve önbelleğe alınmış ya da
@@ -4974,7 +6051,7 @@ impl Player {
             (Some(d), false) if d.join("libyutube-navguard.so").exists() => {
                 context.set_web_process_extensions_directory(&d.display().to_string());
                 context.set_web_process_extensions_initialization_user_data(
-                    &(format!("{WEB_ORIGIN}/"), diag_enabled()).to_variant(),
+                    &(allowed_document.clone(), diag_enabled()).to_variant(),
                 );
                 log_line(json!({"event": "navguard", "loaded": true}));
             }
@@ -5052,11 +6129,12 @@ impl Player {
         //    ana belgesi sarıcı köken dışındaysa yanıt reddedilir, belge yüklenmez. Bu durumda isteğin
         //    kendisi çıkmış olabilir; load-changed ile ana çerçeve yüklemesi ayrıca durdurulur.
         let me = Rc::downgrade(self);
+        let allowed_response = allowed_document.clone();
         view.connect_decide_policy(move |view, decision, kind| {
             if let Some(rd) = decision.downcast_ref::<webkit::ResponsePolicyDecision>() {
                 if rd.is_main_frame_main_resource() {
                     let uri = rd.request().and_then(|r| r.uri()).map(|s| s.to_string()).unwrap_or_default();
-                    if !uri.starts_with(&format!("{WEB_ORIGIN}/")) {
+                    if !uri.starts_with(&allowed_response) {
                         decision.ignore();
                         view.stop_loading();
                         log_line(json!({"event": "web-navigation-blocked", "rule": "main-frame-response",
@@ -5077,6 +6155,7 @@ impl Player {
             let new_window = kind == webkit::PolicyDecisionType::NewWindowAction;
             let allowed = uri.starts_with(&format!("{WEB_ORIGIN}/"))
                 || uri == "about:blank"
+                || (native_watch && uri.starts_with(&allowed_response))
                 || uri.starts_with("https://www.youtube.com/embed/");
             // Yalnız test kipi: yerel loopback sayaç sunucusu https gibi ele alınır (dış trafik yok).
             let test_loopback = test_env("YUTUBE_TEST_LOOPBACK_URL").map(|l| !l.is_empty() && uri.starts_with(&l)).unwrap_or(false);
@@ -5105,11 +6184,12 @@ impl Player {
             true
         });
         let me = Rc::downgrade(self);
+        let allowed_load = allowed_document.clone();
         view.connect_load_changed(move |view, ev| {
             let uri = view.uri().map(|s| s.to_string()).unwrap_or_default();
             if matches!(ev, webkit::LoadEvent::Started | webkit::LoadEvent::Redirected)
                 && !uri.is_empty()
-                && !uri.starts_with(&format!("{WEB_ORIGIN}/"))
+                && !uri.starts_with(&allowed_load)
                 && uri != "about:blank"
             {
                 view.stop_loading();
@@ -5154,7 +6234,16 @@ impl Player {
             // punches the video's hole.
             view.set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
         }
-        self.ui.web_box.append(&plane::holder(&view));
+        let holder = plane::holder(&view, native_watch);
+        let osd = (!native_watch).then(|| {
+            let (me, player_view) = (Rc::downgrade(self), view.downgrade());
+            web_osd::Osd::new(&holder, &view, move || {
+                if let (Some(me), Some(view)) = (me.upgrade(), player_view.upgrade()) {
+                    me.toggle_web_fullscreen(&view);
+                }
+            })
+        });
+        self.ui.web_box.append(&holder);
         // Yalnız tanılama: YUTUBE_DEBUG_SEEK="<sonra_sn>:<hedef_sn>" → oynatıcıda seekTo (atlama testi).
         if diag_enabled() {
             if let Some((after, to)) = std::env::var("YUTUBE_DEBUG_SEEK").ok().and_then(|v| {
@@ -5177,6 +6266,8 @@ impl Player {
         let url = w.canonical();
         *self.web.borrow_mut() = Some(WebState {
             view: view.clone(),
+            osd,
+            native_watch,
             url: url.clone(),
             video_id: w.video_id.clone(),
             opened_ms: glib::monotonic_time() / 1000,
@@ -5192,13 +6283,18 @@ impl Player {
         self.ui.home.set_visible(true);
         log_line(
             json!({"event": "web-open", "via": via, "video_id": w.video_id, "start_s": w.start_s, "kind": w.kind,
-            "origin": WEB_ORIGIN, "ephemeral": session.is_ephemeral(), "no_referrer_test": no_ref}),
+            "origin": if native_watch { "https://www.youtube.com" } else { WEB_ORIGIN },
+            "native_watch": native_watch, "ephemeral": session.is_ephemeral(), "no_referrer_test": no_ref}),
         );
-        let mut html = embed_html(&w, no_ref);
-        if let Some(probe) = test_env("YUTUBE_TEST_NAV_PROBE") {
-            html = html.replace("</body>", &nav_probe_script(&probe));
+        if native_watch {
+            view.load_uri(&url);
+        } else {
+            let mut html = embed_html(&w, no_ref);
+            if let Some(probe) = test_env("YUTUBE_TEST_NAV_PROBE") {
+                html = html.replace("</body>", &nav_probe_script(&probe));
+            }
+            view.load_html(&html, Some(&allowed_document));
         }
-        view.load_html(&html, Some(&format!("{WEB_ORIGIN}/")));
         view.grab_focus();
         self.vinfo_load();
     }
@@ -5267,11 +6363,31 @@ impl Player {
     fn vinfo_reset(&self) {
         *self.vinfo.borrow_mut() = VState::default();
         self.ui.info_box.set_visible(false);
+        self.ui.info_desc.set_visible(true);
         self.ui.info_status.set_label("");
         self.ui.comment_entry.set_text("");
         self.ui.info_desc.set_label("");
         self.ui.info_avatar.set_paintable(gdk::Paintable::NONE);
+        self.ui.info_subs.set_label("");
+        self.ui.info_stats.set_label("");
+        self.ui.info_stats.set_visible(false);
+        self.ui.info_channel.set_label("");
         self.ui.info_more.set_visible(false);
+    }
+
+    /// The account's actions on the watch page (subscribe, rate, save, comment): shown only
+    /// with the account that can do them. Share needs none.
+    fn vinfo_actions(&self, on: bool) {
+        let ui = &self.ui;
+        for w in [
+            ui.info_sub.upcast_ref::<gtk::Widget>(),
+            ui.info_like.upcast_ref(),
+            ui.info_dislike.upcast_ref(),
+            ui.info_save.upcast_ref(),
+            ui.comment_row.upcast_ref(),
+        ] {
+            w.set_visible(on);
+        }
     }
 
     fn vinfo_status(&self, msg: &str, err: bool) {
@@ -5291,6 +6407,291 @@ impl Player {
         }
     }
 
+    /// The watch page's account state from its own signed answer (no Data API account):
+    /// the actions are offered only for what YouTube said of this account.
+    fn yt_vinfo_set(&self, w: &yt_lists::Watch) {
+        {
+            let mut v = self.vinfo.borrow_mut();
+            v.yt = true;
+            v.rating = w.rating.clone();
+            v.channel_id = w.channel_id.clone().unwrap_or_default();
+            v.sub_id = match (&w.channel_id, w.subscribed) {
+                (Some(_), Some(true)) => Some(Some(String::new())),
+                (Some(_), Some(false)) => Some(None),
+                _ => None,
+            };
+            v.busy_like = false;
+            v.busy_sub = false;
+        }
+        let v = self.vinfo.borrow();
+        let ui = &self.ui;
+        ui.info_like.set_visible(v.rating.is_some());
+        ui.info_dislike.set_visible(v.rating.is_some());
+        ui.info_sub.set_visible(v.sub_id.is_some());
+        ui.info_save.set_visible(true);
+        ui.comment_row.set_visible(false);
+        drop(v);
+        self.vinfo_render();
+    }
+
+    /// After a YouTube-session write: the watch page is read again and only what it says is
+    /// shown; `ok` judges it. The write's own answer is never taken as done.
+    fn yt_vinfo_reread(
+        self: &P,
+        vid: String,
+        sent: Result<(), yt_lists::ListError>,
+        ok: impl Fn(&yt_lists::Watch) -> bool + 'static,
+        done: &'static str,
+        fail: &'static str,
+    ) {
+        if sent == Err(yt_lists::ListError::Cancelled) {
+            return;
+        }
+        if let Err(e @ (yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged)) = &sent {
+            return self.yt_session_lost(e);
+        }
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.watch(&net, &vid).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            match r {
+                Ok(w) => {
+                    let good = sent.is_ok() && ok(&w);
+                    log_line(json!({"event": "yt-write", "sent": sent.is_ok(), "confirmed": good}));
+                    me.yt_vinfo_set(&w);
+                    if good {
+                        me.vinfo_status(done, false);
+                    } else {
+                        me.vinfo_status(&format!("⚠ {fail}"), true);
+                    }
+                }
+                Err(yt_lists::ListError::Cancelled) => {}
+                Err(e) => {
+                    log_line(json!({"event": "yt-write", "sent": sent.is_ok(), "reread": format!("{e:?}")}));
+                    if matches!(e, yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged) {
+                        return me.yt_session_lost(&e);
+                    }
+                    {
+                        let mut v = me.vinfo.borrow_mut();
+                        v.busy_like = false;
+                        v.busy_sub = false;
+                    }
+                    me.vinfo_render();
+                    me.vinfo_status(&format!("⚠ {fail}: durum okunamadı"), true);
+                }
+            }
+        });
+    }
+
+    fn yt_rate(self: &P, target: &'static str) {
+        let (vid, rating, busy) = {
+            let v = self.vinfo.borrow();
+            (v.video_id.clone(), v.rating.clone(), v.busy_like)
+        };
+        let Some(rating) = rating else { return };
+        if busy || vid.is_empty() {
+            return;
+        }
+        let new: &'static str = if rating == target { "none" } else { target };
+        self.vinfo.borrow_mut().busy_like = true;
+        self.vinfo_render();
+        let (doing, done, fail) = match new {
+            "like" => ("Beğeniliyor…", "✓ Beğenildi", "Beğenilemedi"),
+            "dislike" => ("Kaydediliyor…", "✓ Beğenmediğin kaydedildi", "Kaydedilemedi"),
+            _ => ("Geri alınıyor…", "✓ Geri alındı", "Geri alınamadı"),
+        };
+        self.vinfo_status(doing, false);
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let sent = me.yt_lists.rate(&net, &vid, new).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            me.yt_vinfo_reread(vid, sent, move |w| w.rating.as_deref() == Some(new), done, fail);
+        });
+    }
+
+    fn yt_sub(self: &P) {
+        let (vid, cid, sub, busy) = {
+            let v = self.vinfo.borrow();
+            (v.video_id.clone(), v.channel_id.clone(), v.sub_id.clone(), v.busy_sub)
+        };
+        let Some(sub) = sub else { return };
+        if busy || cid.is_empty() {
+            return;
+        }
+        let on = sub.is_none();
+        self.vinfo.borrow_mut().busy_sub = true;
+        self.vinfo_render();
+        self.vinfo_status(if on { "Abone olunuyor…" } else { "Abonelikten çıkılıyor…" }, false);
+        let (done, fail) = if on {
+            ("✓ Abone olundu", "Abone olunamadı")
+        } else {
+            ("✓ Abonelikten çıkıldı", "Abonelikten çıkılamadı")
+        };
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let sent = me.yt_lists.subscribe(&net, &cid, on).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            me.yt_vinfo_reread(vid, sent, move |w| w.subscribed == Some(on), done, fail);
+        });
+    }
+
+    /// youtube.com's Save dialog through the YouTube session: the account's lists, Watch
+    /// Later first, each ticked as YouTube says.
+    fn yt_load_lists(self: &P) {
+        let vid = self.vinfo.borrow().video_id.clone();
+        if vid.is_empty() {
+            return;
+        }
+        {
+            let mut v = self.vinfo.borrow_mut();
+            v.lists.clear();
+            v.lists_loaded = false;
+        }
+        self.render_save();
+        let net = self.yt_web_session();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let r = me.yt_lists.save_targets(&net, &vid).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            me.yt_lists_set(r, None);
+        });
+    }
+
+    /// The Save dialog's state as YouTube answered it; after a tick, whether it took.
+    fn yt_lists_set(
+        self: &P,
+        r: Result<Vec<yt_lists::SaveTarget>, yt_lists::ListError>,
+        after: Option<(String, bool, String)>,
+    ) {
+        match r {
+            Ok(t) => {
+                {
+                    let mut v = self.vinfo.borrow_mut();
+                    v.lists = t
+                        .iter()
+                        .map(|l| SaveRow {
+                            id: l.id.clone(),
+                            title: l.title.clone(),
+                            item: Some(l.has.then(String::new)),
+                            busy: false,
+                        })
+                        .collect();
+                    v.lists_loaded = true;
+                }
+                self.render_save_later();
+                if let Some((id, want, title)) = after {
+                    let took = t.iter().any(|l| l.id == id && l.has == want);
+                    log_line(json!({"event": "yt-write", "what": "save", "confirmed": took}));
+                    match (took, want) {
+                        (true, true) => self.vinfo_status(&format!("✓ “{title}” listesine eklendi"), false),
+                        (true, false) => self.vinfo_status(&format!("✓ “{title}” listesinden çıkarıldı"), false),
+                        (false, true) => self.vinfo_status(&format!("⚠ “{title}” listesine eklenemedi"), true),
+                        (false, false) => self.vinfo_status(&format!("⚠ “{title}” listesinden çıkarılamadı"), true),
+                    }
+                }
+            }
+            Err(yt_lists::ListError::Cancelled) => {}
+            Err(e) => {
+                log_line(json!({"event": "yt-save-lists", "result": format!("{e:?}")}));
+                if matches!(e, yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged) {
+                    return self.yt_session_lost(&e);
+                }
+                self.vinfo.borrow_mut().lists_loaded = true;
+                self.render_save_later();
+                self.vinfo_status("⚠ Listeler alınamadı", true);
+            }
+        }
+    }
+
+    /// A card's "Save to Watch later": added through the YouTube session, and said done only
+    /// when the account's Watch Later then holds the video.
+    fn yt_watch_later(self: &P, vid: &str) {
+        if self.yt_signed.get() != Some(true) {
+            return;
+        }
+        self.search_set_status("Daha sonra izle'ye kaydediliyor…", false);
+        let net = self.yt_web_session();
+        let (me, vid) = (self.clone(), vid.to_string());
+        glib::spawn_future_local(async move {
+            let sent = me.yt_lists.edit_playlist(&net, "WL", &vid, true).await;
+            if let Err(e) = &sent {
+                match e {
+                    yt_lists::ListError::Cancelled => return,
+                    yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged => {
+                        return me.yt_session_lost(e)
+                    }
+                    _ => {}
+                }
+            }
+            let held = match me.yt_lists.save_targets(&net, &vid).await {
+                Ok(t) => t.iter().any(|l| l.id == "WL" && l.has),
+                Err(yt_lists::ListError::Cancelled) => return,
+                Err(_) => false,
+            };
+            log_line(json!({"event": "yt-write", "what": "watch-later", "sent": sent.is_ok(), "confirmed": held}));
+            if held {
+                me.search_set_status("✓ Daha sonra izle'ye kaydedildi", false);
+            } else {
+                me.search_set_status("⚠ Daha sonra izle'ye kaydedilemedi", true);
+            }
+        });
+    }
+
+    fn yt_toggle_member(self: &P, pl: &str, want: bool) {
+        let (vid, row) = {
+            let v = self.vinfo.borrow();
+            (
+                v.video_id.clone(),
+                v.lists.iter().find(|r| r.id == pl).map(|r| (r.title.clone(), r.item.clone(), r.busy)),
+            )
+        };
+        let Some((title, Some(item), false)) = row else {
+            return self.render_save_later();
+        };
+        if want == item.is_some() {
+            return;
+        }
+        if let Some(r) = self.vinfo.borrow_mut().lists.iter_mut().find(|r| r.id == pl) {
+            r.busy = true;
+            r.item = None;
+        }
+        self.render_save_later();
+        self.vinfo_status(&format!("“{title}” güncelleniyor…"), false);
+        let net = self.yt_web_session();
+        let (me, pl) = (self.clone(), pl.to_string());
+        glib::spawn_future_local(async move {
+            let sent = me.yt_lists.edit_playlist(&net, &pl, &vid, want).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            match &sent {
+                Err(yt_lists::ListError::Cancelled) => return,
+                Err(e @ (yt_lists::ListError::SignedOut | yt_lists::ListError::AccountChanged)) => {
+                    return me.yt_session_lost(e);
+                }
+                _ => {}
+            }
+            // What the account's lists say now, whatever the write answered.
+            let r = me.yt_lists.save_targets(&net, &vid).await;
+            if me.vinfo.borrow().video_id != vid {
+                return;
+            }
+            log_line(json!({"event": "yt-write", "what": "save", "sent": sent.is_ok()}));
+            me.yt_lists_set(r, Some((pl, want, title)));
+        });
+    }
+
     fn vinfo_need_write(&self) {
         self.vinfo_status(
             "⚠ Bu işlem için geniş YouTube izni gerekiyor: başlangıç sayfasında “İzni genişlet…”.",
@@ -5304,10 +6705,36 @@ impl Player {
             return;
         };
         if self.acct.borrow().phase != AcctPhase::Connected {
+            // Without the Data API account: what the card said, then the watch page's own
+            // answer through the YouTube session (side_load). No account action is offered:
+            // none of them could be done.
             self.vinfo_reset();
+            self.vinfo.borrow_mut().video_id = vid.clone();
+            self.vinfo_actions(false);
+            let card = self
+                .search_hits
+                .borrow()
+                .iter()
+                .find(|h| h.video_id == vid)
+                .cloned();
+            if let Some(h) = &card {
+                self.ui.info_title.set_label(&h.title);
+                let stats: Vec<&str> = [h.views.as_deref(), h.published.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                self.ui.info_channel.set_label(&h.channel);
+                self.ui.info_stats.set_label(&stats.join("  "));
+                self.ui.info_stats.set_visible(!stats.is_empty());
+            }
+            self.ui
+                .info_box
+                .set_visible(card.is_some() || self.yt_signed.get() == Some(true));
+            self.side_load("", "");
             return;
         }
         self.vinfo_reset();
+        self.vinfo_actions(true);
         self.vinfo.borrow_mut().video_id = vid.clone();
         self.ui.info_box.set_visible(true);
         self.ui.info_title.set_label("Video bilgisi yükleniyor…");
@@ -5325,20 +6752,21 @@ impl Player {
                 }
                 match account::parse_video_info(st, &b, &v2) {
                     Ok(i) => {
-                        let mut meta = i.channel_title.clone();
+                        // As on youtube.com: the channel under the title, the views (and live
+                        // state) at the head of the description; likes on the like button.
+                        let mut stats = vec![];
                         if let Some(n) = i.views {
-                            meta += &format!(" · {} görüntülenme", fmt_count(n));
+                            stats.push(format!("{} görüntüleme", fmt_count(n)));
                         }
-                        if let Some(n) = i.likes {
-                            meta += &format!(" · {} beğeni", fmt_count(n));
+                        match i.live.as_str() {
+                            "live" => stats.push("CANLI".into()),
+                            "upcoming" => stats.push("yakında canlı".into()),
+                            _ => {}
                         }
-                        meta += match i.live.as_str() {
-                            "live" => " · CANLI",
-                            "upcoming" => " · yakında canlı",
-                            _ => "",
-                        };
                         me.ui.info_title.set_label(&i.title);
-                        me.ui.info_channel.set_label(&meta);
+                        me.ui.info_channel.set_label(&i.channel_title);
+                        me.ui.info_stats.set_label(&stats.join("  "));
+                        me.ui.info_stats.set_visible(!stats.is_empty());
                         me.titles.borrow_mut().insert(v2.clone(), i.title.clone());
                         me.set_mini_title(&v2);
                         me.vinfo.borrow_mut().channel_id = i.channel_id.clone();
@@ -5346,8 +6774,6 @@ impl Player {
                         me.vinfo.borrow_mut().likes = i.likes;
                         me.ui.info_desc.set_label(&i.description);
                         me.ui.info_more.set_visible(i.description.lines().count() > 3 || i.description.chars().count() > 300);
-                        let base = me.ui.info_channel.label().to_string();
-                        let ct = i.channel_title.clone();
                         if !i.channel_id.is_empty() {
                             let v3 = v2.clone();
                             me.acct_call("GET", account::channel_info_url(&me.acct_ep, &i.channel_id), None, "channel-info", move |me, st, b| {
@@ -5360,7 +6786,7 @@ impl Player {
                                         me.load_image(&pic, &avatar);
                                     }
                                     if let Some(n) = subs {
-                                        me.ui.info_channel.set_label(&base.replacen(&ct, &format!("{ct} · {} abone", fmt_count(n)), 1));
+                                        me.ui.info_subs.set_label(&format!("{} abone", fmt_count(n)));
                                     }
                                 }
                             });
@@ -5448,36 +6874,35 @@ impl Player {
         let v = self.vinfo.borrow();
         let ui = &self.ui;
         let liked = v.rating.as_deref() == Some("like");
-        let n = v
-            .likes
-            .map(|n| format!(" · {}", fmt_count(n)))
-            .unwrap_or_default();
-        ui.info_like.set_label(&match v.rating {
-            None => format!("👍 …{n}"),
-            Some(_) if liked => format!("👍 Beğenildi{n}"),
-            Some(_) => format!("👍 Beğen{n}"),
-        });
+        // The count is the video's; "liked" is the account's own rating (from the account).
+        let n = v.likes.map(fmt_count).unwrap_or_default();
+        ui.info_like_count.set_label(&n);
+        ui.info_like_count.set_visible(!n.is_empty());
+        for (b, on) in [
+            (&ui.info_like, liked),
+            (&ui.info_dislike, v.rating.as_deref() == Some("dislike")),
+        ] {
+            if on {
+                b.add_css_class("yt-on");
+            } else {
+                b.remove_css_class("yt-on");
+            }
+        }
         ui.info_like
             .set_sensitive(v.rating.is_some() && !v.busy_like);
-        ui.info_dislike
-            .set_label(if v.rating.as_deref() == Some("dislike") {
-                "👎 ✓"
-            } else {
-                "👎"
-            });
         ui.info_dislike
             .set_sensitive(v.rating.is_some() && !v.busy_like);
         let subbed = matches!(v.sub_id, Some(Some(_)));
         ui.info_sub.set_label(match v.sub_id {
-            None => "Abone ol …",
+            None => "Abone ol",
             Some(_) if subbed => "Abonelikten çık",
             Some(_) => "Abone ol",
         });
         ui.info_sub.set_sensitive(v.sub_id.is_some() && !v.busy_sub);
         if subbed {
-            ui.info_sub.remove_css_class("suggested-action");
+            ui.info_sub.add_css_class("yt-subscribed");
         } else {
-            ui.info_sub.add_css_class("suggested-action");
+            ui.info_sub.remove_css_class("yt-subscribed");
         }
         ui.info_save.set_sensitive(!v.video_id.is_empty());
         ui.comment_send
@@ -5490,6 +6915,9 @@ impl Player {
 
     /// Beğen / Beğenme: aynı düğmeye ikinci basış geri alır. Sonuç hesaptan yeniden okunur.
     fn vinfo_rate(self: &P, target: &'static str) {
+        if self.vinfo.borrow().yt {
+            return self.yt_rate(target);
+        }
         if !self.oauth_personal_ok() {
             return self.oauth_refused("rate");
         }
@@ -5538,6 +6966,9 @@ impl Player {
     }
 
     fn vinfo_sub(self: &P) {
+        if self.vinfo.borrow().yt {
+            return self.yt_sub();
+        }
         if !self.oauth_personal_ok() {
             return self.oauth_refused("subscribe");
         }
@@ -5611,6 +7042,9 @@ impl Player {
 
     /// "Kaydet…" açılınca: kendi listeler + bu videonun her listedeki üyeliği (hesaptan).
     fn vinfo_load_lists(self: &P) {
+        if self.vinfo.borrow().yt {
+            return self.yt_load_lists();
+        }
         if !self.oauth_personal_ok() {
             return self.oauth_refused("lists");
         }
@@ -5735,6 +7169,9 @@ impl Player {
     }
 
     fn vinfo_toggle_member(self: &P, pl: &str, want: bool) {
+        if self.vinfo.borrow().yt {
+            return self.yt_toggle_member(pl, want);
+        }
         if !self.oauth_personal_ok() {
             return self.oauth_refused("playlist-member");
         }
@@ -5859,17 +7296,131 @@ impl Player {
     }
 
     /// Ana sayfaya dönerken oynatıcıyı kapatmadan mini görünüme al. Oynatıcı yoksa/hatalıysa false.
-    fn minimize_web(self: &P) -> bool {
-        // With the video on a plane there is no mini player: leaving the watch page ends the
-        // video, as on YouTube's television app. Moved into the mini player's box, the plane's
-        // holder was never mapped again and the video stayed black (measured on the Plus).
-        if plane::enabled() {
-            return false;
+    /// Shift+N: the queue's next video, else the first video YouTube suggests beside this one.
+    fn web_next(self: &P, via: &str) -> glib::Propagation {
+        if !self.queue.borrow().is_empty() {
+            self.queue_open(0, via);
+            return glib::Propagation::Stop;
         }
+        let cur = self.web.borrow().as_ref().map(|w| w.video_id.clone());
+        let next = self
+            .side_ids
+            .borrow()
+            .iter()
+            .find(|i| Some(*i) != cur.as_ref())
+            .cloned();
+        match next.and_then(|n| youtube::parse(&format!("https://youtu.be/{n}")).ok()) {
+            Some(w) => self.open_web(w, via),
+            None => self.ui.web_status.set_label("Sıradaki video yok."),
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Shift+P: the video watched before this one.
+    fn web_prev(self: &P) -> glib::Propagation {
+        let prev = self.web_back.borrow_mut().pop();
+        match prev.and_then(|n| youtube::parse(&format!("https://youtu.be/{n}")).ok()) {
+            Some(w) => self.open_web(w, "key-prev"),
+            None => self.ui.web_status.set_label("Önceki video yok."),
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Shift+?: youtube.com's keyboard shortcuts, as its own list groups them.
+    fn shortcuts_help(self: &P) {
+        const GROUPS: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "Oynatma",
+                &[
+                    ("k / Boşluk", "Oynat / duraklat"),
+                    ("j", "10 saniye geri sar"),
+                    ("l", "10 saniye ileri sar"),
+                    ("← / →", "5 saniye geri / ileri sar"),
+                    ("Ctrl + ← / →", "Önceki / sonraki bölüm"),
+                    (", / .", "Duraklatılmışken bir kare geri / ileri"),
+                    ("< / >", "Oynatma hızını azalt / artır"),
+                    ("0–9", "Videonun %0–90'ına git"),
+                    ("Home / End", "Başa / sona git"),
+                    ("Shift + N", "Sonraki video"),
+                    ("Shift + P", "Önceki video"),
+                ],
+            ),
+            (
+                "Genel",
+                &[
+                    ("f", "Tam ekran"),
+                    ("i", "Mini oynatıcı"),
+                    ("m", "Sesi kapat / aç"),
+                    ("↑ / ↓", "Sesi %5 artır / azalt"),
+                    ("/", "Arama kutusuna git"),
+                    ("Shift + ?", "Klavye kısayollarını göster"),
+                ],
+            ),
+            ("Altyazılar", &[("c", "Altyazıları aç / kapat")]),
+        ];
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        col.set_margin_top(20);
+        col.set_margin_bottom(20);
+        col.set_margin_start(24);
+        col.set_margin_end(24);
+        let head = gtk::Label::new(Some("Klavye kısayolları"));
+        head.set_xalign(0.0);
+        head.add_css_class("yt-page-title");
+        col.append(&head);
+        // One grid for every group, so the keys stand in one column.
+        let grid = gtk::Grid::new();
+        grid.set_column_spacing(48);
+        grid.set_row_spacing(8);
+        let mut row = 0;
+        for (name, keys) in GROUPS {
+            let h = gtk::Label::new(Some(name));
+            h.set_xalign(0.0);
+            h.set_margin_top(14);
+            h.add_css_class("heading");
+            grid.attach(&h, 0, row, 2, 1);
+            row += 1;
+            for (k, d) in keys.iter() {
+                let kl = gtk::Label::new(Some(k));
+                kl.set_xalign(0.0);
+                kl.add_css_class("yt-kbd");
+                let dl = gtk::Label::new(Some(d));
+                dl.set_xalign(0.0);
+                grid.attach(&dl, 0, row, 1, 1);
+                grid.attach(&kl, 1, row, 1, 1);
+                row += 1;
+            }
+        }
+        col.append(&grid);
+        let pop = gtk::Popover::new();
+        pop.set_child(Some(&col));
+        pop.set_has_arrow(false);
+        pop.set_parent(&self.ui.stack);
+        let w = self.ui.stack.width();
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(w / 2, 40, 1, 1)));
+        pop.set_position(gtk::PositionType::Bottom);
+        back_closes(&pop);
+        pop.connect_closed(|p| p.unparent());
+        pop.popup();
+        log_line(json!({"event": "shortcuts-help"}));
+    }
+
+    fn minimize_web(self: &P) -> bool {
+        // youtube.com's miniplayer, the video on its plane too: the holder is moved into the
+        // mini box, and the plane follows it (plane.rs: the size watch is set up again on every
+        // map, and the subsurface is filled and inset rather than given its natural size).
         let (view, id) = match self.web.borrow().as_ref() {
-            Some(ws) if ws.ready && ws.error.is_none() => (ws.view.clone(), ws.video_id.clone()),
+            Some(ws) if ws.ready && ws.error.is_none() => {
+                if let Some(osd) = &ws.osd {
+                    osd.set_watch(false);
+                }
+                (ws.view.clone(), ws.video_id.clone())
+            }
             _ => return false,
         };
+        // As for full screen: off its subsurface until the new size has settled.
+        if plane::enabled() {
+            plane::suspend(400);
+        }
         detach_view(&view);
         self.ui.mini_box.append(&plane::outer(&view));
         self.set_mini_title(&id);
@@ -5897,16 +7448,22 @@ impl Player {
 
     /// Mini oynatıcıyı tam görünüme geri al (aynı web süreci, oynatma kesilmez).
     fn expand_web(self: &P) {
-        let Some(view) = self.web.borrow().as_ref().map(|w| w.view.clone()) else {
+        let Some((view, osd)) = self.web.borrow().as_ref().map(|w| (w.view.clone(), w.osd.clone())) else {
             self.ui.mini.set_visible(false);
             return;
         };
+        if plane::enabled() {
+            plane::suspend(400);
+        }
         detach_view(&view);
         self.ui.web_box.append(&plane::outer(&view));
         self.ui.mini.set_visible(false);
         self.ui.window.set_title(Some("YouTube — YuTube"));
         self.ui.stack.set_visible_child_name("web");
         self.ui.home.set_visible(true);
+        if let Some(osd) = osd {
+            osd.set_watch(true);
+        }
         view.grab_focus();
         log_line(json!({"event": "mini", "on": false}));
     }
@@ -6025,6 +7582,11 @@ impl Player {
             }
             q.remove(0)
         };
+        if self.web.borrow().as_ref().is_some_and(|ws| ws.native_watch) {
+            self.open_web(w, "auto-next");
+            self.refresh_queue();
+            return;
+        }
         let view = {
             let mut b = self.web.borrow_mut();
             let Some(ws) = b.as_mut() else { return };
@@ -6036,7 +7598,7 @@ impl Player {
         };
         // Kimlik youtube.rs'de [A-Za-z0-9_-]{11} olarak doğrulandı.
         let js = format!(
-            "player.loadVideoById({{videoId:'{}',startSeconds:{}}}); true",
+            "++captionRequest;captionsOn=false;captionsPending=false;player.loadVideoById({{videoId:'{}',startSeconds:{}}}); true",
             w.video_id,
             w.start_s.unwrap_or(0)
         );
@@ -6061,6 +7623,7 @@ impl Player {
         let Some(ws) = self.web.borrow_mut().take() else {
             return;
         };
+        self.leave_web_fullscreen(&ws.view, ws.native_watch);
         ws.view.terminate_web_process();
         detach_view(&ws.view);
         self.ui.mini.set_visible(false);
@@ -6074,6 +7637,9 @@ impl Player {
     fn web_error(&self, msg: &str, code: Option<i64>) {
         if let Some(ws) = self.web.borrow_mut().as_mut() {
             ws.error = Some(code.unwrap_or(-1));
+            if let Some(osd) = &ws.osd {
+                osd.set_ready(false);
+            }
         }
         self.ui.web_status.add_css_class("error");
         self.ui.web_status.set_label(msg);
@@ -6085,6 +7651,34 @@ impl Player {
             return;
         };
         let ev = v["ev"].as_str().unwrap_or("").to_string();
+        if ev == "watch-fullscreen" {
+            let view = self.web.borrow().as_ref()
+                .filter(|ws| ws.native_watch && ws.ready)
+                .map(|ws| ws.view.clone());
+            if let Some(view) = view {
+                self.toggle_web_fullscreen(&view);
+            }
+            return;
+        }
+        if ev == "watch-route" {
+            let Some((view, url, video_id)) = self.web.borrow().as_ref()
+                .filter(|w| w.native_watch)
+                .map(|w| (w.view.clone(), w.url.clone(), w.video_id.clone()))
+            else {
+                return;
+            };
+            let uri = view.uri().unwrap_or_default();
+            if uri.starts_with("https://www.youtube.com/watch?") {
+                if let Ok(w) = youtube::parse(&uri) {
+                    if w.video_id != video_id && Some(w.video_id.as_str()) == v["id"].as_str() {
+                        self.open_web(w, "native-next");
+                    }
+                }
+            } else if uri.starts_with("https://www.youtube.com/") {
+                view.load_uri(&url);
+            }
+            return;
+        }
         if ev == "vbox" {
             if let (Some(w), Some(h), Some(f)) = (v["w"].as_i64(), v["h"].as_i64(), vbox_file()) {
                 if (16..=8192).contains(&w) && (16..=8192).contains(&h) {
@@ -6097,6 +7691,10 @@ impl Player {
             }
             return;
         }
+        if ev == "osd" {
+            log_line(json!({"event": "osd", "shown": v["shown"], "bar": v["bar"]}));
+            return;
+        }
         if ev == "vrect" {
             let r: Vec<f64> = v["r"]
                 .as_str()
@@ -6105,6 +7703,9 @@ impl Player {
                 .filter_map(|x| x.parse().ok())
                 .collect();
             if r.len() == 4 {
+                if let Some(bar_width) = v["barWidth"].as_f64() {
+                    log_line(json!({"event":"native-player-layout","rect":r,"bar_width":bar_width}));
+                }
                 let zoom = self
                     .web
                     .borrow()
@@ -6133,10 +7734,16 @@ impl Player {
             match ev.as_str() {
                 "ready" => {
                     ws.ready = true;
+                    if let Some(osd) = &ws.osd {
+                        osd.set_ready(ws.error.is_none());
+                    }
                     status =
                         Some("Hazır — oynatmak için oynatıcıdaki ▶ düğmesine basın".to_string());
                 }
                 "state" | "tick" => {
+                    if let Some(osd) = &ws.osd {
+                        osd.update(&v);
+                    }
                     if let Some(s) = state {
                         let changed = s != ws.state;
                         ws.state = s;
@@ -6162,7 +7769,9 @@ impl Player {
         }
         if ev != "tick" || state == Some(1) {
             log_line(
-                json!({"event": "web-player", "ev": ev, "state": state, "t": t, "code": v["code"].as_i64()}),
+                json!({"event": "web-player", "ev": ev, "state": state, "t": t, "code": v["code"].as_i64(),
+                    "muted": v["muted"], "duration": v["duration"], "volume": v["volume"],
+                    "rate": v["rate"], "rates": v["rates"], "cc": v["cc"]}),
             );
         }
         let ended = matches!(ev.as_str(), "state" | "tick") && state == Some(0);
@@ -6193,6 +7802,19 @@ impl Player {
                 &web_error_text(v["code"].as_i64().unwrap_or(-1)),
                 v["code"].as_i64(),
             ),
+            "cc" => {
+                log_line(json!({"event": "web-cc", "on": v["on"].as_bool(), "lang": v["lang"].as_str(), "tracks": v["tracks"].as_u64()}));
+                self.ui.web_status.set_label(&match (v["on"].as_bool(), v["lang"].as_str()) {
+                    (Some(true), Some(l)) => format!("Altyazılar açık ({l})"),
+                    (Some(false), _) => "Altyazılar kapalı".to_string(),
+                    _ => "Bu videoda altyazı yok".to_string(),
+                });
+            }
+            "rate" => {
+                if let Some(r) = v["rate"].as_f64() {
+                    self.ui.web_status.set_label(&format!("Oynatma hızı: {r}x"));
+                }
+            }
             "api-load-error" => self.web_error(
                 "⚠ YouTube oynatıcı arabirimi yüklenemedi (ağ?). Tarayıcıda açabilirsiniz.",
                 None,
@@ -6354,6 +7976,189 @@ fn focus_in_other_web(p: &P) -> bool {
     }
 }
 
+/// Material Design icons (Apache License 2.0), 24×24 path data. Drawn by GSK itself: the
+/// runtime's gdk-pixbuf has no SVG loader registered, so themed SVG icons do not load.
+mod ico {
+    pub const MENU: &str = "M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z";
+    pub const SEARCH: &str = "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+    pub const HOME: &str = "M12 5.69l5 4.5V18h-2v-6H9v6H7v-7.81l5-4.5M12 3L2 12h3v8h6v-6h2v6h6v-8h3L12 3z";
+    pub const SUBS: &str = "M20 8H4V6h16v2zm-2-6H6v2h12V2zm4 10v8c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2v-8c0-1.1.9-2 2-2h16c1.1 0 2 .9 2 2zm-2 0H4v8h16v-8zm-10 7l6-3-6-3v6z";
+    pub const YOU: &str = "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM7.07 18.28c.43-.9 3.05-1.78 4.93-1.78s4.51.88 4.93 1.78C15.57 19.36 13.86 20 12 20s-3.57-.64-4.93-1.72zm11.29-1.45c-1.43-1.74-4.9-2.33-6.36-2.33s-4.93.59-6.36 2.33C4.62 15.49 4 13.82 4 12c0-4.41 3.59-8 8-8s8 3.59 8 8c0 1.82-.62 3.49-1.64 4.83zM12 6c-1.94 0-3.5 1.56-3.5 3.5S10.06 13 12 13s3.5-1.56 3.5-3.5S13.94 6 12 6zm0 5c-.83 0-1.5-.67-1.5-1.5S11.17 8 12 8s1.5.67 1.5 1.5S12.83 11 12 11z";
+    pub const HISTORY: &str = "M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z";
+    pub const PLAYLISTS: &str = "M3 10h11v2H3zm0-4h11v2H3zm0 8h7v2H3zm13-1v8l6-4z";
+    pub const CLOCK: &str = "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z";
+    pub const LIKE: &str = "M9 21h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.58 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2zM9 9l4.34-4.34L12 10h9v2l-3 7H9V9zM1 9h4v12H1z";
+    pub const DISLIKE: &str = "M15 3H6c-.83 0-1.54.5-1.84 1.22l-3.02 7.05c-.09.23-.14.47-.14.73v2c0 1.1.9 2 2 2h6.31l-.95 4.57-.03.32c0 .41.17.79.44 1.06L9.83 23l6.59-6.59c.36-.36.58-.86.58-1.41V5c0-1.1-.9-2-2-2zm0 12l-4.34 4.34L12 14H3v-2l3-7h9v10zm4-12h4v12h-4z";
+    pub const CHANNELS: &str = "M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z";
+    pub const BOOKMARK: &str = "M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2zm0 15l-5-2.18L7 18V5h10v13z";
+    pub const LOCAL: &str = "M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12zM12 5.5v9l6-4.5z";
+    pub const MORE: &str = "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z";
+    pub const MORE_H: &str = "M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z";
+    pub const SHARE: &str = "M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z";
+    pub const QUEUE: &str = "M14 10H3v2h11v-2zm0-4H3v2h11V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM3 16h7v-2H3v2z";
+    // Material Design icons (Apache 2.0): music_note, sensors, videogame_asset.
+    pub const MUSIC: &str = "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+    pub const LIVE: &str = "M7.76 16.24C6.67 15.16 6 13.66 6 12s.67-3.16 1.76-4.24l1.42 1.42C8.45 9.9 8 10.9 8 12c0 1.1.45 2.1 1.17 2.83l-1.41 1.41zm8.48 0C17.33 15.16 18 13.66 18 12s-.67-3.16-1.76-4.24l-1.42 1.42C15.55 9.9 16 10.9 16 12c0 1.1-.45 2.1-1.17 2.83l1.41 1.41zM12 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm8 2c0 2.21-.9 4.21-2.35 5.65l1.42 1.42C20.88 17.26 22 14.76 22 12s-1.12-5.26-2.93-7.07l-1.42 1.42C19.1 7.79 20 9.79 20 12zM6.35 6.35L4.93 4.93C3.12 6.74 2 9.24 2 12s1.12 5.26 2.93 7.07l1.42-1.42C4.9 16.21 4 14.21 4 12s.9-4.21 2.35-5.65z";
+    pub const GAMING: &str = "M21 6H3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 10H3V8h18v8zM6 15h2v-2h2v-2H8V9H6v2H4v2h2v2zm8.5-1a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zm4-3a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z";
+    pub const CHEVRON: &str = "M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z";
+    pub const ACCOUNT: &str = "M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z";
+}
+
+thread_local! {
+    static ICONS: RefCell<std::collections::HashMap<&'static str, Option<gdk::Texture>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// One icon as an image of `size` logical pixels, light on YouTube's dark page. The path is
+/// drawn once (at 4× for any output scale) and the texture shared.
+fn icon(path: &'static str, size: i32) -> gtk::Image {
+    let tex = ICONS.with(|m| {
+        m.borrow_mut()
+            .entry(path)
+            .or_insert_with(|| {
+                let p = gtk::gsk::Path::parse(path).ok()?;
+                let snap = gtk::Snapshot::new();
+                snap.scale(4.0, 4.0);
+                snap.append_fill(
+                    &p,
+                    gtk::gsk::FillRule::Winding,
+                    &gdk::RGBA::new(0.945, 0.945, 0.945, 1.0),
+                );
+                let node = snap.to_node()?;
+                let r = gtk::gsk::CairoRenderer::new();
+                r.realize(None::<&gdk::Surface>).ok()?;
+                let t = r.render_texture(
+                    &node,
+                    Some(&gtk::graphene::Rect::new(0.0, 0.0, 96.0, 96.0)),
+                );
+                r.unrealize();
+                Some(t)
+            })
+            .clone()
+    });
+    let img = gtk::Image::new();
+    img.set_pixel_size(size);
+    img.add_css_class("yt-icon");
+    if let Some(t) = tex {
+        img.set_paintable(Some(&t));
+    }
+    img
+}
+
+/// A flat button with one of the icons.
+fn icon_button(path: &'static str, size: i32, tip: &str) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.set_child(Some(&icon(path, size)));
+    b.set_tooltip_text(Some(tip));
+    b.add_css_class("flat");
+    b.add_css_class("yt-icon-btn");
+    b
+}
+
+/// A loaded image into a picture (as it is) or an image (at its pixel size).
+fn set_texture(w: &gtk::Widget, t: &gdk::Texture) {
+    if let Some(p) = w.downcast_ref::<gtk::Picture>() {
+        p.set_paintable(Some(t));
+    } else if let Some(i) = w.downcast_ref::<gtk::Image>() {
+        i.set_paintable(Some(t));
+    }
+}
+
+/// youtube.com's watch page sidebar width for a window (kevlar.js `NAP`, with the values its
+/// ytcfg sends today: kevlar_watch_two_column_width_threshold 1000, kevlar_watch_secondary_width
+/// 402, kevlar_watch_sidebar_width_percentage 0.275, kevlar_watch_page_horizontal_margin 16,
+/// kevlar_watch_page_columns_top_padding 12, kevlar_watch_flexy_metadata_height 48,
+/// kevlar_watch_sidebar_min_width 320, kevlar_watch_secondary_max_width 700,
+/// web_watch_secondary_max_width_percent 0.35). The rest of the width is the player's column.
+fn watch_sidebar_width(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let (w, h) = (f64::from(w), f64::from(h));
+    if w < 1000.0 {
+        return 402;
+    }
+    let b = w * 0.275;
+    let f = b + (w - (b + 3.0 * 16.0 + (h - (56.0 + 12.0 + 48.0)) / 0.5625)).max(0.0);
+    f.max(320.0).min(700.0).min(w * 0.35).round() as i32
+}
+
+/// A card's statistics as youtube.com writes them next to the channel: "▷ 287 B" for the
+/// views (the word dropped, the count as sent) and the age, apart. Only what was sent.
+fn stats_text(views: Option<&str>, age: Option<&str>) -> String {
+    let views = views.map(|v| {
+        [" görüntüleme", " görüntülenme", " views"]
+            .iter()
+            .find_map(|s| v.strip_suffix(s))
+            .map_or_else(|| v.to_string(), |n| format!("▷ {n}"))
+    });
+    [views.as_deref(), age]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The line under a card's title: the channel, then its statistics.
+fn meta_line(channel: &str, stats: &str) -> String {
+    [channel, stats]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("   ")
+}
+
+/// The nearest widget above `w` with the CSS class.
+fn class_ancestor(w: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    let mut p = w.parent();
+    while let Some(x) = p {
+        if x.has_css_class(class) {
+            return Some(x);
+        }
+        p = x.parent();
+    }
+    None
+}
+
+/// The first widget under `w` (itself included) with the style class `class`.
+fn find_class(w: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    if w.has_css_class(class) {
+        return Some(w.clone());
+    }
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if let Some(f) = find_class(&x, class) {
+            return Some(f);
+        }
+        c = x.next_sibling();
+    }
+    None
+}
+
+/// A menu (popover) is a surface of its own: the window's keys do not see what is pressed in
+/// it. The remote's Back closes it, as Esc does, and presses nothing.
+fn back_closes(pop: &gtk::Popover) {
+    let keys = gtk::EventControllerKey::new();
+    let p = pop.downgrade();
+    keys.connect_key_pressed(move |_, key, code, _| {
+        let back = key == gdk::Key::Back || code == 166 || code == 182 || key == gdk::Key::Escape;
+        match p.upgrade() {
+            Some(p) if back => {
+                p.popdown();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    pop.add_controller(keys);
+}
+
+/// The button a grid card opens with (watch, open, next page): never its queue button.
+fn card_button(card: &gtk::Widget) -> Option<gtk::Button> {
+    find_class(card, "yt-card").and_then(|w| w.downcast::<gtk::Button>().ok())
+}
+
 /// Tanılama: odaktaki öğenin görünen metni (düğme etiketi ya da içindeki ilk etiket).
 fn widget_text(w: &gtk::Widget) -> Option<String> {
     if let Some(b) = w.downcast_ref::<gtk::Button>() {
@@ -6398,7 +8203,7 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
     let web = p.web.borrow().as_ref().map(|w| w.view.clone());
     let js = |v: &webkit::WebView, js: &str| {
         v.evaluate_javascript(
-            &format!("try{{if(player){{{js}}}}}catch(e){{}}"),
+            &format!("try{{const player=document.getElementById('movie_player')||window.player;if(player){{{js}}}}}catch(e){{}}"),
             None,
             None,
             gio::Cancellable::NONE,
@@ -6411,9 +8216,11 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
     let tv = std::env::var_os("YUTUBE_TV").is_some();
     let in_text = gtk::prelude::GtkWindowExt::focus(&p.ui.window)
         .map(|f| {
-            f.type_().is_a(gtk::Text::static_type())
+            (f.type_().is_a(gtk::Text::static_type())
                 || f.ancestor(gtk::Entry::static_type()).is_some()
-                || f.type_().is_a(gtk::TextView::static_type())
+                || f.type_().is_a(gtk::TextView::static_type()))
+                // The player's own view keeps a GtkTextView inside: not a text field.
+                && f.ancestor(webkit::WebView::static_type()).is_none()
         })
         .unwrap_or(false);
     let back =
@@ -6470,6 +8277,15 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
     }
     if back {
         log_line(json!({"event": "remote", "key": "back"}));
+        // An open menu (account, a card's ⋮, Save) closes first; Back never leaves the
+        // application, nor presses anything, while one is up.
+        if let Some(pop) = gtk::prelude::GtkWindowExt::focus(&p.ui.window)
+            .and_then(|f| f.ancestor(gtk::Popover::static_type()))
+            .and_then(|w| w.downcast::<gtk::Popover>().ok())
+        {
+            pop.popdown();
+            return glib::Propagation::Stop;
+        }
         if p.web_fs.borrow().is_some() {
             if let Some(v) = web {
                 v.evaluate_javascript(
@@ -6481,7 +8297,14 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
                 );
                 p.web_fullscreen(&v, false);
             }
-        } else if web.is_some() || p.ui.stack.visible_child_name().as_deref() != Some("empty") {
+        } else if p.ui.stack.visible_child_name().as_deref() != Some("empty") {
+            // As leaving youtube.com's watch page: the video goes on in the miniplayer (when it
+            // cannot, the page ends it).
+            if !p.minimize_web() {
+                p.go_home();
+            }
+        } else if web.is_some() {
+            // The miniplayer up over the browsing page: Back closes it.
             p.go_home();
         } else {
             handback();
@@ -6494,6 +8317,11 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
     }
     if ok {
         let focus = gtk::prelude::GtkWindowExt::focus(&p.ui.window);
+        if focus.as_ref().is_some_and(|f| f.is::<webkit::WebView>())
+            && p.web.borrow().as_ref().is_some_and(|ws| ws.native_watch)
+        {
+            return glib::Propagation::Proceed;
+        }
         log_line(json!({"event": "remote", "key": "ok",
             "focus": focus.as_ref().map(|f| f.type_().name().to_string())}));
         match (focus, &web) {
@@ -6528,7 +8356,7 @@ fn remote_key(p: &P, key: gdk::Key, code: u32) -> glib::Propagation {
     glib::Propagation::Proceed
 }
 
-fn handle_key(p: &P, key: gdk::Key) -> glib::Propagation {
+fn handle_key(p: &P, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
     use gdk::Key;
     let focus = gtk::prelude::GtkWindowExt::focus(&p.ui.window);
     let is = |t: glib::Type| {
@@ -6537,15 +8365,131 @@ fn handle_key(p: &P, key: gdk::Key) -> glib::Propagation {
             .map(|f| f.type_().is_a(t) || f.ancestor(t).is_some())
             .unwrap_or(false)
     };
-    let in_text = is(gtk::Text::static_type())
+    // WebKitWebView keeps a GtkTextView of its own inside (measured: the player's view focused
+    // in the miniplayer reports it): that is the player, not a text field.
+    let in_text = (is(gtk::Text::static_type())
         || is(gtk::Entry::static_type())
-        || is(gtk::TextView::static_type());
-    let on_button = is(gtk::Button::static_type()) || is(gtk::ListBoxRow::static_type());
+        || is(gtk::TextView::static_type()))
+        && !is(webkit::WebView::static_type());
+    let on_button = is(gtk::Button::static_type()) || is(gtk::MenuButton::static_type())
+        || is(gtk::ListBoxRow::static_type());
     let on_scale = is(gtk::Scale::static_type());
     if in_text || focus_in_other_web(p) {
         return glib::Propagation::Proceed;
     }
+    if is(webkit::WebView::static_type())
+        && p.web.borrow().as_ref().is_some_and(|ws| ws.native_watch)
+        && matches!(key, Key::space | Key::k | Key::K | Key::j | Key::J | Key::l | Key::L
+            | Key::m | Key::M | Key::c | Key::C | Key::Left | Key::Right
+            | Key::Up | Key::Down | Key::Home | Key::End | Key::less | Key::greater
+            | Key::comma | Key::period | Key::_0 | Key::_1 | Key::_2 | Key::_3 | Key::_4
+            | Key::_5 | Key::_6 | Key::_7 | Key::_8 | Key::_9)
+    {
+        return glib::Propagation::Proceed;
+    }
     let has_video = p.pipeline().is_some();
+    // youtube.com's keyboard shortcuts (support.google.com/youtube/answer/7631406) beyond the
+    // embedded player's own set, through the IFrame API's documented functions.
+    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+    let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    match key {
+        // "/": the search box; "?" (Shift+/): the list of shortcuts.
+        Key::slash => {
+            p.ui.search_entry.grab_focus();
+            return glib::Propagation::Stop;
+        }
+        Key::question => {
+            p.shortcuts_help();
+            return glib::Propagation::Stop;
+        }
+        _ => {}
+    }
+    let web_view = p.web.borrow().as_ref().map(|w| w.view.clone());
+    if let Some(view) = &web_view {
+        let digit = match key {
+            Key::_0 | Key::KP_0 => Some(0),
+            Key::_1 | Key::KP_1 => Some(1),
+            Key::_2 | Key::KP_2 => Some(2),
+            Key::_3 | Key::KP_3 => Some(3),
+            Key::_4 | Key::KP_4 => Some(4),
+            Key::_5 | Key::KP_5 => Some(5),
+            Key::_6 | Key::KP_6 => Some(6),
+            Key::_7 | Key::KP_7 => Some(7),
+            Key::_8 | Key::KP_8 => Some(8),
+            Key::_9 | Key::KP_9 => Some(9),
+            _ => None,
+        };
+        let chapters = || {
+            p.chapters
+                .borrow()
+                .iter()
+                .map(|ms| format!("{}", *ms as f64 / 1000.0))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let js: Option<String> = match key {
+            _ if digit.is_some() => Some(format!(
+                "player.seekTo(player.getDuration()*{}/10,true);",
+                digit.unwrap_or(0)
+            )),
+            Key::End => Some("player.seekTo(Math.max(0,player.getDuration()-1),true);".into()),
+            // Chapters (as the help page words it): the next one's start, the previous one's start.
+            Key::Right if ctrl => Some(format!(
+                "var c=[{}],t=player.getCurrentTime();for(var i=0;i<c.length;i++)if(c[i]>t+0.5){{player.seekTo(c[i],true);break;}}",
+                chapters()
+            )),
+            Key::Left if ctrl => Some(format!(
+                "var c=[{}],t=player.getCurrentTime(),k=-1;for(var i=0;i<c.length;i++)if(c[i]<=t+0.5)k=i;if(k>0)player.seekTo(c[k-1],true);else if(k==0)player.seekTo(c[0],true);",
+                chapters()
+            )),
+            // Rates: the neighbour in the player's own list (getAvailablePlaybackRates).
+            Key::greater => Some(
+                "var r=player.getAvailablePlaybackRates(),i=r.indexOf(player.getPlaybackRate());if(i>=0&&i<r.length-1)player.setPlaybackRate(r[i+1]);".into(),
+            ),
+            Key::less => Some(
+                "var r=player.getAvailablePlaybackRates(),i=r.indexOf(player.getPlaybackRate());if(i>0)player.setPlaybackRate(r[i-1]);".into(),
+            ),
+            // One frame while paused. The IFrame API does not tell the frame rate: 1/30 s.
+            Key::period => Some(
+                "if(player.getPlayerState()==2)player.seekTo(player.getCurrentTime()+1/30,true);".into(),
+            ),
+            Key::comma => Some(
+                "if(player.getPlayerState()==2)player.seekTo(Math.max(0,player.getCurrentTime()-1/30),true);".into(),
+            ),
+            Key::c | Key::C if !shift => Some("toggleCaptions();".into()),
+            Key::AudioStop => Some("player.stopVideo();".into()),
+            _ => None,
+        };
+        if let Some(js) = js {
+            view.evaluate_javascript(
+                &format!("try{{const player=document.getElementById('movie_player')||window.player;if(player){{{js}}}}}catch(e){{}}"),
+                None,
+                None,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+            log_line(json!({"event": "web-key", "key": key.name().map(|n| n.to_string())}));
+            return glib::Propagation::Stop;
+        }
+        match key {
+            // Shift+N / the next-track key: the queue's next, else YouTube's first suggestion.
+            Key::N if shift => return p.web_next("key-next"),
+            Key::AudioNext => return p.web_next("key-media-next"),
+            // Shift+P / the previous-track key: the video watched before this one.
+            Key::P if shift => return p.web_prev(),
+            Key::AudioPrev => return p.web_prev(),
+            // i: the miniplayer.
+            Key::i | Key::I => {
+                if p.ui.mini.is_visible() {
+                    p.expand_web();
+                } else {
+                    p.minimize_web();
+                }
+                return glib::Propagation::Stop;
+            }
+            _ => {}
+        }
+    }
     // YouTube oynatıcısı açıkken video tuşları oynatıcının resmî API'siyle uygulanır (iframe odağı
     // gerekmez). f/Esc aşağıda (tam ekran).
     let web_view = p.web.borrow().as_ref().map(|w| w.view.clone());
@@ -6570,7 +8514,7 @@ fn handle_key(p: &P, key: gdk::Key) -> glib::Propagation {
         };
         if let Some(js) = js {
             view.evaluate_javascript(
-                &format!("try{{if(player){{{js}}}}}catch(e){{}}"),
+                &format!("try{{const player=document.getElementById('movie_player')||window.player;if(player){{{js}}}}}catch(e){{}}"),
                 None,
                 None,
                 gio::Cancellable::NONE,
@@ -6602,21 +8546,9 @@ fn handle_key(p: &P, key: gdk::Key) -> glib::Propagation {
         // f yalnız video oynarken tam ekranı açar/kapatır; oynatma yoksa işlevsizdir.
         // YouTube oynatıcısında: görünüm pencerenin tek içeriği olur (tam ekrandaysa çıkılır).
         Key::f | Key::F if p.web.borrow().is_some() => {
-            let (view, playing) = match p.web.borrow().as_ref() {
-                Some(w) => (w.view.clone(), w.state == 1),
-                None => return glib::Propagation::Stop,
-            };
-            if p.web_fs.borrow().is_some() {
-                view.evaluate_javascript(
-                    "document.fullscreenElement&&document.exitFullscreen()",
-                    None,
-                    None,
-                    gio::Cancellable::NONE,
-                    |_| {},
-                );
-                p.web_fullscreen(&view, false);
-            } else if playing {
-                p.web_fullscreen(&view, true);
+            let view = p.web.borrow().as_ref().map(|w| w.view.clone());
+            if let Some(view) = view {
+                p.toggle_web_fullscreen(&view);
             }
         }
         Key::f | Key::F => {
@@ -6670,8 +8602,8 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         .icon_name("document-open-symbolic")
         .tooltip_text("Dosya aç")
         .build();
-    header.pack_start(&home);
-    header.pack_start(&open_btn);
+    // Local files are in the menu's "Yerel videolar" page ("Dosya aç…"), not on the bar.
+    let _ = &open_btn;
     let fs_btn = gtk::Button::builder()
         .icon_name("view-fullscreen-symbolic")
         .tooltip_text("Tam ekran (F)")
@@ -6681,6 +8613,14 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     // çubuğunu gizler; arama ve hesap çubuğu bu yüzden içeriğin üstüne konur.
     let tv = std::env::var_os("YUTUBE_TV").is_some();
     if tv {
+        // The remote has no pointer: the focus ring is how it is seen. GTK hides it when a
+        // pointer event comes (the compositor's idle cursor under changing content).
+        window.set_focus_visible(true);
+        window.connect_focus_visible_notify(|w| {
+            if !w.gets_focus_visible() {
+                w.set_focus_visible(true);
+            }
+        });
         header.set_show_title_buttons(false);
         fs_btn.set_visible(false);
     } else {
@@ -6786,12 +8726,16 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     search_entry.set_max_width_chars(60);
     search_entry.set_hexpand(false);
     search_row.set_halign(gtk::Align::Center);
-    search_btn.set_label("");
-    search_btn.set_icon_name("system-search-symbolic");
+    search_btn.set_child(Some(&icon(ico::SEARCH, 24)));
+    search_btn.remove_css_class("suggested-action");
+    search_btn.add_css_class("yt-search-btn");
+    search_entry.add_css_class("yt-search-entry");
+    search_live.add_css_class("yt-live-toggle");
     search_btn.set_tooltip_text(Some("Ara"));
     search_live.set_tooltip_text(Some("Yalnız şu an canlı yayınlar"));
     let search_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     search_box.add_css_class("linked");
+    search_box.add_css_class("yt-search");
     search_box.append(&search_entry);
     search_box.append(&search_btn);
     search_row.append(&search_box);
@@ -6802,11 +8746,28 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     logo.set_markup(
         "<span foreground='#ff0033' weight='heavy'>▶</span> <span weight='heavy'>YuTube</span>",
     );
+    logo.add_css_class("yt-logo");
     logo.set_margin_start(6);
     logo.set_margin_end(12);
-    header.pack_start(&logo);
-    let top_signin = gtk::Button::with_label("Oturum aç");
-    top_signin.add_css_class("suggested-action");
+    // YouTube's bar: the menu button and the brand on the left (the side menu between its
+    // icon column and its full width), the search in the middle, the account on the right.
+    let menu_btn = icon_button(ico::MENU, 24, "Menü");
+    header.pack_start(&menu_btn);
+    // The brand is the way home, as on youtube.com (the separate home button stays unpacked).
+    let logo_btn = gtk::Button::new();
+    logo_btn.set_child(Some(&logo));
+    logo_btn.add_css_class("flat");
+    logo_btn.add_css_class("yt-logo-btn");
+    logo_btn.set_tooltip_text(Some("YuTube Ana Sayfa"));
+    header.pack_start(&logo_btn);
+    let top_signin = gtk::Button::new();
+    {
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        b.append(&icon(ico::YOU, 24));
+        b.append(&gtk::Label::new(Some("Oturum aç")));
+        top_signin.set_child(Some(&b));
+    }
+    top_signin.add_css_class("yt-signin");
     let acct_pop_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     acct_pop_box.set_margin_start(12);
     acct_pop_box.set_margin_end(12);
@@ -6830,9 +8791,24 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     acct_pop_box.append(&top_perms);
     acct_pop_box.append(&top_logout);
     let acct_pop = gtk::Popover::new();
+    back_closes(&acct_pop);
+    acct_pop.set_halign(gtk::Align::End);
+    acct_pop.set_has_arrow(false);
+    acct_pop.add_css_class("yt-menu");
     acct_pop.set_child(Some(&acct_pop_box));
     let top_acct = gtk::MenuButton::new();
-    top_acct.set_icon_name("avatar-default-symbolic");
+    // The account's picture once its menu names it; the generic figure until then.
+    let top_avatar = gtk::Image::new();
+    top_avatar.set_pixel_size(32);
+    top_avatar.set_overflow(gtk::Overflow::Hidden);
+    top_avatar.add_css_class("yt-avatar");
+    let top_acct_face = gtk::Overlay::new();
+    let top_acct_icon = icon(ico::ACCOUNT, 32);
+    top_acct_face.set_child(Some(&top_acct_icon));
+    top_acct_face.add_overlay(&top_avatar);
+    top_acct.set_child(Some(&top_acct_face));
+    top_acct.add_css_class("flat");
+    top_acct.add_css_class("circular");
     top_acct.set_tooltip_text(Some("Hesap"));
     top_acct.set_popover(Some(&acct_pop));
     top_acct.set_visible(false);
@@ -6848,7 +8824,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     search_grid.set_min_children_per_line(1);
     search_grid.set_max_children_per_line(6);
     search_grid.set_column_spacing(16);
-    search_grid.set_row_spacing(20);
+    search_grid.set_row_spacing(40);
     search_grid.set_valign(gtk::Align::Start);
     search_grid.set_visible(false);
     // OK/Enter on a card (the arrows focus the FlowBoxChild) does what a
@@ -6857,11 +8833,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     // button itself; the grid is not activated by a single click as well.
     search_grid.set_activate_on_single_click(false);
     search_grid.connect_child_activated(|_, child| {
-        if let Some(b) = child
-            .child()
-            .and_then(|card| card.first_child())
-            .and_then(|w| w.downcast::<gtk::Button>().ok())
-        {
+        if let Some(b) = child.child().as_ref().and_then(card_button) {
             b.emit_clicked();
         }
     });
@@ -7161,36 +9133,58 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     let nav = gtk::ListBox::new();
     nav.add_css_class("navigation-sidebar");
     nav.set_selection_mode(gtk::SelectionMode::Single);
-    for (key, label) in [
-        ("home", "Ana sayfa"),
-        ("subs", "Abonelikler"),
-        ("history", "Geçmiş"),
-        ("lists", "Oynatma listeleri"),
-        ("watch_later", "Daha sonra izle"),
-        ("liked", "Beğenilen videolar"),
-        ("channels", "Kanallar"),
-        ("follows", "Takip Ettiklerim"),
-        ("tools", "Yerel videolar"),
+    for (key, label, icon_path) in [
+        ("home", "Ana Sayfa", ico::HOME),
+        ("subs", "Abonelikler", ico::SUBS),
+        ("history", "Geçmiş", ico::HISTORY),
+        ("lists", "Oynatma listeleri", ico::PLAYLISTS),
+        ("watch_later", "Daha sonra izle", ico::CLOCK),
+        ("liked", "Beğendiğim videolar", ico::LIKE),
+        ("channels", "Kanallar", ico::CHANNELS),
+        ("follows", "Takip Ettiklerim", ico::BOOKMARK),
+        ("tools", "Yerel videolar", ico::LOCAL),
     ] {
+        // An icon with its word: under it in the icon column, beside it at full width
+        // (Player::nav_set_compact turns the same row).
+        let item = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        item.append(&icon(icon_path, 24));
+        // "Oynatma listeleri" is "Siz" in the icon column, as on youtube.com.
+        if key == "lists" {
+            let you = icon(ico::YOU, 24);
+            you.set_visible(false);
+            item.append(&you);
+        }
         let l = gtk::Label::new(Some(label));
         l.set_xalign(0.0);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        item.append(&l);
         let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&l));
+        row.set_child(Some(&item));
         row.set_widget_name(key);
         nav.append(&row);
     }
     // Section headings are the list's headers, not rows: the arrows move
-    // from item to item and never stop on a heading.
-    nav.set_header_func(|row, _| {
-        let heading = match row.widget_name().as_str() {
+    // from item to item and never stop on a heading. A row keeps the heading
+    // it was given; GTK asks again on every change of the list and no new
+    // widget is made for it.
+    nav.set_header_func(|row, before| {
+        let name = row.widget_name();
+        let after_exp = before.is_some_and(|b| b.widget_name().starts_with("exp:"));
+        let heading = match name.as_str() {
             "history" => "Siz",
-            "follows" => "YuTube",
+            "channels" => "YuTube",
+            // youtube.com's section of destination pages.
+            n if n.starts_with("exp:") && !after_exp => "Keşfet",
             _ => return row.set_header(gtk::Widget::NONE),
         };
+        if row.header().is_some() {
+            return;
+        }
         let l = gtk::Label::new(Some(heading));
         l.set_xalign(0.0);
         l.add_css_class("dim-label");
         l.add_css_class("caption-heading");
+        l.add_css_class("yt-nav-heading");
         l.set_margin_top(12);
         l.set_margin_start(12);
         row.set_header(Some(&l));
@@ -7211,7 +9205,6 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     let nav_scroll = gtk::ScrolledWindow::builder()
         .child(&nav_col)
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .min_content_width(240)
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_hexpand(true);
@@ -7222,11 +9215,14 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     search_status.set_margin_end(16);
     let grid_title = gtk::Label::new(None);
     grid_title.set_xalign(0.0);
-    grid_title.add_css_class("title-2");
+    grid_title.add_css_class("yt-page-title");
+    // Empty (the home page, a search), it takes no room: the chips or the cards are the top.
+    grid_title.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
+    grid_title.set_visible(false);
     grid_title.set_margin_start(16);
     let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    grid_box.set_margin_start(16);
-    grid_box.set_margin_end(16);
+    grid_box.set_margin_start(24);
+    grid_box.set_margin_end(24);
     grid_box.set_margin_bottom(16);
     grid_box.append(&search_grid);
     let grid_scroll = gtk::ScrolledWindow::builder()
@@ -7270,58 +9266,102 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     content_stack.add_named(&welcome, Some("welcome"));
     content_stack.set_visible_child_name("tools");
     content_stack.set_vexpand(true);
+    // The home page's chips, from its own answer (Player::render_chips); hidden elsewhere.
+    let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    // youtube.com's chip bar (ytd-feed-filter-chip-bar-renderer): 12 px above the chips, and
+    // the grid 24 px below the bar's 56; the chips start where the cards do.
+    chip_box.set_margin_start(24);
+    chip_box.set_margin_end(24);
+    chip_box.set_margin_top(8);
+    chip_box.set_margin_bottom(28);
+    let chip_scroll = gtk::ScrolledWindow::builder()
+        .child(&chip_box)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    chip_scroll.set_visible(false);
     content.append(&search_status);
     content.append(&grid_title);
+    content.append(&chip_scroll);
     content.append(&content_stack);
     let browse = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     browse.append(&nav_scroll);
-    browse.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     browse.append(&content);
     stack.add_named(&browse, Some("empty"));
     stack.add_named(&video_page, Some("video"));
     // Resmî gömülü oynatıcı sayfası: durum satırı + ayrı "Tarayıcıda aç" + kapat; altında WebView.
+    // İzleme sayfası (youtube.com düzeni): solda video, altında başlık, kanal satırı (resim, ad,
+    // abone sayısı, Abone ol; sağda hap biçimli eylemler) ve açıklama kutusu; sağda ilgili videolar.
     let web_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let web_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    web_bar.set_margin_start(10);
-    web_bar.set_margin_end(10);
-    web_bar.set_margin_top(6);
-    web_bar.set_margin_bottom(6);
     let web_status = gtk::Label::new(None);
-    web_status.set_hexpand(true);
     web_status.set_xalign(0.0);
     web_status.set_wrap(true);
+    web_status.set_visible(false);
+    // Only a problem is shown above the title (the player itself shows its time and state).
+    web_status.connect_label_notify(|l| l.set_visible(l.has_css_class("error")));
     let web_fallback = gtk::Button::with_label("Tarayıcıda aç");
     let web_close = gtk::Button::with_label("Kapat");
-    // Video alanının dışında, üst çubukta: sıradaki öğeyi açık kullanıcı eylemiyle aç.
+    // Sıradaki öğeyi açık kullanıcı eylemiyle aç.
     let web_next = gtk::Button::with_label("Sıradaki");
     web_next.set_visible(false);
     // Kullanıcı açarsa: bitince sıradaki aynı oynatıcıda yüklenir (varsayılan kapalı).
     let web_auto = gtk::CheckButton::with_label("Otomatik sıradaki");
-    web_bar.append(&web_status);
     // Yorumlar (okuma): Google hesabı bağlıyken commentThreads.list.
     let web_comments = gtk::Button::with_label("Yorumlar");
-    web_bar.append(&web_auto);
-    web_bar.append(&web_comments);
-    web_bar.append(&web_next);
-    web_bar.append(&web_fallback);
-    web_bar.append(&web_close);
+    // The page's other actions, in the ⋯ menu as on youtube.com.
+    let web_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for w in [
+        web_comments.upcast_ref::<gtk::Widget>(),
+        web_next.upcast_ref(),
+        web_auto.upcast_ref(),
+        web_fallback.upcast_ref(),
+        web_close.upcast_ref(),
+    ] {
+        w.add_css_class("yt-menu-item");
+        if let Some(b) = w.downcast_ref::<gtk::Button>() {
+            b.add_css_class("flat");
+        }
+        web_menu_box.append(w);
+    }
+    let web_menu_pop = gtk::Popover::new();
+    back_closes(&web_menu_pop);
+    web_menu_pop.set_child(Some(&web_menu_box));
+    web_menu_pop.set_has_arrow(false);
+    web_menu_pop.set_halign(gtk::Align::End);
+    web_menu_pop.add_css_class("yt-menu");
+    let web_menu = gtk::MenuButton::new();
+    web_menu.set_child(Some(&icon(ico::MORE_H, 24)));
+    web_menu.set_popover(Some(&web_menu_pop));
+    web_menu.set_tooltip_text(Some("Diğer işlemler"));
+    web_menu.add_css_class("yt-pill");
+    web_menu.add_css_class("yt-round");
     let web_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     web_box.add_css_class("yutube-video");
-    web_page.append(&web_bar);
-    let watch_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    // Its size is the one asked for below, not the page's: the web view inside would
+    // otherwise stretch it down to the bottom of the window.
+    web_box.set_vexpand(false);
+    web_box.set_valign(gtk::Align::Start);
+    // youtube.com's watch page margins (kevlar_watch_page_horizontal_margin 16,
+    // kevlar_watch_page_columns_top_padding 12): 16 px left, between the columns and right.
+    let watch_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     watch_row.set_vexpand(true);
+    watch_row.set_margin_start(16);
+    watch_row.set_margin_end(16);
+    watch_row.set_margin_top(12);
     let watch_left = gtk::Box::new(gtk::Orientation::Vertical, 0);
     watch_left.set_hexpand(true);
     watch_left.append(&web_box);
-    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    side_box.set_margin_top(8);
-    side_box.set_margin_end(12);
+    let side_w = Rc::new(Cell::new(402));
+    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    side_box.set_margin_bottom(24);
     let side_scroll = gtk::ScrolledWindow::builder()
         .child(&side_box)
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .min_content_width(420)
+        .min_content_width(402)
         .build();
-    side_scroll.set_size_request(420, -1);
+    side_scroll.set_size_request(402, -1);
+    // Its width is youtube.com's (watch_sidebar_width below), not what its cards would take.
+    side_scroll.set_hexpand(false);
     // YouTube'daki gibi: video sütun genişliğinde 16:9 (görünür alanı aşmadan); başlık, açıklama ve
     // yorumlar altında kaydırılır. Açıklama uzadıkça video küçülmez.
     let watch_scroll = gtk::ScrolledWindow::builder()
@@ -7332,13 +9372,60 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         .build();
     {
         let vb = web_box.clone();
+        let side = side_scroll.clone();
+        let row = watch_row.downgrade();
+        let (sbox, sw) = (side_box.clone(), side_w.clone());
         watch_scroll.add_tick_callback(move |w, _| {
+            if let Some(win) = w.root() {
+                let f = watch_sidebar_width(win.width(), win.height());
+                if f > 0 && side.width_request() != f {
+                    side.set_size_request(f, -1);
+                    sw.set(f);
+                    // The related thumbnails follow (62.5 % of the sidebar).
+                    let tw = (f * 5 / 8).max(168);
+                    let mut c = sbox.first_child();
+                    while let Some(x) = c {
+                        if let Some(s) = find_class(&x, "yt-side-sizer") {
+                            s.set_size_request(tw, tw * 9 / 16);
+                        }
+                        c = x.next_sibling();
+                    }
+                }
+            }
+            // youtube.com's watch page (ytd-watch-flexy): the player is 16:9 at the primary
+            // column's width, no taller than the view less the 48 px it keeps below the player
+            // (kevlar_watch_flexy_metadata_height 48)
+            // for the title; held at that height it is narrower, still 16:9.
             let (wd, vh) = (w.width(), w.height());
+            // Full screen: the view has the whole window (Player::web_fullscreen), asked for
+            // in so many pixels as before; an expand alone left the page at its old size.
+            if vh > 0 && vb.has_css_class("yt-fs") {
+                if vb.height_request() != vh || vb.width_request() != -1 {
+                    vb.set_size_request(-1, vh);
+                }
+                return glib::ControlFlow::Continue;
+            }
             if wd > 0 && vh > 0 {
-                let h = ((wd as f64) * 9.0 / 16.0).round() as i32;
-                let h = h.min(vh).max(180);
-                if vb.height_request() != h {
+                // The scroll allocation can still be fullscreen for one tick
+                // after the watch layout restores the sidebar and margins.
+                let wd = match (w.root(), row.upgrade()) {
+                    (Some(win), Some(row)) if side.is_visible() => {
+                        let width = win.width() - row.margin_start() - row.margin_end()
+                            - row.spacing() - side.width_request();
+                        if width > 0 { wd.min(width) } else { wd }
+                    }
+                    _ => wd,
+                };
+                let cap = (vh - 48).max(180);
+                let h = (((wd as f64) * 9.0 / 16.0).round() as i32).min(cap);
+                // Only a height: any width asked for is the window's minimum, and read while the
+                // layout changes (leaving full screen: 1440 high, 2560 wide) it made the window
+                // 3223 px wide on a 2560 px screen, which the kiosk ends the client for (Plus:
+                // "xdg_surface geometry (3223 x 1440) is larger than the configured fullscreen
+                // state"). Held at the height, the player pillarboxes the video in its width.
+                if vb.height_request() != h || vb.width_request() != -1 {
                     vb.set_size_request(-1, h);
+                    vb.set_halign(gtk::Align::Fill);
                 }
             }
             glib::ControlFlow::Continue
@@ -7347,64 +9434,118 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     watch_row.append(&watch_scroll);
     watch_row.append(&side_scroll);
     web_page.append(&watch_row);
-    // İzleme sayfası: başlık, kanal ve hesap işlemleri (Google hesabı bağlıyken görünür).
-    let info_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    info_box.set_margin_start(12);
-    info_box.set_margin_end(12);
-    info_box.set_margin_top(8);
-    info_box.set_margin_bottom(4);
+    let info_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    info_box.set_margin_top(12);
+    info_box.set_margin_bottom(24);
     info_box.set_visible(false);
     let info_title = gtk::Label::new(None);
     info_title.set_xalign(0.0);
     info_title.set_wrap(true);
-    info_title.add_css_class("title-3");
+    info_title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    info_title.add_css_class("yt-watch-title");
     let info_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    info_row.set_margin_top(8);
     let info_channel = gtk::Label::new(None);
     info_channel.set_xalign(0.0);
-    info_channel.set_hexpand(true);
     info_channel.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    info_channel.add_css_class("dim-label");
+    info_channel.add_css_class("yt-channel-name");
+    let info_subs = gtk::Label::new(None);
+    info_subs.set_xalign(0.0);
+    info_subs.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    info_subs.add_css_class("yt-meta-s");
+    let chan_col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    chan_col.set_valign(gtk::Align::Center);
+    chan_col.append(&info_channel);
+    chan_col.append(&info_subs);
     let info_sub = gtk::Button::with_label("Abone ol");
-    let info_like = gtk::Button::with_label("Beğen");
+    info_sub.add_css_class("yt-subscribe");
+    info_sub.set_valign(gtk::Align::Center);
+    info_sub.set_margin_start(16);
+    let pill = |path: &'static str, text: &str| -> (gtk::Button, gtk::Label) {
+        let b = gtk::Button::new();
+        let r = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        r.append(&icon(path, 24));
+        let l = gtk::Label::new(Some(text));
+        l.set_visible(!text.is_empty());
+        r.append(&l);
+        b.set_child(Some(&r));
+        b.add_css_class("yt-pill");
+        b.set_valign(gtk::Align::Center);
+        (b, l)
+    };
+    let (info_like, info_like_count) = pill(ico::LIKE, "");
+    info_like.set_tooltip_text(Some("Beğen"));
+    info_like.add_css_class("yt-pill-left");
+    let (info_dislike, _) = pill(ico::DISLIKE, "");
+    info_dislike.set_tooltip_text(Some("Beğenme"));
+    info_dislike.add_css_class("yt-pill-right");
+    let rate_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rate_box.add_css_class("yt-rate");
+    rate_box.set_valign(gtk::Align::Center);
+    rate_box.append(&info_like);
+    rate_box.append(&info_dislike);
+    let (info_share, _) = pill(ico::SHARE, "Paylaş");
     let save_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     save_box.set_margin_start(6);
     save_box.set_margin_end(6);
     save_box.set_margin_top(6);
     save_box.set_margin_bottom(6);
     let save_pop = gtk::Popover::new();
+    back_closes(&save_pop);
     save_pop.set_child(Some(&save_box));
+    save_pop.set_has_arrow(false);
+    save_pop.add_css_class("yt-menu");
     let info_save = gtk::MenuButton::new();
-    info_save.set_label("Kaydet…");
+    {
+        let r = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        r.append(&icon(ico::BOOKMARK, 24));
+        r.append(&gtk::Label::new(Some("Kaydet")));
+        info_save.set_child(Some(&r));
+    }
     info_save.set_popover(Some(&save_pop));
-    let info_avatar = gtk::Picture::new();
-    info_avatar.set_size_request(40, 40);
-    info_avatar.set_content_fit(gtk::ContentFit::Cover);
+    info_save.add_css_class("yt-pill");
+    info_save.set_valign(gtk::Align::Center);
+    // youtube.com's owner avatar beside the title: 40 px whatever the picture's size.
+    let info_avatar = gtk::Image::new();
+    info_avatar.set_pixel_size(40);
     info_avatar.set_overflow(gtk::Overflow::Hidden);
     info_avatar.add_css_class("yt-avatar");
     info_avatar.set_valign(gtk::Align::Center);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
     info_row.append(&info_avatar);
-    info_row.append(&info_channel);
+    info_row.append(&chan_col);
     info_row.append(&info_sub);
-    info_row.append(&info_like);
-    let info_dislike = gtk::Button::with_label("👎");
-    info_dislike.set_tooltip_text(Some("Beğenme"));
-    info_row.append(&info_dislike);
-    let info_share = gtk::Button::with_label("Paylaş");
+    info_row.append(&spacer);
+    info_row.append(&rate_box);
     info_row.append(&info_share);
     info_row.append(&info_save);
+    info_row.append(&web_menu);
     let info_status = gtk::Label::new(None);
     info_status.set_xalign(0.0);
     info_status.set_wrap(true);
+    info_status.set_margin_top(6);
     let comment_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    comment_row.set_margin_top(16);
     let comment_entry = gtk::Entry::new();
     comment_entry.set_hexpand(true);
-    comment_entry.set_placeholder_text(Some("Yorum ekle…"));
-    let comment_send = gtk::Button::with_label("Gönder");
+    comment_entry.set_placeholder_text(Some("Yorum ekleyin…"));
+    comment_entry.add_css_class("yt-comment-entry");
+    let comment_send = gtk::Button::with_label("Yorum yap");
+    comment_send.add_css_class("yt-pill");
     comment_row.append(&comment_entry);
     comment_row.append(&comment_send);
+    info_box.append(&web_status);
     info_box.append(&info_title);
     info_box.append(&info_row);
     info_box.append(&info_status);
+    let desc_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    desc_box.add_css_class("yt-desc");
+    desc_box.set_margin_top(12);
+    let info_stats = gtk::Label::new(None);
+    info_stats.set_xalign(0.0);
+    info_stats.set_wrap(true);
+    info_stats.add_css_class("yt-desc-head");
     let info_desc = gtk::Label::new(None);
     info_desc.set_xalign(0.0);
     info_desc.set_wrap(true);
@@ -7412,16 +9553,19 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     info_desc.set_lines(3);
     info_desc.set_ellipsize(gtk::pango::EllipsizeMode::End);
     info_desc.set_selectable(true);
-    info_desc.add_css_class("yt-desc");
     let info_more = gtk::Button::with_label("…daha fazla");
     info_more.add_css_class("flat");
+    info_more.add_css_class("yt-more-link");
     info_more.set_halign(gtk::Align::Start);
-    info_box.append(&info_desc);
-    info_box.append(&info_more);
+    desc_box.append(&info_stats);
+    desc_box.append(&info_desc);
+    desc_box.append(&info_more);
+    info_box.append(&desc_box);
     info_box.append(&comment_row);
     watch_left.append(&info_box);
     let comments_list = gtk::ListBox::new();
     comments_list.set_selection_mode(gtk::SelectionMode::None);
+    comments_list.add_css_class("yt-comments");
     let comments_scroll = gtk::ScrolledWindow::builder()
         .child(&comments_list)
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -7461,6 +9605,9 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     mini.set_margin_bottom(16);
     let mini_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     mini_box.set_size_request(384, 216);
+    // 16:9 whatever the title row under it takes: the video fills this box.
+    mini_box.set_hexpand(false);
+    mini_box.set_halign(gtk::Align::Center);
     mini_box.add_css_class("yutube-video");
     let mini_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let mini_title = gtk::Label::new(None);
@@ -7489,13 +9636,91 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     root.add_overlay(&mini);
     window.set_child(Some(&root));
 
+    // youtube.com's dark theme: the toolkit's dark variant under the page's own colours.
+    if let Some(s) = gtk::Settings::default() {
+        s.set_gtk_application_prefer_dark_theme(true);
+    }
     let css = gtk::CssProvider::new();
+    let osd_css = gtk::CssProvider::new();
+    osd_css.load_from_string(web_osd::CSS);
+    gtk::style_context_add_provider_for_display(
+        &gtk::prelude::WidgetExt::display(&window),
+        &osd_css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
     css.load_from_string(
         ".yutube-video { background: black; } .yt-desc { background: alpha(currentColor, 0.06); border-radius: 12px; padding: 10px 12px; } .yt-avatar { border-radius: 9999px; } .yt-duration { background: alpha(black, 0.8); color: white; font-weight: bold; font-size: 12px; padding: 1px 4px; border-radius: 4px; } .yt-live { background: #cc0000; } .navigation-sidebar row { padding: 9px 16px; border-radius: 10px; margin: 1px 8px; } .yt-thumb { border-radius: 12px; background: alpha(currentColor, 0.08); } .yt-card { padding: 0; } .yutube-mini { background: @window_bg_color; border-radius: 8px; padding: 6px; box-shadow: 0 2px 14px alpha(black, 0.55); } .yutube-drop { outline: 3px dashed @accent_color; outline-offset: -6px; } \
          .yutube-test-source { padding: 10px; border: 1px dashed alpha(currentColor, 0.4); } \
          .yutube-missing { color: @error_color; font-weight: bold; } \
          row:hover .yutube-missing, row:selected .yutube-missing, row:focus .yutube-missing, row:active .yutube-missing { color: inherit; } \
-         row:hover .dim-label, row:selected .dim-label, row:focus .dim-label, row:active .dim-label { color: inherit; opacity: 1; }",
+         row:hover .dim-label, row:selected .dim-label, row:focus .dim-label, row:active .dim-label { color: inherit; opacity: 1; } \
+         .yt-title { font-weight: 600; font-size: 15px; } .yt-title-s { font-weight: 600; font-size: 13px; } .yt-meta { font-size: 13px; opacity: 0.72; } \
+         flowboxchild { padding: 0; border-radius: 14px; } flowboxchild:focus-visible { outline: 3px solid @accent_color; outline-offset: 2px; } \
+         .yt-queue { min-width: 28px; min-height: 28px; padding: 2px; } \
+         .yt-chip { border-radius: 8px; padding: 4px 12px; background: alpha(currentColor, 0.1); font-weight: 600; } .yt-chip-on { background: @theme_fg_color; color: @theme_bg_color; } \
+         .navigation-sidebar.yt-nav-compact row { padding: 14px 2px 10px 2px; margin: 0 4px; } .navigation-sidebar.yt-nav-compact row label { font-size: 10px; } \
+         window, window.background { background: #0f0f0f; color: #f1f1f1; } window, popover { font-family: Roboto, Inter, sans-serif; } \
+         headerbar { background: #0f0f0f; color: #f1f1f1; box-shadow: none; border: none; min-height: 56px; padding: 0 8px; } \
+         .yt-logo { font-size: 20px; letter-spacing: -0.5px; margin-left: 8px; } \
+         button.yt-logo-btn { padding: 0 4px; border-radius: 8px; background: none; box-shadow: none; } button.yt-logo-btn:focus-visible { outline: 2px solid #f1f1f1; } \
+         .yt-icon-btn { min-width: 40px; min-height: 40px; padding: 0; border-radius: 9999px; background: none; color: #f1f1f1; } \
+         .yt-icon-btn:hover, .yt-icon-btn:focus-visible { background: rgba(255,255,255,0.1); } \
+         .yt-search entry, entry.yt-search-entry { background: #121212; color: #f1f1f1; border: 1px solid #303030; border-radius: 40px 0 0 40px; min-height: 38px; padding: 0 4px 0 16px; box-shadow: none; font-size: 16px; } \
+         .yt-search entry:focus-within, entry.yt-search-entry:focus-within { border-color: #1c62b9; outline: none; } \
+         button.yt-search-btn { background: #222222; border: 1px solid #303030; border-left: none; border-radius: 0 40px 40px 0; min-width: 64px; min-height: 38px; padding: 0; box-shadow: none; } \
+         button.yt-search-btn:hover { background: #303030; } \
+         checkbutton.yt-live-toggle { background: #272727; border-radius: 9999px; padding: 0 16px; min-height: 40px; margin-left: 12px; color: #f1f1f1; font-weight: 500; } \
+         checkbutton.yt-live-toggle check { min-width: 0; min-height: 0; margin: 0; padding: 0; border: none; background: none; -gtk-icon-size: 0; opacity: 0; } \
+         checkbutton.yt-live-toggle:checked { background: #f1f1f1; color: #0f0f0f; } checkbutton.yt-live-toggle:hover { background: #3f3f3f; } checkbutton.yt-live-toggle:checked:hover { background: #d9d9d9; } \
+         button.yt-signin { background: none; border: 1px solid #3f3f3f; border-radius: 9999px; color: #3ea6ff; padding: 4px 12px 4px 8px; font-weight: 500; box-shadow: none; } \
+         button.yt-signin:hover, button.yt-signin:focus-visible { background: #263850; border-color: transparent; } \
+         menubutton.circular > button, menubutton > button.circular { padding: 0; border-radius: 9999px; background: none; } \
+         scrolledwindow, viewport, .view, list, listview, flowbox { background: #0f0f0f; color: #f1f1f1; } \
+         .navigation-sidebar { background: #0f0f0f; padding: 4px 0; } \
+         .navigation-sidebar row { padding: 0 12px; min-height: 40px; border-radius: 10px; margin: 0 12px; color: #f1f1f1; font-size: 14px; } \
+         .navigation-sidebar row:hover { background: #272727; } .navigation-sidebar row:selected { background: #272727; font-weight: 500; } \
+         .navigation-sidebar row:focus-visible { outline: 2px solid #f1f1f1; outline-offset: -2px; } \
+         .navigation-sidebar.yt-nav-compact row { padding: 16px 0 14px 0; margin: 0 4px; min-width: 64px; } .navigation-sidebar.yt-nav-compact row:selected { background: none; } \
+         .navigation-sidebar.yt-nav-compact row:selected:hover, .navigation-sidebar.yt-nav-compact row:hover { background: #272727; } \
+         .navigation-sidebar.yt-nav-compact row label { font-size: 10px; font-weight: 400; } \
+         .yt-nav-heading { color: #f1f1f1; font-size: 16px; font-weight: 700; margin: 12px 0 4px 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.2); } \
+         separator { background: rgba(255,255,255,0.2); } \
+         .yt-chip { border-radius: 8px; padding: 0 12px; min-height: 32px; background: #272727; color: #f1f1f1; font-weight: 500; font-size: 14px; border: none; box-shadow: none; } \
+         .yt-chip:hover { background: #3f3f3f; } .yt-chip:focus-visible { outline: 2px solid #f1f1f1; outline-offset: 2px; } .yt-chip-on, .yt-chip-on:hover { background: #f1f1f1; color: #0f0f0f; } \
+         flowboxchild { padding: 0; border-radius: 12px; background: none; } flowboxchild:focus-visible { outline: 3px solid #f1f1f1; outline-offset: 4px; } \
+         button.yt-card { background: none; border: none; box-shadow: none; padding: 0; border-radius: 12px; } button.yt-card:hover { background: none; } button.yt-card:focus-visible { outline: 3px solid #f1f1f1; outline-offset: 4px; } \
+         .yt-thumb { border-radius: 12px; background: #272727; } .yt-thumb-clip { border-radius: 12px; } .yt-stack { box-shadow: 0 -4px 0 -2px #3f3f3f, 0 -8px 0 -4px #2a2a2a; margin-top: 8px; } progressbar.yt-resume > trough { min-height: 4px; background: alpha(#717171, 0.6); border-radius: 0; } progressbar.yt-resume > trough > progress { min-height: 4px; background: #ff0033; border-radius: 0; } .yt-kbd { font-family: monospace; background: #272727; border-radius: 6px; padding: 2px 8px; } .yt-new-dot { background: #3ea6ff; border-radius: 9999px; min-width: 4px; min-height: 4px; } \
+         .yt-title { font-weight: 500; font-size: 16px; color: #f1f1f1; } .yt-title-s { font-weight: 500; font-size: 14px; color: #f1f1f1; } \
+         .yt-meta { font-size: 14px; color: #aaaaaa; } .yt-meta-s { font-size: 12px; color: #aaaaaa; } \
+         .yt-duration { background: rgba(0,0,0,0.6); color: #ffffff; font-weight: 500; font-size: 12px; padding: 1px 4px; border-radius: 4px; } .yt-live { background: #cc0000; } \
+         button.yt-queue { background: rgba(0,0,0,0.8); border-radius: 4px; min-width: 28px; min-height: 28px; padding: 0; opacity: 0; } \
+         flowboxchild:hover button.yt-queue, flowboxchild:focus-within button.yt-queue { opacity: 1; } \
+         button.yt-more { min-width: 36px; min-height: 36px; opacity: 0.0; } flowboxchild:hover button.yt-more, flowboxchild:focus-within button.yt-more, button.yt-more:focus-visible { opacity: 1; } \
+         popover.yt-menu > contents { background: #282828; color: #f1f1f1; border-radius: 12px; padding: 8px 0; box-shadow: 0 4px 32px rgba(0,0,0,0.6); } \
+         .yt-menu-item { padding: 8px 16px; border-radius: 0; min-height: 36px; color: #f1f1f1; font-size: 14px; } .yt-menu-item:hover, .yt-menu-item:focus-visible { background: #3e3e3e; } \
+         .yt-watch-title { font-size: 20px; font-weight: 700; color: #f1f1f1; } \
+         .yt-channel-name { font-size: 16px; font-weight: 500; color: #f1f1f1; } \
+         button.yt-subscribe { background: #f1f1f1; color: #0f0f0f; border-radius: 9999px; padding: 0 16px; min-height: 36px; font-weight: 500; font-size: 14px; border: none; box-shadow: none; } \
+         button.yt-subscribe:hover { background: #d9d9d9; } button.yt-subscribe.yt-subscribed { background: #272727; color: #f1f1f1; } \
+         button.yt-pill, menubutton.yt-pill > button { background: #272727; color: #f1f1f1; border-radius: 9999px; padding: 0 16px 0 12px; min-height: 36px; font-weight: 500; font-size: 14px; border: none; box-shadow: none; margin-left: 8px; } \
+         button.yt-pill:hover, menubutton.yt-pill > button:hover { background: #3f3f3f; } \
+         menubutton.yt-round > button { padding: 0; min-width: 36px; } \
+         .yt-rate button.yt-pill { margin-left: 0; } .yt-rate { margin-left: 8px; } \
+         .yt-rate button.yt-pill-left { border-radius: 9999px 0 0 9999px; border-right: 1px solid rgba(255,255,255,0.2); padding: 0 12px 0 12px; } \
+         .yt-rate button.yt-pill-right { border-radius: 0 9999px 9999px 0; padding: 0 12px; } \
+         button.yt-pill.yt-on { background: #3f3f3f; } \
+         .yt-desc { background: #272727; border-radius: 12px; padding: 12px; color: #f1f1f1; font-size: 14px; } \
+         .yt-desc-head { font-weight: 500; font-size: 14px; } \
+         button.yt-more-link { font-weight: 500; padding: 0; min-height: 0; color: #f1f1f1; } \
+         entry.yt-comment-entry { background: none; border: none; border-bottom: 1px solid #717171; border-radius: 0; color: #f1f1f1; box-shadow: none; } \
+         .yt-comments, .yt-comments row { background: #0f0f0f; color: #f1f1f1; } \
+         popover > contents { background: #282828; color: #f1f1f1; } \
+         .yutube-mini { background: #212121; border-radius: 12px; } \
+         .yt-side-head { font-size: 16px; font-weight: 500; margin: 0 0 4px 0; } \
+         .yt-page-title { font-size: 36px; font-weight: 700; margin: 4px 0 12px 8px; color: #f1f1f1; } \
+         button.yt-card.yt-more-page { background: #272727; border-radius: 9999px; padding: 0 20px; min-height: 40px; font-weight: 500; font-size: 14px; color: #f1f1f1; } \
+         button.yt-card.yt-more-page:hover, button.yt-card.yt-more-page:focus-visible { background: #3f3f3f; } \
+         label.heading { color: #f1f1f1; }",
     );
     gtk::style_context_add_provider_for_display(
         &gtk::prelude::WidgetExt::display(&window),
@@ -7574,6 +9799,7 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
             top_web_btn: top_web_btn.clone(),
             welcome_status: welcome_status.clone(),
             side_box: side_box.clone(),
+            side_scroll_w: side_w.clone(),
             nav_subs: nav_subs.clone(),
             nav_subs_head: nav_subs_head.clone(),
             top_acct_label: top_acct_label.clone(),
@@ -7608,6 +9834,14 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
             follow_filter: follow_filter.clone(),
             follow_list,
             follow_videos_note,
+            chip_scroll: chip_scroll.clone(),
+            chip_box: chip_box.clone(),
+            nav_scroll: nav_scroll.clone(),
+            top_avatar: top_avatar.clone(),
+            comment_row: comment_row.clone(),
+            info_subs: info_subs.clone(),
+            info_stats: info_stats.clone(),
+            info_like_count: info_like_count.clone(),
         },
         s: RefCell::new(Session::default()),
         recents: RefCell::new(load_recents()),
@@ -7646,6 +9880,8 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         nav_subs_all: Cell::new(false),
         card_meta: RefCell::new(vec![]),
         side_ids: RefCell::new(vec![]),
+        chapters: RefCell::new(vec![]),
+        web_back: RefCell::new(vec![]),
         web_net: RefCell::new(None),
         tele_filter: RefCell::new(None),
         yt_signed: Cell::new(None),
@@ -7659,7 +9895,67 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         signin_closing: Cell::new(false),
         follow_session: RefCell::new(None),
         follow_rows: RefCell::new(Vec::new()),
+        card_h: Cell::new(180),
+        more_focus: Cell::new(false),
+        more_loading: RefCell::new(None),
+        yt_query: RefCell::new(None),
+        yt_guide: RefCell::new(vec![]),
+        yt_explore: RefCell::new(vec![]),
+        yt_channel: RefCell::new(None),
+        list_meta: RefCell::new(std::collections::HashMap::new()),
+        nav_compact: Cell::new(false),
     });
+    player.nav_set_compact(true);
+    {
+        let p = Rc::downgrade(&player);
+        menu_btn.connect_clicked(move |_| {
+            if let Some(p) = p.upgrade() {
+                p.nav_set_compact(!p.nav_compact.get());
+            }
+        });
+        // youtube.com loads the next page when the list is scrolled near its end.
+        let p = Rc::downgrade(&player);
+        grid_scroll.vadjustment().connect_value_changed(move |a| {
+            let Some(p) = p.upgrade() else { return };
+            let near_end = a.value() + a.page_size() >= a.upper() - a.page_size() * 0.5;
+            if near_end && p.yt_more.borrow().is_some() {
+                p.yt_more();
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let p = Rc::downgrade(&player);
+        keys.connect_key_pressed(move |_, key, _, _| match (p.upgrade(), key) {
+            (Some(p), gdk::Key::Down) => p.grid_step(true),
+            (Some(p), gdk::Key::Up) => p.grid_step(false),
+            (Some(p), gdk::Key::End) => p.grid_edge(true),
+            (Some(p), gdk::Key::Home) => p.grid_edge(false),
+            _ => glib::Propagation::Proceed,
+        });
+        player.ui.search_grid.add_controller(keys);
+        // The guide as youtube.com chooses it (kevlar_persistent_guide_width_threshold 1312,
+        // kevlar_mini_guide_width_threshold 791): full from 1312 px, the icon column below,
+        // decided once from the first width the window is given (the window is always mapped,
+        // whichever page is up); the menu button turns it after.
+        let pw = Rc::downgrade(&player);
+        player.ui.window.add_tick_callback(move |win, _| match pw.upgrade() {
+            Some(p) if win.width() > 0 => {
+                p.nav_set_compact(win.width() < 1312);
+                glib::ControlFlow::Break
+            }
+            Some(_) => glib::ControlFlow::Continue,
+            None => glib::ControlFlow::Break,
+        });
+        // The grid follows the width it is given (Player::grid_fit).
+        let p = Rc::downgrade(&player);
+        grid_scroll.add_tick_callback(move |w, _| match p.upgrade() {
+            Some(p) => {
+                p.grid_fit(w.width());
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
     player.follows_load();
     // Telemetri filtresi derlenir; YouTube oynatıcı oturumu yalnız yerel çerez deposundan denetlenir.
     player.telemetry_filter_init();
@@ -7703,12 +9999,14 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
         player.ui.nav.select_row(row.as_ref());
         if autotest {
             player.ui.content_stack.set_visible_child_name("tools");
-        } else if connected {
-            player.nav_go("home");
-            player.acct_load_subs(false);
-            player.acct_me();
         } else {
-            player.ui.content_stack.set_visible_child_name("welcome");
+            // The home page: the account's own once the YouTube session is confirmed
+            // (yt_web_check), the sign-in page until then.
+            player.nav_go("home");
+            if connected {
+                player.acct_load_subs(false);
+                player.acct_me();
+            }
         }
     }
     let p = player.clone();
@@ -7787,13 +10085,24 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     });
     let p = player.clone();
     nav.connect_row_activated(move |_, row| {
-        p.nav_go(row.widget_name().as_str());
+        let n = row.widget_name();
+        if n.starts_with("sub:") || n == "subs-more" || n.starts_with("exp:") {
+            return p.nav_open_sub(n.as_str());
+        }
+        p.nav_go(n.as_str());
     });
     let p = player.clone();
     home.connect_clicked(move |_| {
         if !p.minimize_web() {
             p.go_home()
         }
+    });
+    let p = player.clone();
+    logo_btn.connect_clicked(move |_| {
+        if p.ui.stack.visible_child_name().as_deref() != Some("empty") && !p.minimize_web() {
+            p.go_home();
+        }
+        p.nav_go("home");
     });
     let p = player.clone();
     web_comments.connect_clicked(move |_| p.load_comments());
@@ -8026,10 +10335,15 @@ fn build_ui(app: &gtk::Application, initial: Option<PathBuf>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let p = player.clone();
-    keys.connect_key_pressed(move |_, key, code, _| {
+    keys.connect_key_pressed(move |_, key, code, mods| {
+        if let Some(osd) = p.web.borrow().as_ref().and_then(|ws| ws.osd.clone()) {
+            if p.ui.stack.visible_child_name().as_deref() == Some("web") {
+                osd.activity("key");
+            }
+        }
         let r = match remote_key(&p, key, code) {
             glib::Propagation::Stop => glib::Propagation::Stop,
-            _ => handle_key(&p, key),
+            _ => handle_key(&p, key, mods),
         };
         let focus = gtk::prelude::GtkWindowExt::focus(&p.ui.window);
         log_line(json!({"event": "key", "key": key.name().map(|s| s.to_string()), "handled": r == glib::Propagation::Stop,
@@ -8475,7 +10789,7 @@ mod autotest {
         }
         // One of the account's playlists, opened by its id.
         let pl = match &first_list {
-            Some(id) => match c.p.yt_lists.playlist(&net, id, None).await {
+            Some(id) => match c.p.yt_lists.playlist(&net, id, None, false).await {
                 Ok(p) => json!({"ok": true, "items": p.items.len(), "next": p.next.is_some()}),
                 Err(e) => json!({"ok": false, "result": format!("{e:?}")}),
             },
@@ -10226,9 +12540,8 @@ mod autotest {
 
     fn first_card_button(p: &P) -> Option<gtk::Button> {
         let card = p.ui.search_grid.first_child()?;
-        // FlowBoxChild → kart kutusu → ilk düğme
-        let inner = card.first_child()?;
-        inner.first_child()?.downcast::<gtk::Button>().ok()
+        // FlowBoxChild → kart → kartı açan düğme
+        card_button(&card)
     }
 
     /// YouTube düzeni: sol menüden Ana sayfa / Oynatma listeleri / Beğenilenler / Kanallar, üstten
@@ -10253,7 +12566,7 @@ mod autotest {
         sleep(3000).await;
         c.step("ana-sayfa", json!({"ok": ok, "cards": grid_count(p), "thumbs_ok": p.thumb_ok.get(), "thumbs_fail": p.thumb_fail.get(),
             "durations": p.card_meta.borrow().iter().filter(|c| c.2.is_visible()).count(),
-            "meta_with_views": p.card_meta.borrow().iter().filter(|c| c.1.label().contains("görüntülenme")).count(),
+            "meta_with_views": p.card_meta.borrow().iter().filter(|c| c.1.label().contains('▷')).count(),
             "title": p.ui.grid_title.label().to_string(), "error": p.ui.search_status.label().starts_with('⚠')}));
         if controlled {
             c.shot("95-ana-sayfa.png");
@@ -11532,4 +13845,33 @@ pub fn run() -> glib::ExitCode {
         .build();
     app.connect_activate(move |app| build_ui(app, initial.clone()));
     app.run_with_args::<&str>(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{meta_line, stats_text, watch_sidebar_width};
+
+    #[test]
+    fn watch_sidebar_as_youtube_sizes_it() {
+        // The reference recording: a 2560 CSS px window, sidebar measured about 692.
+        assert_eq!(watch_sidebar_width(2560, 1440), 700);
+        assert_eq!(watch_sidebar_width(1920, 1080), 528);
+        assert_eq!(watch_sidebar_width(1280, 720), 352);
+        assert_eq!(watch_sidebar_width(900, 600), 402);
+    }
+
+    #[test]
+    fn card_stats_as_youtube_writes_them() {
+        assert_eq!(
+            stats_text(Some("287 B görüntüleme"), Some("10 ay önce")),
+            "▷ 287 B  10 ay önce"
+        );
+        assert_eq!(stats_text(Some("1,2 Mn görüntülenme"), None), "▷ 1,2 Mn");
+        // A text without the known word is kept as sent; nothing is made up.
+        assert_eq!(stats_text(Some("İzlenme yok"), None), "İzlenme yok");
+        assert_eq!(stats_text(None, Some("2 gün önce")), "2 gün önce");
+        assert_eq!(stats_text(None, None), "");
+        assert_eq!(meta_line("sakamoto films", "▷ 287 B"), "sakamoto films   ▷ 287 B");
+        assert_eq!(meta_line("", ""), "");
+    }
 }

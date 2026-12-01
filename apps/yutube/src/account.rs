@@ -1035,6 +1035,7 @@ pub fn parse_playlist_items(status: u32, body: &[u8]) -> Result<(Vec<Hit>, usize
                             .or(sn["channelTitle"].as_str())
                             .unwrap_or(""),
                     ),
+                    ..Default::default()
                 })
             }
             _ => bad += 1,

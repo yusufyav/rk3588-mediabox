@@ -55,11 +55,17 @@ if [ -r "$OAUTH" ]; then
   fi
 fi
 
-# The output and the mode the control plane planned for it, and the scale the
-# rest of the product uses for a 1920x1080 design. Without a plan Weston takes
-# the panel's preferred mode on every connected output.
+# The output and the mode the control plane planned for it. Without a plan Weston
+# takes the panel's preferred mode on every connected output.
+#
+# The scale is not the television interface's (a 1920x1080 design): YuTube is the
+# desktop youtube.com, laid out as a desktop browser lays it out. Measured from the
+# reference recordings (Chromium, a 3840 px window at 150 %): youtube.com there is
+# 2560 CSS px wide, the width at which it shows its full guide and four columns.
+# A 2560x1440 panel is that at scale 1; a 4K set at 2 (whole scales only, see
+# mediabox-display-scale) is 1920.
 line="$(/opt/rk3588-mediabox/bin/mediabox-platform sway-output 2>/dev/null || true)"
-scale="$(/opt/rk3588-mediabox/bin/mediabox-display-scale 1920 1080 2>/dev/null || echo 1)"
+scale="$(/opt/rk3588-mediabox/bin/mediabox-display-scale 2560 1440 2>/dev/null || echo 1)"
 planned() {
   # "output <name> mode <w>x<h>@<hz>Hz" -> a Weston [output] section.
   [ "${1:-}" = output ] && [ "${3:-}" = mode ] || return 1

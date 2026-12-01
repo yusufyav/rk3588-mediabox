@@ -12,11 +12,24 @@ pub const ENDPOINT: &str = "https://www.googleapis.com/youtube/v3/search";
 pub const TIMEOUT_S: u32 = 10;
 pub const MAX_QUERY_CHARS: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Hit {
     pub video_id: String,
     pub title: String,
     pub channel: String,
+    /// What the answer itself carries for the card, as it was sent (no value is made up;
+    /// a field the answer lacks stays None and the card leaves it out): the thumbnail
+    /// (https://i.ytimg.com only), the badge on it (duration, LIVE, a list's size), the
+    /// view count and the publish time as YouTube words them, the channel's picture.
+    pub thumb: Option<String>,
+    pub badge: Option<String>,
+    pub views: Option<String>,
+    pub published: Option<String>,
+    pub avatar: Option<String>,
+    /// How much of it the account has watched (percent), as YouTube's red bar shows it.
+    pub progress: Option<u8>,
+    /// A playlist (a Mix, a chart) rather than a video: the card opens the list.
+    pub playlist: bool,
 }
 
 pub fn request_url(base: &str, query: &str) -> String {
@@ -117,6 +130,7 @@ pub fn parse_response(status: u32, body: &[u8]) -> Result<(Vec<Hit>, usize), Str
                 video_id: w.video_id,
                 title: plain(it["snippet"]["title"].as_str().unwrap_or("(başlıksız)")),
                 channel: plain(it["snippet"]["channelTitle"].as_str().unwrap_or("")),
+                ..Default::default()
             }),
             _ => bad += 1,
         }
