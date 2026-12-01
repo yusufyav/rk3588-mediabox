@@ -910,16 +910,31 @@ impl PlayerManager {
             .and_then(|answer| answer.get("data").and_then(Value::as_bool))
             .map(|paused| paused && !self.holding.load(Ordering::SeqCst));
 
-        // What the caller said, over what the decoder guessed. A proxied
-        // session has no duration in it and mpv's estimate from a partial
-        // transfer is not one either; zero means "unknown", which an interface
-        // can draw honestly, and a wrong number is one it cannot.
+        // The file's own length when the player is reading the file itself,
+        // the catalogue's otherwise. A source relayed byte for byte has a
+        // known size (`stream-end`) and its container carries its length --
+        // measured: a relayed MKV read 6556.7 s against the catalogue's
+        // "109 min", and the bar ended sixteen seconds before the film did.
+        // A remux or transcode is piped with no size and no duration in it,
+        // and mpv's figure for that is a guess from what it has transferred
+        // (ninety-nine minutes once read 3:45), so there the catalogue's
+        // runtime stands. Zero means "unknown", which an interface can draw
+        // honestly, and a wrong number is one it cannot.
+        let size = number(
+            self.ask(json!({"command": ["get_property", "stream-end"], "request_id": 9}))
+                .await,
+        )
+        .filter(|bytes| *bytes > 0.0);
         let known = playing.as_ref().and_then(|playing| playing.duration);
         let live = playing.as_ref().and_then(Playing::live).is_some();
-        let duration = known
-            .map(|seconds| seconds as f64)
-            .or(duration.filter(|seconds| *seconds > 0.0 && !live))
-            .unwrap_or(0.0);
+        let measured = duration.filter(|seconds| *seconds > 0.0 && !live);
+        let exact = measured.is_some() && size.is_some();
+        let duration = if exact {
+            measured
+        } else {
+            known.map(|seconds| seconds as f64).or(measured)
+        }
+        .unwrap_or(0.0);
         // Live television has no length, and its clock starts where the
         // broadcast's was when it came on.
         let position = match (live, position) {
@@ -978,6 +993,7 @@ impl PlayerManager {
             "title": playing.as_ref().and_then(|playing| playing.title.clone()),
             "position": position.unwrap_or(0.0),
             "duration": duration,
+            "duration_exact": exact,
             "paused": paused.unwrap_or(false),
             "tracks": tracks,
             "speed": speed,

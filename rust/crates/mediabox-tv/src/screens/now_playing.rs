@@ -233,6 +233,10 @@ pub struct NowPlaying {
     pub logo: Option<String>,
     pub elapsed_seconds: u64,
     pub duration_seconds: u64,
+    /// The length is the file's own, read by the player, rather than the
+    /// catalogue's runtime: the end of the bar is the end of the film, and a
+    /// scrub may go all the way to it.
+    pub duration_exact: bool,
     pub state: Option<PlaybackState>,
     /// "Kodi" while the display belongs to the player; what this screen is for
     /// is saying where the film is, not implying this process is drawing it.
@@ -345,9 +349,9 @@ const SCRUB_SETTLE: std::time::Duration = std::time::Duration::from_millis(450);
 /// second after roughly a second and a half of holding the key down: the far
 /// end of a three hour film is a few seconds away, and the first press is still
 /// ten seconds, so a small correction stays small.
-/// How close to the end a scrub may get.
+/// How close to the end a scrub may get when the length is the catalogue's.
 ///
-/// Not one second. The length comes from the catalogue and the file is not
+/// Not one second. That length is a claim and the file is not
 /// obliged to agree with it — measured on the appliance, a scrub held to the
 /// right end of an eighty-five minute film reached the last second of what the
 /// catalogue claimed, ran out of file, and the player exited. Nobody scrubbing
@@ -391,6 +395,17 @@ impl NowPlaying {
     /// on the television.
     pub fn duration_known(&self) -> bool {
         self.duration_seconds > 0
+    }
+
+    /// The furthest a scrub may go. The file's own length is the end of the
+    /// film and is reachable; the catalogue's is a claim the file may fall
+    /// short of, so a scrub stops `SCRUB_TAIL` before it.
+    fn scrub_last(&self) -> u64 {
+        if self.duration_exact {
+            self.duration_seconds
+        } else {
+            self.duration_seconds.saturating_sub(SCRUB_TAIL)
+        }
     }
 
     pub fn progress(&self) -> f32 {
@@ -744,8 +759,7 @@ impl NowPlaying {
         // A film whose length is unknown is not clamped at all, because there
         // is nothing honest to clamp it to.
         if self.duration_seconds > 0 {
-            let last = self.duration_seconds.saturating_sub(SCRUB_TAIL);
-            target = target.min(last as i64);
+            target = target.min(self.scrub_last() as i64);
         }
         let target = target as u64;
         if self.scrub == Some(target) {
@@ -839,7 +853,7 @@ impl NowPlaying {
         if !self.duration_known() || !fraction.is_finite() {
             return false;
         }
-        let last = self.duration_seconds.saturating_sub(SCRUB_TAIL);
+        let last = self.scrub_last();
         let target = ((fraction.clamp(0.0, 1.0) as f64 * self.duration_seconds as f64).round()
             as u64)
             .min(last);
@@ -945,6 +959,10 @@ impl NowPlaying {
         }
         self.elapsed_seconds = seconds("position");
         self.duration_seconds = seconds("duration");
+        self.duration_exact = status
+            .get("duration_exact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         self.surface = "MediaBox".into();
         self.state = Some(
             if status
@@ -1088,6 +1106,7 @@ impl NowPlaying {
 
         self.elapsed_seconds = clock_seconds(status.get("time"));
         self.duration_seconds = clock_seconds(status.get("total_time"));
+        self.duration_exact = false;
 
         let running = status
             .get("running")
