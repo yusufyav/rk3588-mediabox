@@ -24,7 +24,7 @@ set -euo pipefail
 only=""
 case "${1:-}" in
   "") ;;
-  --only) only="${2:?--only needs a list: mediaboxd-rs,mediaboxctl,mediabox-dvb,mediabox-tv,mediabox-platform,mediabox-display-observer}" ;;
+  --only) only="${2:?--only needs a list: mediaboxd-rs,mediaboxctl,mediabox-dvb,mediabox-tv,mediabox-platform,mediabox-display-observer,mediabox-media-worker}" ;;
   *) echo "usage: deploy-mediabox-v3.sh [--only <binary>[,<binary>...]]" >&2; exit 2 ;;
 esac
 
@@ -104,54 +104,69 @@ sh_ "test -e '$MEDIABOX_MEDIA_PREFIX/lib/dri/rockchip_drv_video.so'" || {
   echo "     scripts/build-vaapi-driver.sh" >&2
 }
 
-if [ -n "$only" ]; then
-  # Which service runs each binary, restarted after it is in place. The
-  # receiver is started for each channel: the next one runs the new binary.
-  service_of() {
-    case "$1" in
-      mediaboxd-rs) echo mediaboxd-rs.service ;;
-      mediabox-tv) echo mediabox-tv-ui.service ;;
-      mediabox-display-observer) echo mediabox-display-observer.service ;;
-      mediaboxctl | mediabox-dvb | mediabox-platform) echo "" ;;
-      *) echo "--only: $1 is not one of the product's binaries" >&2; return 1 ;;
-    esac
-  }
-  names=(${only//,/ })
-  # Each service with the binary its main process is, for the check that it
-  # runs what was installed: <unit>=<binary>.
-  units=()
-  for name in "${names[@]}"; do
-    service="$(service_of "$name")" || exit 2
+# Which service runs each binary, restarted after it is in place. The
+# receiver is started for each channel: the next one runs the new binary.
+service_of() {
+  case "$1" in
+    mediaboxd-rs) echo mediaboxd-rs.service ;;
+    mediabox-tv) echo mediabox-tv-ui.service ;;
+    mediabox-display-observer) echo mediabox-display-observer.service ;;
+    mediabox-media-worker) echo mediabox-media-worker.service ;;
+    mediaboxctl | mediabox-dvb | mediabox-platform) echo "" ;;
+    *) echo "--only: $1 is not one of the product's binaries" >&2; return 1 ;;
+  esac
+}
+
+# only_install <start:0|1> <name>=<built path>...: the binaries (and the
+# media worker's unit) as one transaction on the appliance -- staged here
+# (scripts/deploy-only-stage.sh), copied into a directory of their own there,
+# and installed by scripts/deploy-only-install.sh: manifests checked, a
+# rollback first, rename, sums on disk, each restarted service's process by
+# its full sha256 (tests/check-deploy-only.sh). With 1, a unit that was not
+# running is started (the full deploy's worker), and its rollback stops it.
+only_install() {
+  local start="$1" spec name service stage remote units=()
+  shift
+  stage="$(mktemp -d)"
+  "$here/scripts/deploy-only-stage.sh" "$stage" "$@" || { rm -rf "$stage"; return 1; }
+  for spec in "$@"; do
+    name=${spec%%=*}
+    service="$(service_of "$name")" || { rm -rf "$stage"; return 2; }
     [ -n "$service" ] && units+=("$service=$name")
   done
-  stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
+  cat "$stage/SHA256SUMS"
+  remote="$(sh_ "mktemp -d /var/tmp/mediabox-only.XXXXXX")" || { rm -rf "$stage"; return 1; }
+  cp_ -r "$stage"/* "$MEDIABOX_TARGET:$remote/" || { rm -rf "$stage"; sh_ "rm -rf '$remote'"; return 1; }
+  rm -rf "$stage"
+  sh_ "MEDIABOX_ONLY_START=$start sh '$remote/install.sh' '$prefix' ${units[*]:-}; s=\$?; rm -rf '$remote'; exit \$s"
+}
+
+if [ -n "$only" ]; then
+  names=(${only//,/ })
+  specs=()
   for name in "${names[@]}"; do
+    service_of "$name" >/dev/null || exit 2
     if [ "$name" = mediabox-tv ]; then
       say "mediabox-tv (native, $target_triple)"
       # The development profile: a change to the interface is minutes
       # shorter to the television (Cargo.toml, [profile.device]).
       tv_profile="${MEDIABOX_TV_PROFILE:-device}"
       MEDIABOX_TV_PROFILE="$tv_profile" "$here/scripts/build-mediabox-tv.sh"
-      cp "$(mediabox_cargo_target mediabox-tv)/$target_triple/$tv_profile/mediabox-tv" "$stage/"
+      specs+=("$name=$(mediabox_cargo_target mediabox-tv)/$target_triple/$tv_profile/mediabox-tv")
+    elif [ "$name" = mediabox-media-worker ]; then
+      # Its own workspace and lockfile (scripts/build-mediabox-media-worker.sh);
+      # its unit goes with it (scripts/deploy-only-stage.sh).
+      "$here/scripts/build-mediabox-media-worker.sh"
+      specs+=("$name=$(mediabox_cargo_target mediabox-media-worker)/$target_triple/release/mediabox-media-worker")
     else
       say "$name (cross-compile, $target_triple, build image)"
       mediabox_build_run -w /work/rust -- \
         "CARGO_TARGET_DIR=/work/build/cargo-arm64/rust cargo build -q --release --target $target_triple --bin $name"
-      cp "$(mediabox_cargo_target rust)/$target_triple/release/$name" "$stage/"
+      specs+=("$name=$(mediabox_cargo_target rust)/$target_triple/release/$name")
     fi
   done
-  ( cd "$stage" && sha256sum "${names[@]}" > SHA256SUMS )
   say "only: ${names[*]} -> $prefix/bin"
-  cat "$stage/SHA256SUMS"
-  # Run on the appliance, beside the binaries and their SHA256SUMS: the
-  # rollback first, the binaries by rename, the sums on disk before any
-  # restart, and each restarted service's process by its full sha256
-  # (scripts/deploy-only-install.sh; tests/check-deploy-only.sh).
-  cp "$here/scripts/deploy-only-install.sh" "$stage/install.sh"
-  remote=/var/tmp/mediabox-only
-  sh_ "rm -rf $remote && mkdir -p $remote"
-  cp_ "$stage"/* "$MEDIABOX_TARGET:$remote/"
-  sh_ "sh $remote/install.sh $prefix ${units[*]:-}; s=\$?; rm -rf $remote; exit \$s"
+  only_install 0 "${specs[@]}"
   exit 0
 fi
 
@@ -159,6 +174,11 @@ say "control plane (cross-compile, $target_triple, build image)"
 mediabox_build_run -w /work/rust -- \
   "CARGO_TARGET_DIR=/work/build/cargo-arm64/rust cargo build -q --release --target $target_triple"
 bin="$(mediabox_cargo_target rust)/$target_triple/release"
+
+say "media worker (cross-compile, $target_triple, build image)"
+"$here/scripts/build-mediabox-media-worker.sh"
+worker_bin="$(mediabox_cargo_target mediabox-media-worker)/$target_triple/release/mediabox-media-worker"
+[ -x "$worker_bin" ] || { echo "the media worker did not build" >&2; exit 1; }
 
 say "television interface (native, $target_triple)"
 # Cross-compiled in the build image, as the control plane (build-container.sh).
@@ -188,6 +208,8 @@ say "binaries -> $prefix/bin"
 sh_ "mkdir -p $prefix/bin $prefix/ui $prefix/assets"
 cp_ "$bin/mediaboxd-rs" "$bin/mediaboxctl" "$bin/mediabox-platform" \
     "$bin/mediabox-display-observer" "$bin/mediabox-dvb" "$tv_bin" "$MEDIABOX_TARGET:/var/tmp/"
+# The media worker is not among them: it and its unit go in as one
+# transaction with a rollback, at "units" below.
 sh_ "install -m 0755 /var/tmp/mediaboxd-rs /var/tmp/mediaboxctl /var/tmp/mediabox-platform \
        /var/tmp/mediabox-display-observer /var/tmp/mediabox-dvb /var/tmp/mediabox-tv $prefix/bin/ && \
      rm -f /var/tmp/mediaboxd-rs /var/tmp/mediaboxctl /var/tmp/mediabox-platform \
@@ -205,7 +227,9 @@ cp_ "$here/packaging/systemd/mediabox-display-observer.service" "$MEDIABOX_TARGE
 sh_ "systemctl daemon-reload && systemctl enable mediabox-display-observer.service >/dev/null && \
      systemctl restart mediabox-display-observer.service"
 
-say "media core -> $prefix"
+say "media core (Python reference) -> $prefix"
+# Not what the unit runs any more ($prefix/bin/mediabox-media-worker is); kept
+# as the reference the worker was checked against and the way back to it.
 tar -C "$here" -cf - media | sh_ "rm -rf $prefix/media && tar -C $prefix -xf -"
 
 say "reference clips -> $prefix/assets"
@@ -523,7 +547,6 @@ sh_ "set -e
 
 say "units"
 cp_ "$here/packaging/systemd/mediaboxd-rs.service" \
-    "$here/packaging/systemd/mediabox-media-worker.service" \
     "$here/packaging/systemd/mediabox-tv-ui.service" \
     "$here/packaging/systemd/mediabox-browser.service" \
     "$here/packaging/systemd/kodi.service" \
@@ -533,8 +556,11 @@ cp_ "$here/packaging/systemd/mediaboxd-rs.service" \
 # is mediaboxd-rs's decision at runtime, not systemd's at boot.
 sh_ "set -e
   systemctl daemon-reload
-  systemctl disable mediabox-tv-ui.service >/dev/null 2>&1 || true
-  systemctl restart mediabox-media-worker.service
+  systemctl disable mediabox-tv-ui.service >/dev/null 2>&1 || true"
+# The media worker and its unit: one transaction, started if it was not
+# running, its process checked by sha256, a rollback written first.
+only_install 1 "mediabox-media-worker=$worker_bin"
+sh_ "set -e
   systemctl restart mediaboxd-rs.service
   systemctl enable mediaboxd-rs.service mediabox-media-worker.service >/dev/null"
 

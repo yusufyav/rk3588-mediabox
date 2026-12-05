@@ -1,0 +1,64 @@
+# The media worker, in Rust.
+#
+# Its own workspace, for the reason mediabox-tv has one: the worker will speak
+# HTTPS to addons and providers, and a TLS stack in rust/'s workspace would be
+# unified into mediaboxd-rs, whose HTTP client is deliberately built without
+# one. Nothing here may move a lockfile entry under the control plane.
+[workspace]
+
+[package]
+name = "mediabox-media-worker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mediabox-media-worker"
+path = "src/main.rs"
+
+# A test that is its own `main`: the worker's start is checked on a process
+# with one thread, which a libtest harness does not promise.
+[[test]]
+name = "startup_environment"
+harness = false
+
+[dependencies]
+# base64 and flate2: the account's watched-episode field is base64 of zlib
+# (stremio-watched-bitfield), and provider answers arrive gzip- or
+# deflate-encoded; both are decoded here with a bound on the decoded size.
+base64 = "0.22.1"
+bytes = "1.12.1"
+clap = { version = "4.6.4", features = ["derive"] }
+flate2 = "1.1.10"
+http-body-util = "0.1.4"
+hyper = { version = "1.11.0", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+libc = "0.2.189"
+# The provider HTTP client (`media/http.py`): rustls with the platform's
+# certificate store, no default features (no system proxy, no automatic
+# redirects or decompression: each is done here, bounded and re-checked).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# The relay's own TLS (`media/proxy/relay.py`): it connects only to addresses
+# the source policy has checked, so it opens its sockets itself and wraps
+# them here, verified against the platform's certificate store.
+rustls = "0.23.44"
+rustls-platform-verifier = "0.7.0"
+serde = "1.0.228"
+# preserve_order: legacy cache/state serialization and provider object
+# iteration retain their existing semantics. HTTP uses compact JSON.
+# float_roundtrip: a number is read back as the float Python wrote, not one
+# ULP off it (the engine's process and the cache both read floats back).
+serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10.9"
+thiserror = "2.0.19"
+tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = "0.26.5"
+# NFKC for the netloc check `urllib.parse.urlsplit` makes (`_checknetloc`):
+# the Unicode tables come from the crate, not a hand-picked character list.
+unicode-normalization = "0.1.26"
+# WHATWG URL parsing for the relay, the parser reqwest itself uses.
+url = "2.5.8"

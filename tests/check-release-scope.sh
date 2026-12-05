@@ -160,5 +160,66 @@ else
   esac
 fi
 
+# ------------------------------------------------------------------------ 6
+# What the units run is in the archive, decided on the TSV's own fields: the
+# real unit, the real closure and inventory producers, the real gate.
+unit_gate() {
+  local root="$work/units-board" stage="$work/units-stage"
+  rm -rf "$root" "$stage"; mkdir -p "$root$prefix/bin" "$stage/meta" "$stage/units"
+  cp "$here/packaging/systemd/mediabox-media-worker.service" "$stage/units/"
+  "$@" "$root$prefix"
+  : >"$stage/meta/artifact-manifest.tsv"; : >"$stage/meta/SHA256SUMS"
+  ( . "$scope"
+    release_inventory "$root" "$prefix" "$stage/meta" "$work/units-elf"
+    release_systemd_closure "$stage/units" "$prefix" >"$stage/meta/systemd-closure.txt"
+    release_unit_artifacts_missing "$stage/meta/systemd-closure.txt" "$stage/meta/artifact-manifest.tsv" )
+}
+worker_bin() { printf 'ELF\n' >"$1/bin/mediabox-media-worker"; chmod 0755 "$1/bin/mediabox-media-worker"; }
+worker_absent() { :; }
+worker_unexecutable() { worker_bin "$1"; chmod 0644 "$1/bin/mediabox-media-worker"; }
+worker_dir() { mkdir -p "$1/bin/mediabox-media-worker"; }
+worker_sibling() { printf 'ELF\n' >"$1/bin/mediabox-media-worker.old"; chmod 0755 "$1/bin/mediabox-media-worker.old"; }
+want="$prefix/bin/mediabox-media-worker"
+
+unit_gate worker_bin >/dev/null
+closure="$work/units-stage/meta/systemd-closure.txt"
+if awk -F'\t' -v p="$want" '$1 == "mediabox-media-worker.service" && $2 == "ExecStart" && $3 == p && $4 == "RELEASE_ARTIFACT" { f = 1 } END { exit !f }' "$closure"; then
+  okay "closure: the worker's ExecStart is $want, RELEASE_ARTIFACT, in real TSV fields"
+else
+  report "closure: no ExecStart RELEASE_ARTIFACT for the worker: $(cat "$closure")"
+fi
+if awk -F'\t' -v p="rootfs$want" '$1 == "file" && $5 == p { f = 1 } END { exit !f }' "$work/units-stage/meta/artifact-manifest.tsv"; then
+  okay "inventory: the worker is a file entry in real TSV fields"
+else
+  report "inventory: no file entry for the worker"
+fi
+out="$(unit_gate worker_bin)"
+[ -z "$out" ] && okay "gate: a release carrying the worker passes" || report "gate refused a valid release: $out"
+for case in worker_absent worker_unexecutable worker_dir worker_sibling; do
+  out="$(unit_gate "$case")"
+  [ "$out" = "$want" ] && okay "gate: refused ($case)" || report "gate: $case gave '$out'"
+done
+
+# ------------------------------------------------------------------------ 7
+# Capability entries: what the capture writes, read the way the verifier
+# reads it. The formats are taken from the capture, the match from the
+# verifier, so a separator that differs between them fails here.
+capture="$here/scripts/release/create-mediabox-release.sh"
+keys="$(LC_ALL=C sed -n "s/^  printf '\(mpv-[a-z-]*\)\\\\t%s\\\\n' \\\\$/\1/p" "$capture")"
+reader="$(grep -F "grep -q \"^\$key\$(printf '\\t')present\$\"" "$verifier")"
+if [ "$(printf '%s\n' $keys | wc -l)" -ge 2 ] && [ -n "$reader" ]; then
+  for key in $keys; do
+    line="$(printf "$key\\t%s\\n" present)"
+    printf '%s\n' "$line" >"$work/cap.txt"
+    if grep -q "^$key$(printf '\t')present$" "$work/cap.txt"; then okay "capability $key: capture's line is the verifier's"
+    else report "capability $key: capture wrote '$line'"; fi
+    printf '%s\\tpresent\n' "$key" >"$work/cap.txt"
+    grep -q "^$key$(printf '\t')present$" "$work/cap.txt" \
+      && report "capability $key: a literal \\t was accepted" || okay "capability $key: a literal \\t is refused"
+  done
+else
+  report "capability: could not read the capture's formats ($keys) or the verifier's match"
+fi
+
 if [ "$failures" -eq 0 ]; then echo "RELEASE_SCOPE=PASS"; exit 0; fi
 echo "RELEASE_SCOPE=FAIL ($failures)"; exit 1

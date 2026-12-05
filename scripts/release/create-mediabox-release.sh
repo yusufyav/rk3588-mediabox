@@ -273,26 +273,8 @@ release_inventory "" "$PREFIX" "$M" "$elf_list"
 
 # systemd-closure.txt: every absolute path a unit names, classified. A unit
 # that starts something the release does not carry is a release that does not
-# start.
-{
-  echo "# unit<TAB>directive<TAB>path<TAB>class"
-  for u in "$STAGE"/rootfs/etc/systemd/system/*.service; do
-    un="$(basename "$u")"
-    grep -hoE '^(ExecStart|ExecStartPre|ExecStartPost|ExecStop|ExecStopPost|ExecReload|EnvironmentFile|WorkingDirectory)=[^ ]*' "$u" |
-      while IFS='=' read -r directive value; do
-        p="${value#-}"; p="${p#+}"
-        case "$p" in /*) ;; *) continue ;; esac
-        case "$p" in
-          "$PREFIX"/*) cls=RELEASE_ARTIFACT ;;
-          /etc/*)      cls=REPO_INSTALL_FILE ;;
-          /var/*|/run/*|/tmp/*) cls=RUNTIME_STATE ;;
-          /usr/*|/bin/*|/sbin/*|/lib/*) cls=OS_RUNTIME ;;
-          *) cls=UNCLASSIFIED ;;
-        esac
-        printf '%s\t%s\t%s\t%s\n' "$un" "$directive" "$p" "$cls"
-      done
-  done
-} >"$M/systemd-closure.txt"
+# start (release-scope.sh, release_systemd_closure).
+release_systemd_closure "$STAGE/rootfs/etc/systemd/system" "$PREFIX" >"$M/systemd-closure.txt"
 
 # runtime-packages.txt: the Debian packages that own the libraries and the
 # commands the product actually resolves. Derived from the closure above, not
@@ -483,13 +465,13 @@ n="$(awk -F'\t' '$4=="INVALID"' "$M/elf-closure.txt" | wc -l)"
 n="$(awk -F'\t' '$4=="UNCLASSIFIED"' "$M/systemd-closure.txt" | wc -l)"
 [ "$n" -eq 0 ] && g "unresolved unit paths ($n)" PASS || g "unresolved unit paths ($n)" FAIL
 
-# Every RELEASE_ARTIFACT path a unit names has to be in the manifest.
-missing=0
-while IFS=$'\t' read -r _ _ p cls; do
-  [ "$cls" = RELEASE_ARTIFACT ] || continue
-  grep -qF "	rootfs$p" "$M/artifact-manifest.tsv" || { echo "  unit path absent from manifest: $p"; missing=$((missing + 1)); }
-done < <(tail -n +2 "$M/systemd-closure.txt")
-[ "$missing" -eq 0 ] && g "unit paths in manifest ($missing)" PASS || g "unit paths in manifest ($missing)" FAIL
+# Every RELEASE_ARTIFACT path a unit names has to be in the manifest, as the
+# kind of thing the unit needs there (release-scope.sh,
+# release_unit_artifacts_missing): matched on the TSV's own fields.
+missing="$(release_unit_artifacts_missing "$M/systemd-closure.txt" "$M/artifact-manifest.tsv")"
+[ -z "$missing" ] || printf '  unit path absent from manifest: %s\n' $missing
+n="$(printf '%s' "$missing" | grep -c . || true)"
+[ "$n" -eq 0 ] && g "unit paths in manifest ($n)" PASS || g "unit paths in manifest ($n)" FAIL
 
 n="$(release_find "" "$PREFIX" -xtype l -print | wc -l)"
 [ "$n" -eq 0 ] && g "broken symlinks ($n)" PASS || g "broken symlinks ($n)" FAIL

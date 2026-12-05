@@ -1,0 +1,6 @@
+# python3 -m media.tests.subtitle_calibration 40 (Python 3.14.10, HEAD 05cd11d)
+offset     applied-right= 37/40 applied-WRONG=0 mean-windows= 20.5 mean-cpu= 0.58s
+linear     applied-right= 35/40 applied-WRONG=0 mean-windows= 20.7 mean-cpu= 0.67s
+cut        applied-right= 24/40 applied-WRONG=0 mean-windows= 26.0 mean-cpu= 1.46s
+cuts       applied-right=  8/40 applied-WRONG=0 mean-windows= 24.7 mean-cpu= 0.85s
+unrelated  applied-right=  0/40 applied-WRONG=0 mean-windows= 28.4 mean-cpu= 0.84s

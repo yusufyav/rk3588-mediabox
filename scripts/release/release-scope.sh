@@ -103,3 +103,51 @@ release_leftovers() {
     true
   } | sort -u
 }
+
+# release_systemd_closure <units-dir> <prefix>: every absolute path the units
+# in <units-dir> name, classified, as TSV on stdout:
+#   unit<TAB>directive<TAB>path<TAB>class
+# after one header line. RELEASE_ARTIFACT paths are the release's to carry.
+release_systemd_closure() {
+  local dir="$1" prefix="$2" u un directive value p cls
+  printf '# unit\tdirective\tpath\tclass\n'
+  for u in "$dir"/*.service; do
+    [ -f "$u" ] || continue
+    un="$(basename "$u")"
+    grep -hoE '^(ExecStart|ExecStartPre|ExecStartPost|ExecStop|ExecStopPost|ExecReload|EnvironmentFile|WorkingDirectory)=[^ ]*' "$u" |
+      while IFS='=' read -r directive value; do
+        p="${value#-}"; p="${p#+}"
+        case "$p" in /*) ;; *) continue ;; esac
+        case "$p" in
+          "$prefix"/*) cls=RELEASE_ARTIFACT ;;
+          /etc/*)      cls=REPO_INSTALL_FILE ;;
+          /var/*|/run/*|/tmp/*) cls=RUNTIME_STATE ;;
+          /usr/*|/bin/*|/sbin/*|/lib/*) cls=OS_RUNTIME ;;
+          *) cls=UNCLASSIFIED ;;
+        esac
+        printf '%s\t%s\t%s\t%s\n' "$un" "$directive" "$p" "$cls"
+      done
+  done
+}
+
+# release_unit_artifacts_missing <systemd-closure> <artifact-manifest>: each
+# RELEASE_ARTIFACT path the manifest does not carry as what the unit needs,
+# one per line. Matched on whole TSV fields -- the manifest's kind (1), mode
+# (2) and path (5) -- never as a substring of a line: a program a unit runs
+# is a file whose owner may execute it, a WorkingDirectory a directory, an
+# EnvironmentFile a file.
+release_unit_artifacts_missing() {
+  awk -F'\t' '
+    NR == FNR { kind[$5] = $1; mode[$5] = $2; next }
+    /^#/ || $4 != "RELEASE_ARTIFACT" { next }
+    {
+      path = "rootfs" $3
+      if ($2 ~ /^(Exec|ExecStart|ExecStartPre|ExecStartPost|ExecStop|ExecStopPost|ExecReload)$/)
+        ok = (kind[path] == "file" && int(substr(mode[path], length(mode[path]) - 2, 1)) % 2 == 1)
+      else if ($2 == "WorkingDirectory")
+        ok = (kind[path] == "dir")
+      else
+        ok = (kind[path] == "file")
+      if (!ok) print $3
+    }' "$2" "$1"
+}

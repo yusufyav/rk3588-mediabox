@@ -79,6 +79,7 @@ req_exec bin/mediabox-platform    "platform discovery"
 req_exec bin/mediabox-tv          "television interface"
 req_exec bin/mediabox-player      "player launcher"
 req_exec bin/mediabox-dvb         "DVB receiver"
+req_exec bin/mediabox-media-worker "media worker"
 req_exec bin/mediabox-browser-verify "browser decode verifier"
 req_dir  media-runtime            "media runtime"
 req_dir  media-runtime/lib        "media runtime libraries"
@@ -93,7 +94,9 @@ req_dir  mali-g24p0-runtime       "Mali runtime links"
 req_exec node/bin/node            "Node"
 req_file stremio-server/server.js "Stremio server"
 req_exec kodi/lib/kodi/kodi-gbm   "Kodi"
-req_dir  media                    "media worker package"
+# The Python reference the worker replaced, and the way back to it
+# (packaging/systemd/mediabox-media-worker.service).
+req_dir  media                    "media worker reference"
 req_dir  ui                       "interface assets"
 
 # DVB firmware is immutable product support data, not channel/user state.  A
@@ -276,7 +279,7 @@ if [ "$STATIC" = 1 ]; then
 else
   foreign=0; unres=0
   for b in player/bin/mpv kodi/lib/kodi/kodi-gbm bin/mediabox-tv bin/mediaboxd-rs \
-           bin/mediabox-platform node/bin/node media-runtime/bin/ffmpeg; do
+           bin/mediabox-platform bin/mediabox-media-worker node/bin/node media-runtime/bin/ffmpeg; do
     [ -x "$P/$b" ] || continue
     out="$(LD_LIBRARY_PATH="$MPVLD" ldd "$P/$b" 2>/dev/null || true)"
     foreign=$((foreign + $(printf '%s\n' "$out" | grep -c 'rk3588-screenbridge' || true)))
@@ -422,6 +425,224 @@ for f in etc/mediaboxd.toml etc/mediabox-library.json etc/mediabox-applications.
   [ -f "$ROOT/$f" ] && pass "integration $(basename "$f")" ok || fail "integration $f" "MISSING"
 done
 
+# ------------------------------------------------------------ the media worker
+#
+# The worker is a Rust binary now, and a file that is merely there and
+# executable says nothing: it has to be an AArch64 ELF64, the program its unit
+# runs, with every library it asks for resolvable -- and, on the board, the
+# very file the running service is.
+WORKER="$P/bin/mediabox-media-worker"
+WORKER_PATH=/opt/rk3588-mediabox/bin/mediabox-media-worker
+# elf_needed <file>: the shared objects an AArch64 ELF64 executable asks for
+# (DT_NEEDED), one per line, after checking the structure the loader relies
+# on; or one line "__bad__ <reason>" and status 1. Read with od and awk, the
+# way elf_runpath reads the runpath (and scripts/release/elf-runpath.py on the
+# capture side), so a clean image needs no binutils and no Python for it:
+#   * the ELF64 header: magic, little-endian, ELF version, ET_EXEC or ET_DYN
+#     (PIE), EM_AARCH64, a 64-byte header and 56-byte program headers;
+#   * the program header table, and every PT_LOAD, inside the file;
+#   * an executable PT_LOAD whose file-backed bytes hold the entry point;
+#   * one PT_DYNAMIC, inside a PT_LOAD, ended by DT_NULL, with DT_STRTAB and
+#     DT_STRSZ; the string table inside a PT_LOAD and the file, starting and
+#     ending with NUL; every DT_NEEDED a plain name inside it;
+#   * a PT_INTERP, an absolute path ending in its NUL, when anything is needed.
+# That the loader then finds each library is a question for the board (ldd
+# below), or for the capture that asked the golden board (elf-closure.txt).
+elf_needed() {
+  _f="$1"
+  _size="$(wc -c <"$_f" 2>/dev/null | tr -d ' ')"
+  _max=9007199254740991
+  if ! [ "$_size" -le "$_max" ] 2>/dev/null; then
+    echo "__bad__ ELF file size is unreadable or outside the supported integer range"
+    return 1
+  fi
+  # Reject values above 2^53-1 by their high bytes before AWK can round
+  # them. Each multiply and add in the remaining decode is then exact.
+  _u='
+    function u(o, l,   v, i) {
+      if (l == 8 && (b[o + 7] != 0 || b[o + 6] > 31)) return -1
+      v = 0
+      for (i = l - 1; i >= 0; i--) v = v * 256 + b[o + i]
+      return v
+    }
+    function fits(start, count, limit) {
+      return start >= 0 && count >= 0 && start <= limit && count <= limit - start
+    }'
+  _hdr="$(od -An -tu1 -v -N 64 "$_f" 2>/dev/null | awk -v size="$_size" "$_u"'
+    { for (i = 1; i <= NF; i++) b[n++] = $i }
+    END {
+      if (n < 64) { print "bad shorter than an ELF64 header (" size " bytes)"; exit }
+      if (b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70) { print "bad not an ELF file"; exit }
+      if (b[4] != 2) { print "bad not ELF64"; exit }
+      if (b[5] != 1) { print "bad not little-endian"; exit }
+      if (b[6] != 1 || u(20, 4) != 1) { print "bad not ELF version 1"; exit }
+      if (u(16, 2) != 2 && u(16, 2) != 3) { print "bad e_type " u(16, 2) " is not an executable or a PIE"; exit }
+      if (u(18, 2) != 183) { print "bad e_machine " u(18, 2) ", not AArch64 (183)"; exit }
+      if (u(52, 2) != 64 || u(54, 2) != 56) { print "bad header sizes " u(52, 2) "/" u(54, 2) ", not 64/56"; exit }
+      entry = u(24, 8); phoff = u(32, 8); phnum = u(56, 2)
+      if (entry < 0) { print "bad entry point outside the supported integer range"; exit }
+      if (phnum == 0) { print "bad no program headers"; exit }
+      # phnum is 16 bits, so this product is exact in AWK and in the shell.
+      if (phoff < 64 || !fits(phoff, 56 * phnum, size)) { print "bad the program header table is outside the file"; exit }
+      printf "ok %.0f %.0f %.0f\n", entry, phoff, phnum
+    }')"
+  set -- $_hdr
+  [ "${1:-}" = ok ] || { shift; echo "__bad__ ${*:-unreadable}"; return 1; }
+  _entry=$2 _phoff=$3 _phnum=$4
+
+  _ph="$(od -An -tu1 -v -j "$_phoff" -N "$((56 * _phnum))" "$_f" 2>/dev/null |
+    awk -v size="$_size" -v num="$_phnum" -v entry="$_entry" -v max="$_max" "$_u"'
+    { for (i = 1; i <= NF; i++) b[n++] = $i }
+    END {
+      if (n < 56 * num) { print "bad the program header table is cut short"; exit }
+      for (k = 0; k < num; k++) {
+        o = k * 56; t = u(o, 4); fl = u(o + 4, 4)
+        off = u(o + 8, 8); va = u(o + 16, 8); fs = u(o + 32, 8); ms = u(o + 40, 8)
+        if (t == 1) {
+          if (!fits(off, fs, size)) { print "bad PT_LOAD " k " is outside the file"; exit }
+          if (!fits(va, ms, max)) { print "bad PT_LOAD " k " virtual memory range outside the supported integer range"; exit }
+          if (fs > ms) { print "bad PT_LOAD " k " has more file bytes than memory"; exit }
+          lo[nl + 0] = off; lv[nl + 0] = va; lf[nl + 0] = fs; nl++
+          if (fl % 2 == 1 && entry >= va && entry - va < fs) x = 1
+        } else if (t == 2) { nd++; doff = off; dva = va; dsz = fs }
+        else if (t == 3) { ni++; ioff = off; isz = fs }
+      }
+      if (!x) { print "bad no executable PT_LOAD holds the entry point " entry; exit }
+      if (nd != 1) { print "bad " nd + 0 " PT_DYNAMIC segments, not one"; exit }
+      if (dsz < 16 || dsz % 16 || !fits(doff, dsz, size)) { print "bad PT_DYNAMIC is not a dynamic array inside the file"; exit }
+      for (k = 0; k < nl; k++)
+        if (doff >= lo[k] && dva >= lv[k] && fits(doff - lo[k], dsz, lf[k]) && dva - lv[k] == doff - lo[k]) d = 1
+      if (!d) { print "bad PT_DYNAMIC is not inside a PT_LOAD"; exit }
+      if (ni > 1) { print "bad " ni " PT_INTERP segments"; exit }
+      if (ni == 1 && (isz < 2 || !fits(ioff, isz, size))) { print "bad PT_INTERP is outside the file"; exit }
+      printf "ok %.0f %.0f %.0f %.0f\n", doff, dsz, (ni ? ioff : -1), (ni ? isz : 0)
+      for (k = 0; k < nl; k++) printf "LOAD %.0f %.0f %.0f\n", lo[k], lv[k], lf[k]
+    }')"
+  _first="$(printf '%s\n' "$_ph" | head -1)"
+  set -- $_first
+  [ "${1:-}" = ok ] || { shift; echo "__bad__ ${*:-unreadable program headers}"; return 1; }
+  _doff=$2 _dsz=$3 _ioff=$4 _isz=$5
+
+  _dyn="$(od -An -tu1 -v -j "$_doff" -N "$_dsz" "$_f" 2>/dev/null | awk "$_u"'
+    { for (i = 1; i <= NF; i++) b[n++] = $i }
+    END {
+      for (o = 0; o <= n - 16; o += 16) {
+        t = u(o, 8)
+        if (t == 0) { z = 1; break }
+        if (t != 1 && t != 5 && t != 10) continue
+        v = u(o + 8, 8)
+        if (v < 0) { print "bad dynamic tag " t " value outside the supported integer range"; exit }
+        if (t == 1) need = need sprintf(" %.0f", v)
+        else if (t == 5) { st++; strtab = v }
+        else if (t == 10) { ss++; strsz = v }
+      }
+      if (!z) { print "bad the dynamic array has no DT_NULL"; exit }
+      if (st != 1 || ss != 1) { print "bad the dynamic array names " st + 0 " DT_STRTAB and " ss + 0 " DT_STRSZ"; exit }
+      printf "ok %.0f %.0f%s\n", strtab, strsz, need
+    }')"
+  set -- $_dyn
+  [ "${1:-}" = ok ] || { shift; echo "__bad__ ${*:-unreadable dynamic array}"; return 1; }
+  _strtab=$2 _strsz=$3
+  shift 3
+  _need="$*"
+  [ -z "$_need" ] || [ "$_isz" -gt 0 ] || { echo "__bad__ libraries are needed but there is no PT_INTERP"; return 1; }
+
+  _stroff="$(printf '%s\n' "$_ph" | awk -v v="$_strtab" -v l="$_strsz" "$_u"'
+    $1 == "LOAD" && v >= $3 && fits(v - $3, l, $4) {
+      # This sum stays inside the already checked PT_LOAD file range.
+      printf "%.0f\n", $2 + (v - $3); exit
+    }')"
+  [ -n "$_stroff" ] && [ "$_strsz" -gt 0 ] ||
+    { echo "__bad__ the dynamic string table ($_strsz bytes at $_strtab) is not inside a PT_LOAD and the file"; return 1; }
+
+  if [ "$_isz" -gt 0 ]; then
+    _interp="$(od -An -tu1 -v -j "$_ioff" -N "$_isz" "$_f" 2>/dev/null | awk -v l="$_isz" '
+      { for (i = 1; i <= NF; i++) b[n++] = $i }
+      END {
+        if (n != l || b[l - 1] != 0 || b[0] != 47) exit
+        for (i = 0; i < l - 1; i++) { if (b[i] == 0 || b[i] < 33 || b[i] > 126) exit; s = s sprintf("%c", b[i]) }
+        print s
+      }')"
+    [ -n "$_interp" ] || { echo "__bad__ PT_INTERP is not an absolute path ending in NUL"; return 1; }
+  fi
+
+  od -An -tu1 -v -j "$_stroff" -N "$_strsz" "$_f" 2>/dev/null | awk -v l="$_strsz" -v need="$_need" '
+    { for (i = 1; i <= NF; i++) b[n++] = $i }
+    END {
+      if (n != l || b[0] != 0 || b[l - 1] != 0) { print "__bad__ the dynamic string table does not start and end with NUL"; exit 1 }
+      k = split(need, idx, " ")
+      for (j = 1; j <= k; j++) {
+        s = ""
+        for (i = idx[j]; i < l && b[i] != 0; i++) s = s sprintf("%c", b[i])
+        if (idx[j] >= l || s == "" || s !~ /^[A-Za-z0-9._+-]+$/) { print "__bad__ DT_NEEDED " idx[j] " is not a name in the string table"; exit 1 }
+        out[j] = s
+      }
+      for (j = 1; j <= k; j++) print out[j]
+    }'
+}
+if [ -f "$WORKER" ]; then
+  if needed="$(elf_needed "$WORKER")"; then
+    pass "media worker is AArch64" "ELF64 executable, entry and dynamic section sound, needs: $(printf '%s ' $needed)"
+  else
+    fail "media worker is AArch64" "${needed#__bad__ }"
+    needed=__bad__
+  fi
+fi
+worker_unit="$ETC/systemd/system/mediabox-media-worker.service"
+if [ -f "$worker_unit" ]; then
+  exec_start="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$worker_unit" | head -1)"
+  [ "$exec_start" = "$WORKER_PATH" ] && pass "media worker unit runs it" "$exec_start" \
+    || fail "media worker unit runs it" "ExecStart is '${exec_start:-none}', not $WORKER_PATH"
+fi
+if [ "$STATIC" = 1 ]; then
+  # What the capture's loader resolved for this binary, by its own path:
+  # every library its ELF names, once, found under a path of that name the
+  # product may use; and no record of it unresolved or out of place.
+  closure="${META:+$META/elf-closure.txt}"
+  if [ -z "$closure" ] || [ ! -f "$closure" ]; then
+    fail "media worker libraries" "no ELF closure in the archive"
+  # The header exactly as the capture writes it (create-mediabox-release.sh):
+  # the word <TAB>, not the character, for a reader of the file.
+  elif [ "$(head -1 "$closure")" != '# binary<TAB>soname<TAB>resolved<TAB>class' ]; then
+    fail "media worker libraries" "elf-closure.txt does not start with its header"
+  elif [ "${needed:-__bad__}" = __bad__ ]; then
+    fail "media worker libraries" "the worker's ELF names no libraries that can be read"
+  else
+    verdict="$(awk -F'\t' -v w="$WORKER_PATH" -v need="$(printf '%s ' $needed)" -v p=/opt/rk3588-mediabox/ '
+      NR > 1 && $1 == w {
+        rows++
+        if (NF != 4) { bad = bad " malformed record for " $2 ";"; next }
+        if ($4 == "INVALID") { bad = bad " " $2 " unresolved;"; next }
+        if ($4 != "OS_RUNTIME" && $4 != "PRIVATE_RUNTIME") { bad = bad " " $2 " resolved as " $4 ";"; next }
+        if ($3 !~ /^\//) { bad = bad " " $2 " resolved to no path;"; next }
+        if (($4 == "PRIVATE_RUNTIME") != (index($3, p) == 1)) { bad = bad " " $2 " is not " $4 " at " $3 ";"; next }
+        n = split($3, part, "/"); seen[$2]++; at[$2] = part[n]
+      }
+      END {
+        k = split(need, lib, " ")
+        for (j = 1; j <= k; j++) {
+          if (!seen[lib[j]]) bad = bad " " lib[j] " has no record;"
+          else if (seen[lib[j]] > 1) bad = bad " " lib[j] " is recorded " seen[lib[j]] " times;"
+          else if (at[lib[j]] != lib[j]) bad = bad " " lib[j] " resolved to a file of another name;"
+        }
+        if (bad != "") print "bad" bad
+        else printf "ok %d needed, %d records\n", k, rows
+      }' "$closure")"
+    case "$verdict" in
+      ok*) pass "media worker libraries" "${verdict#ok }, all resolved in the capture" ;;
+      *) fail "media worker libraries" "${verdict#bad }" ;;
+    esac
+  fi
+elif [ -x "$WORKER" ]; then
+  if libs="$(ldd "$WORKER" 2>&1)"; then
+    missing="$(printf '%s\n' "$libs" | awk '/not found/ { printf "%s ", $1 }')"
+    [ -z "$missing" ] && pass "media worker libraries" resolved \
+      || fail "media worker libraries" "not found: $missing"
+  else
+    fail "media worker libraries" "ldd: $(printf '%s' "$libs" | head -1)"
+  fi
+fi
+
 # -------------------------------------------------- and, on the board itself
 if [ "$STATIC" != 1 ]; then
   out=""
@@ -461,6 +682,23 @@ if [ "$STATIC" != 1 ]; then
     st="$(systemctl is-active "$u.service" 2>/dev/null || true)"
     [ "$st" = active ] && pass "$u running" "$st" || fail "$u running" "${st:-unknown}"
   done
+
+  # The running worker is the installed file, byte for byte.
+  wpid="$(systemctl show -p MainPID --value mediabox-media-worker.service 2>/dev/null || echo 0)"
+  if [ "${wpid:-0}" -gt 0 ] 2>/dev/null; then
+    wexe="$(readlink "/proc/$wpid/exe" 2>/dev/null || true)"
+    wsum="$(sha256sum "/proc/$wpid/exe" 2>/dev/null | cut -d' ' -f1)"
+    isum="$(sha256sum "$WORKER" 2>/dev/null | cut -d' ' -f1)"
+    if [ "$wexe" != "$WORKER" ]; then
+      fail "media worker process" "pid $wpid runs ${wexe:-unknown}, not $WORKER"
+    elif [ -n "$wsum" ] && [ "$wsum" = "$isum" ]; then
+      pass "media worker process" "pid $wpid, sha256 $wsum"
+    else
+      fail "media worker process" "pid $wpid runs ${wsum:-unreadable}, installed is ${isum:-unreadable}"
+    fi
+  else
+    fail "media worker process" "no main process"
+  fi
 
   # The interface and Kodi are declared incompatible: exactly one of them holds
   # the television, and while Kodi has it the interface is *supposed* to be

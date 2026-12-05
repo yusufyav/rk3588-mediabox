@@ -10,7 +10,13 @@ Before=mediaboxd-rs.service
 
 [Service]
 Type=simple
-Environment=PYTHONPATH=/opt/rk3588-mediabox
+# The worker is the Rust binary built by scripts/build-mediabox-media-worker.sh
+# (rust/crates/mediabox-media-worker). It takes the Python reference's options
+# by name and default, so the arguments below are the ones that reference ran
+# with. The reference itself stays in $prefix/media: putting the previous
+# ExecStart back (`python3 -m media.server` with PYTHONPATH=/opt/rk3588-mediabox)
+# is the way back, and `deploy-mediabox-v3.sh --only mediabox-media-worker`
+# writes a rollback that does exactly that.
 # ffprobe has to be on PATH, and it has to be one that speaks TLS.
 #
 # The worker probes every source before anything can play, and it finds ffprobe
@@ -36,7 +42,7 @@ EnvironmentFile=-/etc/mediabox-media-worker.env
 # starts, so nothing it runs inherits them. Absent, the provider is simply off.
 # docs/subtitles.md, "OpenSubtitles.com".
 EnvironmentFile=-/etc/mediabox-opensubtitles.env
-ExecStart=/usr/bin/python3 -m media.server --bind 127.0.0.1 --port 8790 --streaming-server http://127.0.0.1:11470 --state /var/lib/mediabox-media-worker/stremio-session.json --base-url http://127.0.0.1:8790 --loopback-base-url http://127.0.0.1:8790 --library /etc/mediabox-library.json --allow-file-prefix /opt/rk3588-mediabox/assets/
+ExecStart=/opt/rk3588-mediabox/bin/mediabox-media-worker --bind 127.0.0.1 --port 8790 --streaming-server http://127.0.0.1:11470 --state /var/lib/mediabox-media-worker/stremio-session.json --base-url http://127.0.0.1:8790 --loopback-base-url http://127.0.0.1:8790 --library /etc/mediabox-library.json --allow-file-prefix /opt/rk3588-mediabox/assets/
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
@@ -53,7 +59,18 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectClock=true
-RestrictSUIDSGID=true
+# Off, and only here. The worker opens a file:// source with openat2
+# (RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS) and refuses local files without
+# it; systemd's RestrictSUIDSGID= filter answers every openat2 with ENOSYS,
+# because it cannot read openat2's mode out of its structure (systemd
+# issue 38711; measured on systemd 257.13). A SystemCallFilter= allowlist
+# does not lift it. What is given up: this service may create set-user-ID
+# and set-group-ID files where it can write -- its state directory
+# /var/lib/mediabox-media-worker (0750 root:root) and the private /tmp and
+# /var/tmp PrivateTmp gives it alone; ProtectSystem=strict keeps everything
+# else read-only. It already runs as root with NoNewPrivileges=true.
+# Approved by the owner, 2026-12-02.
+RestrictSUIDSGID=false
 LockPersonality=true
 RestrictRealtime=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

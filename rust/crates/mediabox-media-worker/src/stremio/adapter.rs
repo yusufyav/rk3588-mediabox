@@ -1,0 +1,1815 @@
+//! The headless Stremio adapter (`media/stremio/adapter.py`).
+//!
+//! MediaBox's whole dependency on Stremio, and a data dependency only: an
+//! HTTP API for accounts and addons, the addon protocol for content, and the
+//! local streaming server for turning torrents into URLs. No page is opened
+//! and no upstream script is run.
+
+use super::addons::{AddonClient, addons_supporting, parse_manifest, parse_stream};
+use super::api::{SessionStore, StoredSession, StremioApi};
+use super::clock::{self, Moment};
+use super::library_state::{self, Record};
+use super::local_search::{LocalSearch, MAX_RESULTS};
+use super::models::{
+    Addon, AddonCatalog, Meta, MetaPreview, ResolvedStream, SessionStatus, Stream, StreamKind,
+    Subtitle,
+};
+use super::server::{StreamingServer, is_upstream};
+use super::watched::{WatchedBitField, ordered_video_ids};
+use crate::error::MediaError;
+use crate::log;
+use crate::py;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+const LOGGER: &str = "media.stremio.adapter";
+
+/// The account's own library, as opposed to the appliance's manifest.
+pub const STREMIO_LIBRARY_ADDON_ID: &str = "stremio.library";
+/// stremio-core's `CATALOG_PREVIEW_SIZE`.
+pub const CONTINUE_WATCHING_SIZE: usize = 100;
+
+/// The longest a title's first reply waits for its addons.
+pub const STREAM_FIRST_REPLY: f64 = 2.0;
+/// The longest a reply waits for an addon a previous reply went out without.
+pub const STREAM_DEADLINE: f64 = 6.0;
+/// How long a late answer is kept for the next request for the same title.
+pub const LATE_ANSWER_SECONDS: f64 = 120.0;
+/// How long an addon whose catalogue just hung is left off the home screen.
+pub const ADDON_PENALTY_SECONDS: f64 = 300.0;
+/// How long the addon collection is reused before it is fetched again.
+pub const ADDON_CACHE_SECONDS: f64 = 300.0;
+/// How long the account's picture is kept.
+pub const AVATAR_CACHE_SECONDS: f64 = 3600.0;
+/// How long a subtitle addon whose answer cannot be a subtitle list is left
+/// out of the subtitle search.
+pub const SUBTITLE_ADDON_SUSPEND_SECONDS: f64 = 6.0 * 3600.0;
+pub const HOME_CATALOGS_PER_ADDON: usize = 4;
+pub const HOME_ITEMS_PER_CATALOG: usize = 20;
+pub const HOME_FAN_OUT: usize = 8;
+pub const HOME_DEADLINE: f64 = 6.0;
+pub const SEARCH_RESULTS_PER_CATALOG: usize = 20;
+pub const META_CACHE_SECONDS: f64 = 600.0;
+pub const META_CACHE_SIZE: usize = 64;
+pub const SEARCH_FAN_OUT: usize = 8;
+pub const SEARCH_DEADLINE: f64 = 8.0;
+
+/// The waits above, per adapter, so a test can shorten them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timings {
+    pub stream_first_reply: f64,
+    pub stream_deadline: f64,
+    pub home_deadline: f64,
+    pub search_deadline: f64,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            stream_first_reply: STREAM_FIRST_REPLY,
+            stream_deadline: STREAM_DEADLINE,
+            home_deadline: HOME_DEADLINE,
+            search_deadline: SEARCH_DEADLINE,
+        }
+    }
+}
+
+/// A series episode id is `{seriesId}:{season}:{episode}`.
+pub fn video_id_for(item_id: &str, season: i64, episode: i64) -> String {
+    format!("{item_id}:{season}:{episode}")
+}
+
+/// A string, or nothing: numbers become strings, everything else is dropped.
+fn text(value: Option<&Value>) -> Option<String> {
+    match value {
+        None | Some(Value::Null | Value::Object(_) | Value::Array(_) | Value::Bool(_)) => None,
+        Some(value) => {
+            let text = py::py_str(value);
+            let stripped = py::strip(&text);
+            (!stripped.is_empty()).then(|| stripped.to_string())
+        }
+    }
+}
+
+/// A position in milliseconds, or nothing; negative is "never written".
+fn as_millis(value: Option<&Value>) -> Option<i64> {
+    value.and_then(py::int_of).filter(|millis| *millis >= 0)
+}
+
+fn truthy(value: Option<&Value>) -> bool {
+    value.is_some_and(py::truthy)
+}
+
+fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
+}
+
+/// stremio-core's `LibraryItem::is_in_continue_watching`, and `!is_live()`.
+fn in_continue_watching(record: &Map<String, Value>, removed: bool, temp: bool) -> bool {
+    let kind = record.get("type").and_then(Value::as_str);
+    let live = object(record.get("behaviorHints")).and_then(|hints| hints.get("isLive"))
+        == Some(&Value::Bool(true));
+    if matches!(kind, Some("other" | "tv")) || live {
+        return false;
+    }
+    let offset = object(record.get("state")).and_then(|state| as_millis(state.get("timeOffset")));
+    (!removed || temp) && offset.unwrap_or(0) > 0
+}
+
+/// One library record in the catalogue preview shape, or nothing.
+pub fn library_preview(record: &Map<String, Value>) -> Option<Value> {
+    let item_id = match record.get("_id") {
+        Some(value) if py::truthy(value) => value,
+        _ => record.get("id").filter(|value| py::truthy(value))?,
+    };
+    let name = record.get("name").filter(|value| py::truthy(value))?;
+    let empty = Map::new();
+    let state = object(record.get("state")).unwrap_or(&empty);
+    let kind = match record.get("type") {
+        Some(value) if py::truthy(value) => value.clone(),
+        _ => json!("movie"),
+    };
+    let field = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
+    Some(json!({
+        "id": py::py_str(item_id),
+        "type": kind,
+        "name": py::py_str(name),
+        "poster": field("poster"),
+        "background": field("background"),
+        "logo": field("logo"),
+        "description": null,
+        "releaseInfo": text(record.get("year")),
+        "imdbRating": null,
+        "genres": [],
+        "addonId": STREMIO_LIBRARY_ADDON_ID,
+        "state": {
+            "timeOffset": as_millis(state.get("timeOffset")),
+            "duration": as_millis(state.get("duration")),
+            "lastWatched": text(state.get("lastWatched")),
+            "timesWatched": as_millis(state.get("timesWatched")).unwrap_or(0),
+            "added": text(record.get("_ctime")),
+            "inLibrary": !truthy(record.get("removed")) && !truthy(record.get("temp")),
+        },
+    }))
+}
+
+/// How far a title has been watched, from its record and, for a series, the
+/// episode list its watched bits index.
+pub fn watch_state_of(record: Option<&Map<String, Value>>, meta: Option<&Meta>) -> Value {
+    let empty = Map::new();
+    let state = record
+        .and_then(|record| object(record.get("state")))
+        .unwrap_or(&empty);
+    let removed = record.is_none_or(|record| truthy(record.get("removed")));
+    let temp = record.is_some_and(|record| truthy(record.get("temp")));
+    let watched = match meta.filter(|meta| !meta.videos.is_empty()) {
+        Some(meta) => WatchedBitField::parse(
+            state.get("watched").and_then(Value::as_str),
+            ordered_video_ids(&meta.videos),
+        )
+        .watched_ids(),
+        None => Vec::new(),
+    };
+    json!({
+        "known": record.is_some(),
+        "inLibrary": record.is_some() && !removed && !temp,
+        "videoId": text(state.get("video_id")),
+        "timeOffset": as_millis(state.get("timeOffset")),
+        "duration": as_millis(state.get("duration")),
+        "timesWatched": as_millis(state.get("timesWatched")).unwrap_or(0),
+        "flaggedWatched": as_millis(state.get("flaggedWatched")).is_some_and(|n| n != 0),
+        "lastWatched": text(state.get("lastWatched")),
+        "watched": watched,
+    })
+}
+
+/// The account surface the adapter uses (`StremioAPI`). A test hands in its
+/// own; the defaults are an account with nothing in it.
+pub trait Account: Send + Sync {
+    fn session(&self) -> StoredSession {
+        StoredSession::default()
+    }
+    fn login(
+        &self,
+        _email: Option<&Value>,
+        _password: Option<&Value>,
+    ) -> Result<StoredSession, MediaError> {
+        Err(MediaError::upstream("login is not available"))
+    }
+    fn logout(&self) {}
+    fn get_user(&self) -> Result<Option<Map<String, Value>>, MediaError> {
+        Ok(None)
+    }
+    fn addon_collection(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
+        Ok(Vec::new())
+    }
+    fn library(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
+        Ok(Vec::new())
+    }
+    fn library_item(&self, _item_id: &str) -> Result<Option<Map<String, Value>>, MediaError> {
+        Ok(None)
+    }
+    fn datastore_put(&self, _changes: Vec<Value>) -> Result<(), MediaError> {
+        Ok(())
+    }
+    /// [`Self::library_item`] as the account `auth_key` names; an account
+    /// with one session only (a test's) reads its own.
+    fn library_item_as(
+        &self,
+        _auth_key: Option<&str>,
+        item_id: &str,
+    ) -> Result<Option<Map<String, Value>>, MediaError> {
+        self.library_item(item_id)
+    }
+    /// [`Self::datastore_put`] to the account `auth_key` names.
+    fn datastore_put_as(
+        &self,
+        _auth_key: Option<&str>,
+        changes: Vec<Value>,
+    ) -> Result<(), MediaError> {
+        self.datastore_put(changes)
+    }
+    fn timeout_seconds(&self) -> f64 {
+        15.0
+    }
+}
+
+impl Account for StremioApi {
+    fn session(&self) -> StoredSession {
+        self.store.get()
+    }
+    fn login(
+        &self,
+        email: Option<&Value>,
+        password: Option<&Value>,
+    ) -> Result<StoredSession, MediaError> {
+        StremioApi::login(self, email, password)
+    }
+    fn logout(&self) {
+        StremioApi::logout(self);
+    }
+    fn get_user(&self) -> Result<Option<Map<String, Value>>, MediaError> {
+        StremioApi::get_user(self)
+    }
+    fn addon_collection(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
+        StremioApi::addon_collection(self)
+    }
+    fn library(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
+        StremioApi::library(self)
+    }
+    fn library_item(&self, item_id: &str) -> Result<Option<Map<String, Value>>, MediaError> {
+        StremioApi::library_item(self, item_id)
+    }
+    fn datastore_put(&self, changes: Vec<Value>) -> Result<(), MediaError> {
+        StremioApi::datastore_put(self, changes)
+    }
+    fn library_item_as(
+        &self,
+        auth_key: Option<&str>,
+        item_id: &str,
+    ) -> Result<Option<Map<String, Value>>, MediaError> {
+        StremioApi::library_item_as(self, auth_key, item_id)
+    }
+    fn datastore_put_as(
+        &self,
+        auth_key: Option<&str>,
+        changes: Vec<Value>,
+    ) -> Result<(), MediaError> {
+        StremioApi::datastore_put_as(self, auth_key, changes)
+    }
+    fn timeout_seconds(&self) -> f64 {
+        self.timeout_seconds
+    }
+}
+
+/// The addon protocol surface the adapter uses (`AddonClient`).
+pub trait AddonSource: Send + Sync {
+    fn catalog(
+        &self,
+        _addon: &Addon,
+        _type_name: &str,
+        _catalog_id: &str,
+        _extra: &[(String, String)],
+    ) -> Result<Vec<MetaPreview>, MediaError> {
+        Ok(Vec::new())
+    }
+    fn meta(
+        &self,
+        _addon: &Addon,
+        _type_name: &str,
+        _item_id: &str,
+    ) -> Result<Option<Meta>, MediaError> {
+        Ok(None)
+    }
+    fn streams(
+        &self,
+        _addon: &Addon,
+        _type_name: &str,
+        _item_id: &str,
+    ) -> Result<Vec<Stream>, MediaError> {
+        Ok(Vec::new())
+    }
+    fn subtitles(
+        &self,
+        _addon: &Addon,
+        _type_name: &str,
+        _item_id: &str,
+        _extra: &[(String, String)],
+    ) -> Result<Vec<Subtitle>, MediaError> {
+        Ok(Vec::new())
+    }
+}
+
+impl AddonSource for AddonClient {
+    fn catalog(
+        &self,
+        addon: &Addon,
+        type_name: &str,
+        catalog_id: &str,
+        extra: &[(String, String)],
+    ) -> Result<Vec<MetaPreview>, MediaError> {
+        AddonClient::catalog(self, addon, type_name, catalog_id, extra)
+    }
+    fn meta(
+        &self,
+        addon: &Addon,
+        type_name: &str,
+        item_id: &str,
+    ) -> Result<Option<Meta>, MediaError> {
+        AddonClient::meta(self, addon, type_name, item_id)
+    }
+    fn streams(
+        &self,
+        addon: &Addon,
+        type_name: &str,
+        item_id: &str,
+    ) -> Result<Vec<Stream>, MediaError> {
+        AddonClient::streams(self, addon, type_name, item_id)
+    }
+    fn subtitles(
+        &self,
+        addon: &Addon,
+        type_name: &str,
+        item_id: &str,
+        extra: &[(String, String)],
+    ) -> Result<Vec<Subtitle>, MediaError> {
+        AddonClient::subtitles(self, addon, type_name, item_id, extra)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogRow {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub catalog_id: String,
+    pub kind: String,
+    pub name: String,
+    pub items: Vec<MetaPreview>,
+    /// Why this catalogue has nothing to show, when it failed.
+    pub error: Option<String>,
+}
+
+impl CatalogRow {
+    pub fn as_json(&self) -> Value {
+        json!({
+            "addonId": self.addon_id,
+            "addonName": self.addon_name,
+            "catalogId": self.catalog_id,
+            "type": self.kind,
+            "name": self.name,
+            "items": self.items.iter().map(MetaPreview::as_json).collect::<Vec<_>>(),
+            "error": self.error,
+        })
+    }
+}
+
+type AskKey = (String, String, String);
+
+#[derive(Debug, Default)]
+struct AskState {
+    done: bool,
+    /// What the addon answered; `None` until then, and if it failed.
+    streams: Option<Vec<Stream>>,
+    finished_at: Option<f64>,
+    /// A reply went out without this answer.
+    outlived: bool,
+}
+
+/// One addon's request for one title's streams, which may outlive the reply
+/// it was made for. Its state changes only under the adapter's lock.
+#[derive(Debug)]
+struct StreamAsk {
+    key: AskKey,
+    state: Mutex<AskState>,
+}
+
+impl StreamAsk {
+    fn state(&self) -> MutexGuard<'_, AskState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The account's picture, when it was read, and for which sign-in.
+    avatar: Option<(Option<String>, f64, String)>,
+    addons: Arc<Vec<Addon>>,
+    addons_fetched_at: Option<f64>,
+    /// Catalogues that just hung on the home screen, and when.
+    home_failures: HashMap<String, f64>,
+    stream_asks: HashMap<AskKey, Arc<StreamAsk>>,
+    meta_cache: HashMap<(String, String), (f64, Meta)>,
+    /// Subtitle addons left out: id -> (until, why).
+    subtitle_suspended: HashMap<String, (f64, String)>,
+    /// What each subtitle addon did on the last search, in order.
+    subtitle_sources: Vec<Value>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// Told whenever one addon's stream request finishes.
+    stream_answered: Condvar,
+}
+
+pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+fn monotonic() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        + 1000.0
+}
+
+/// What the adapter is built from (`HeadlessStremio.__init__`).
+#[derive(Debug, Clone)]
+pub struct StremioConfig {
+    pub streaming_server_url: String,
+    pub api_url: String,
+    pub session_path: Option<String>,
+    pub timeout_seconds: f64,
+    /// What an addon may be (the public rules of the media source policy).
+    pub source_policy: crate::security::SourcePolicy,
+}
+
+impl Default for StremioConfig {
+    fn default() -> Self {
+        Self {
+            streaming_server_url: "http://127.0.0.1:11470".into(),
+            api_url: super::api::DEFAULT_API_URL.into(),
+            session_path: None,
+            timeout_seconds: 15.0,
+            source_policy: crate::security::SourcePolicy::default(),
+        }
+    }
+}
+
+/// `os.path.dirname`.
+fn dirname(path: &str) -> &str {
+    let head = &path[..path.rfind('/').map_or(0, |at| at + 1)];
+    if !head.is_empty() && !head.bytes().all(|b| b == b'/') {
+        head.trim_end_matches('/')
+    } else {
+        head
+    }
+}
+
+pub struct HeadlessStremio {
+    pub api: Arc<dyn Account>,
+    pub addons_client: Arc<dyn AddonSource>,
+    pub server: StreamingServer,
+    pub local_search: LocalSearch,
+    pub timings: Timings,
+    clock: Clock,
+    shared: Arc<Shared>,
+    /// One lock per stripe of (account, title): a read-modify-write of one
+    /// record holds its stripe from the read to the write. Fixed in number,
+    /// so the map of locks never grows.
+    record_locks: Arc<[Mutex<()>; RECORD_LOCK_STRIPES]>,
+}
+
+/// Stripes of the record locks.
+pub const RECORD_LOCK_STRIPES: usize = 64;
+
+impl HeadlessStremio {
+    pub fn new(config: &StremioConfig) -> Self {
+        Self::with_clock(config, Arc::new(monotonic))
+    }
+
+    pub fn with_clock(config: &StremioConfig, clock: Clock) -> Self {
+        let mut api = StremioApi::new(
+            &config.api_url,
+            SessionStore::new(config.session_path.as_deref()),
+        );
+        api.timeout_seconds = config.timeout_seconds;
+        let mut server = StreamingServer::new(&config.streaming_server_url);
+        server.timeout_seconds = config.timeout_seconds;
+        // The feed the search box suggests from, kept beside the session file.
+        let feed = config
+            .session_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                let directory = dirname(path);
+                if directory.is_empty() {
+                    "search-feed.json".to_string()
+                } else {
+                    format!("{directory}/search-feed.json")
+                }
+            });
+        Self {
+            api: Arc::new(api),
+            addons_client: Arc::new(AddonClient {
+                timeout_seconds: config.timeout_seconds,
+                policy: config.source_policy.public_only(),
+            }),
+            server,
+            local_search: LocalSearch::new(feed),
+            timings: Timings::default(),
+            clock,
+            record_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            shared: Arc::new(Shared {
+                state: Mutex::default(),
+                stream_answered: Condvar::new(),
+            }),
+        }
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Installs a collection as if it had just been fetched.
+    pub fn set_addons(&self, addons: Vec<Addon>) {
+        let now = self.now();
+        let mut state = self.lock();
+        state.addons = Arc::new(addons);
+        state.addons_fetched_at = Some(now);
+    }
+
+    // ------------------------------------------------------------- session
+
+    pub fn session_status(&self) -> Result<SessionStatus, MediaError> {
+        let stored = self.api.session();
+        let mut notes = Vec::new();
+        let mut api_reachable = true;
+        let addons = match self.addons(false) {
+            Ok(addons) => addons.len(),
+            Err(error) if is_upstream(&error) => {
+                api_reachable = false;
+                notes.push(format!("the Stremio API is unreachable: {}", error.message));
+                0
+            }
+            Err(error) => return Err(error),
+        };
+        let version = self.server.version()?;
+        if version.is_none() {
+            notes.push(
+                "the local streaming server is not answering; addon-hosted streams still play, torrents do not"
+                    .into(),
+            );
+        }
+        let signed_in = stored
+            .auth_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty());
+        if !signed_in {
+            notes.push(
+                "no Stremio account is signed in; Stremio's default addon collection is in use"
+                    .into(),
+            );
+        }
+        Ok(SessionStatus {
+            authenticated: signed_in,
+            user_id: stored.user_id.clone(),
+            email: stored.email.clone(),
+            avatar: self.account_avatar(stored.auth_key.as_deref())?,
+            addon_count: addons,
+            streaming_server_reachable: version.is_some(),
+            streaming_server_version: version,
+            api_reachable,
+            notes,
+        })
+    }
+
+    /// The account's picture, read from Stremio at most once an hour.
+    pub fn account_avatar(&self, auth_key: Option<&str>) -> Result<Option<String>, MediaError> {
+        let Some(auth_key) = auth_key.filter(|key| !key.is_empty()) else {
+            self.lock().avatar = None;
+            return Ok(None);
+        };
+        let now = self.now();
+        let cached = self.lock().avatar.clone();
+        if let Some((avatar, at, key)) = &cached
+            && key == auth_key
+            && now - at < AVATAR_CACHE_SECONDS
+        {
+            return Ok(avatar.clone());
+        }
+        let avatar = match self.api.get_user() {
+            Ok(user) => user
+                .and_then(|user| {
+                    user.get("avatar")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .map(|avatar| py::strip(&avatar).to_string())
+                .filter(|avatar| !avatar.is_empty()),
+            // Unreachable is not "no picture": keep what was read before.
+            Err(error) if is_upstream(&error) => cached
+                .filter(|(_, _, key)| key == auth_key)
+                .and_then(|(avatar, _, _)| avatar),
+            Err(error) => return Err(error),
+        };
+        self.lock().avatar = Some((avatar.clone(), now, auth_key.to_string()));
+        Ok(avatar)
+    }
+
+    pub fn login(
+        &self,
+        email: Option<&Value>,
+        password: Option<&Value>,
+    ) -> Result<SessionStatus, MediaError> {
+        self.api.login(email, password)?;
+        self.invalidate_addons();
+        self.session_status()
+    }
+
+    pub fn logout(&self) -> Result<SessionStatus, MediaError> {
+        self.api.logout();
+        self.invalidate_addons();
+        self.session_status()
+    }
+
+    // -------------------------------------------------------------- addons
+
+    pub fn invalidate_addons(&self) {
+        let mut state = self.lock();
+        state.addons = Arc::default();
+        state.addons_fetched_at = None;
+    }
+
+    pub fn addons(&self, refresh: bool) -> Result<Arc<Vec<Addon>>, MediaError> {
+        let now = self.now();
+        {
+            let state = self.lock();
+            let fresh = !state.addons.is_empty()
+                && state
+                    .addons_fetched_at
+                    .is_some_and(|at| now - at < ADDON_CACHE_SECONDS);
+            if fresh && !refresh {
+                return Ok(Arc::clone(&state.addons));
+            }
+        }
+        let entries = self.api.addon_collection()?;
+        let mut parsed = Vec::new();
+        for entry in entries {
+            match (entry.get("manifest"), entry.get("transportUrl")) {
+                (Some(Value::Object(manifest)), Some(Value::String(transport))) => {
+                    parsed.push(parse_manifest(transport, manifest));
+                }
+                _ => continue,
+            }
+        }
+        let parsed = Arc::new(parsed);
+        let mut state = self.lock();
+        state.addons = Arc::clone(&parsed);
+        state.addons_fetched_at = Some(now);
+        Ok(parsed)
+    }
+
+    pub fn addon_by_id(&self, addon_id: &str) -> Result<Addon, MediaError> {
+        self.addons(false)?
+            .iter()
+            .find(|addon| addon.id == addon_id)
+            .cloned()
+            .ok_or_else(|| {
+                MediaError::not_found(format!(
+                    "no installed addon with id {}",
+                    py::repr_str(addon_id)
+                ))
+            })
+    }
+
+    // ----------------------------------------------------------- catalogue
+
+    pub fn catalog(
+        &self,
+        type_name: &str,
+        catalog_id: &str,
+        addon_id: Option<&str>,
+        extra: &[(String, String)],
+        limit: Option<usize>,
+    ) -> Result<Vec<MetaPreview>, MediaError> {
+        let candidates: Vec<Addon> = match addon_id.filter(|id| !id.is_empty()) {
+            Some(addon_id) => vec![self.addon_by_id(addon_id)?],
+            None => self
+                .addons(false)?
+                .iter()
+                .filter(|addon| {
+                    addon
+                        .catalogs
+                        .iter()
+                        .any(|c| c.kind == type_name && c.id == catalog_id)
+                })
+                .cloned()
+                .collect(),
+        };
+        if candidates.is_empty() {
+            return Err(MediaError::not_found(format!(
+                "no installed addon offers the {type_name}/{catalog_id} catalogue"
+            )));
+        }
+        let mut errors = Vec::new();
+        for addon in &candidates {
+            match self
+                .addons_client
+                .catalog(addon, type_name, catalog_id, extra)
+            {
+                Ok(mut items) => {
+                    if let Some(limit) = limit.filter(|limit| *limit > 0) {
+                        items.truncate(limit);
+                    }
+                    return Ok(items);
+                }
+                Err(error) if is_upstream(&error) => {
+                    errors.push(format!("{}: {}", addon.name, error.message));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(MediaError::upstream(format!(
+            "the {type_name}/{catalog_id} catalogue could not be fetched"
+        ))
+        .with_details(json!({"errors": errors})))
+    }
+
+    /// Catalogue rows for a home surface, gathered from every addon at once,
+    /// in the order the manifests declare them. A failing addon costs its own
+    /// rows; one that hangs past the deadline is left off for a while.
+    pub fn home(&self, types: &[String]) -> Result<Vec<CatalogRow>, MediaError> {
+        let mut jobs: Vec<(Addon, AddonCatalog)> = Vec::new();
+        for addon in self.addons(false)?.iter() {
+            if self.home_penalised(&addon.id) {
+                continue;
+            }
+            let mut taken = 0;
+            for catalog in &addon.catalogs {
+                if taken >= HOME_CATALOGS_PER_ADDON {
+                    break;
+                }
+                if !types.is_empty() && !types.contains(&catalog.kind) {
+                    continue;
+                }
+                if !catalog.extra_required.is_empty() {
+                    continue;
+                }
+                jobs.push((addon.clone(), catalog.clone()));
+                taken += 1;
+            }
+        }
+
+        let client = Arc::clone(&self.addons_client);
+        let clock = Arc::clone(&self.clock);
+        let ask = move |addon: &Addon, catalog: &AddonCatalog| {
+            let began = clock();
+            let answered = client.catalog(addon, &catalog.kind, &catalog.id, &[]);
+            log::info(
+                LOGGER,
+                &format!(
+                    "Home row {}/{} took {:.0} ms",
+                    addon.id,
+                    catalog.id,
+                    (clock() - began) * 1000.0
+                ),
+            );
+            answered
+        };
+        let deadline = self.timings.home_deadline;
+        let (results, answered) = self.fan_out(&jobs, Arc::new(ask), HOME_FAN_OUT, deadline);
+
+        for (index, done) in answered.iter().enumerate() {
+            let (addon, catalog) = &jobs[index];
+            if let Some(Err(error)) = &results[index] {
+                log::info(
+                    LOGGER,
+                    &format!(
+                        "Home row {}/{} unavailable: {}",
+                        addon.id, catalog.id, error.message
+                    ),
+                );
+            }
+            if !done {
+                log::info(
+                    LOGGER,
+                    &format!(
+                        "Home row {}/{} did not answer within {deadline:.0}s",
+                        addon.id, catalog.id
+                    ),
+                );
+                let now = self.now();
+                self.lock().home_failures.insert(addon.id.clone(), now);
+            }
+        }
+
+        let mut rows = Vec::new();
+        for ((addon, catalog), result) in jobs.into_iter().zip(results) {
+            let Some(Ok(mut items)) = result else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            items.truncate(HOME_ITEMS_PER_CATALOG);
+            rows.push(CatalogRow {
+                name: catalog
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                addon_id: addon.id,
+                addon_name: addon.name,
+                catalog_id: catalog.id,
+                kind: catalog.kind,
+                items,
+                error: None,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Every searchable catalogue asked once, all at the same time. A
+    /// catalogue that answered with nothing is left out; one that failed or
+    /// did not answer keeps its row with the reason.
+    pub fn search(
+        &self,
+        query: Option<&str>,
+        types: Option<&[String]>,
+    ) -> Result<Vec<CatalogRow>, MediaError> {
+        let Some(query) = query.filter(|q| !py::strip(q).is_empty()) else {
+            return Err(MediaError::invalid_request("a search needs a query"));
+        };
+        let text: String = py::strip(query).chars().take(200).collect();
+        let wanted = types.filter(|types| !types.is_empty());
+        let mut jobs = Vec::new();
+        for addon in self.addons(false)?.iter() {
+            for catalog in &addon.catalogs {
+                if catalog.supports_search() && wanted.is_none_or(|w| w.contains(&catalog.kind)) {
+                    jobs.push((addon.clone(), catalog.clone()));
+                }
+            }
+        }
+        let client = Arc::clone(&self.addons_client);
+        let extra = vec![("search".to_string(), text)];
+        let ask = move |addon: &Addon, catalog: &AddonCatalog| {
+            client.catalog(addon, &catalog.kind, &catalog.id, &extra)
+        };
+        let (results, answered) = self.fan_out(
+            &jobs,
+            Arc::new(ask),
+            SEARCH_FAN_OUT,
+            self.timings.search_deadline,
+        );
+
+        let mut rows = Vec::new();
+        for (((addon, catalog), result), done) in jobs.into_iter().zip(results).zip(answered) {
+            let mut error = None;
+            let mut items = Vec::new();
+            match result {
+                _ if !done => error = Some("yanıt vermedi".to_string()),
+                Some(Err(failure)) => {
+                    log::info(
+                        LOGGER,
+                        &format!(
+                            "Search on {}/{} failed: {}",
+                            addon.id, catalog.id, failure.message
+                        ),
+                    );
+                    error = Some("yanıt vermedi".to_string());
+                }
+                Some(Ok(found)) => items = found,
+                None => {}
+            }
+            if items.is_empty() && error.is_none() {
+                continue;
+            }
+            items.truncate(SEARCH_RESULTS_PER_CATALOG);
+            rows.push(CatalogRow {
+                name: catalog
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                addon_id: addon.id,
+                addon_name: addon.name,
+                catalog_id: catalog.id,
+                kind: catalog.kind,
+                items,
+                error,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// What Discover can browse: every catalogue whose required extras can
+    /// all be given their first option, with the extras that can be chosen
+    /// (those with options, less `skip`).
+    pub fn discover_catalogs(&self) -> Result<Vec<Value>, MediaError> {
+        let mut found = Vec::new();
+        for addon in self.addons(false)?.iter() {
+            'catalogs: for catalog in &addon.catalogs {
+                let mut defaults = Map::new();
+                for name in &catalog.extra_required {
+                    let Some(first) = catalog.options_for(name).first() else {
+                        continue 'catalogs;
+                    };
+                    defaults.insert(name.clone(), Value::String(first.clone()));
+                }
+                let extra: Vec<Value> = catalog
+                    .extra_options
+                    .iter()
+                    .filter(|(name, options)| name != "skip" && !options.is_empty())
+                    .map(|(name, options)| {
+                        json!({
+                            "name": name,
+                            "required": catalog.extra_required.contains(name),
+                            "options": options,
+                        })
+                    })
+                    .collect();
+                found.push(json!({
+                    "addonId": addon.id,
+                    "addonName": addon.name,
+                    "type": catalog.kind,
+                    "id": catalog.id,
+                    "name": catalog.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| catalog.id.clone()),
+                    "pages": catalog.extra_supported.iter().any(|name| name == "skip"),
+                    "defaults": defaults,
+                    "extra": extra,
+                }));
+            }
+        }
+        Ok(found)
+    }
+
+    /// What the search box offers while it is typed into; no addon is asked.
+    pub fn suggest(&self, query: &str) -> Vec<Value> {
+        let query: String = query.chars().take(200).collect();
+        self.local_search
+            .suggest(&query, MAX_RESULTS)
+            .iter()
+            .map(|found| found.as_json())
+            .collect()
+    }
+
+    /// Runs `ask` for every job, `width` at a time, until the deadline. A job
+    /// not finished by then is `None` with `answered` false; its worker
+    /// finishes into a channel nobody reads.
+    #[allow(clippy::type_complexity)]
+    fn fan_out(
+        &self,
+        jobs: &[(Addon, AddonCatalog)],
+        ask: Arc<
+            dyn Fn(&Addon, &AddonCatalog) -> Result<Vec<MetaPreview>, MediaError> + Send + Sync,
+        >,
+        width: usize,
+        deadline_seconds: f64,
+    ) -> (Vec<Option<Result<Vec<MetaPreview>, MediaError>>>, Vec<bool>) {
+        let mut results: Vec<Option<Result<Vec<MetaPreview>, MediaError>>> =
+            (0..jobs.len()).map(|_| None).collect();
+        let mut answered = vec![false; jobs.len()];
+        if jobs.is_empty() {
+            return (results, answered);
+        }
+        let jobs = Arc::new(jobs.to_vec());
+        let next = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::channel();
+        let deadline = self.now() + deadline_seconds;
+        let began = std::time::Instant::now();
+        let cancel = crate::cancel::StopOnDrop(crate::cancel::Cancel::current().child());
+        for slot in 0..width.min(jobs.len()) {
+            let jobs = Arc::clone(&jobs);
+            let next = Arc::clone(&next);
+            let sender = sender.clone();
+            let ask = Arc::clone(&ask);
+            let task_cancel = cancel.0.clone();
+            let spawned = cancel.0.spawn(
+                std::thread::Builder::new().name(format!("fan-out-{slot}")),
+                move || {
+                    loop {
+                        if task_cancel.stopped() {
+                            return;
+                        }
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some((addon, catalog)) = jobs.get(index) else {
+                            return;
+                        };
+                        let result = catch_unwind(AssertUnwindSafe(|| ask(addon, catalog)))
+                            .unwrap_or_else(|_| Err(MediaError::internal()));
+                        if sender.send((index, result)).is_err() {
+                            return;
+                        }
+                    }
+                },
+            );
+            if spawned.is_err() {
+                log::warning(LOGGER, "A fan-out worker could not be started");
+            }
+        }
+        drop(sender);
+        let mut remaining = jobs.len();
+        while remaining > 0 {
+            let left =
+                (deadline - self.now()).min(deadline_seconds - began.elapsed().as_secs_f64());
+            if left <= 0.0 || cancel.0.stopped() {
+                break;
+            }
+            match receiver.recv_timeout(Duration::from_secs_f64(left.min(0.02))) {
+                Ok((index, result)) => {
+                    results[index] = Some(result);
+                    answered[index] = true;
+                    remaining -= 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+        (results, answered)
+    }
+
+    pub fn meta(&self, type_name: &str, item_id: &str) -> Result<Meta, MediaError> {
+        let key = (type_name.to_string(), item_id.to_string());
+        {
+            let state = self.lock();
+            if let Some((at, meta)) = state.meta_cache.get(&key)
+                && self.now() - at < META_CACHE_SECONDS
+            {
+                return Ok(meta.clone());
+            }
+        }
+        let found = self.meta_uncached(type_name, item_id)?;
+        let now = self.now();
+        let mut state = self.lock();
+        state.meta_cache.insert(key, (now, found.clone()));
+        if state.meta_cache.len() > META_CACHE_SIZE
+            && let Some(oldest) = state
+                .meta_cache
+                .iter()
+                .min_by(|a, b| {
+                    a.1.0
+                        .partial_cmp(&b.1.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(key, _)| key.clone())
+        {
+            state.meta_cache.remove(&oldest);
+        }
+        Ok(found)
+    }
+
+    fn meta_uncached(&self, type_name: &str, item_id: &str) -> Result<Meta, MediaError> {
+        let addons = self.addons(false)?;
+        for addon in addons_supporting(&addons, "meta", type_name, Some(item_id)) {
+            match self.addons_client.meta(addon, type_name, item_id) {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => {}
+                Err(error) if is_upstream(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(MediaError::not_found(format!(
+            "no addon has metadata for {type_name}/{item_id}"
+        )))
+    }
+
+    /// How far this title has been watched, as the account records it: the
+    /// record and, for a series, its episode list, read at the same time.
+    pub fn watch_state(
+        self: &Arc<Self>,
+        type_name: &str,
+        item_id: &str,
+    ) -> Result<Value, MediaError> {
+        enum Read {
+            Record(Result<Option<Map<String, Value>>, MediaError>),
+            Meta(Result<Box<Meta>, MediaError>),
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = crate::cancel::StopOnDrop(crate::cancel::Cancel::current().child());
+        let mut expected = 1;
+        {
+            let api = Arc::clone(&self.api);
+            let sender = sender.clone();
+            let item_id = item_id.to_string();
+            let _ = cancel.0.spawn(std::thread::Builder::new(), move || {
+                let _ = sender.send(Read::Record(api.library_item(&item_id)));
+            });
+        }
+        if type_name == "series" {
+            expected += 1;
+            let adapter = Arc::clone(self);
+            let sender = sender.clone();
+            let (type_name, item_id) = (type_name.to_string(), item_id.to_string());
+            let _ = cancel.0.spawn(std::thread::Builder::new(), move || {
+                let _ = sender.send(Read::Meta(adapter.meta(&type_name, &item_id).map(Box::new)));
+            });
+        }
+        drop(sender);
+        let wait = Duration::from_secs_f64(self.api.timeout_seconds() + 1.0);
+        let until = std::time::Instant::now() + wait;
+        let mut record = None;
+        let mut meta = None;
+        let mut errors = Vec::new();
+        while expected > 0 {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || cancel.0.stopped() {
+                break;
+            }
+            let received = receiver.recv_timeout(left.min(Duration::from_millis(20)));
+            if matches!(received, Err(mpsc::RecvTimeoutError::Timeout)) {
+                continue;
+            }
+            expected -= 1;
+            match received {
+                Ok(Read::Record(Ok(found))) => record = found,
+                Ok(Read::Record(Err(error))) if is_upstream(&error) => errors.push(error.message),
+                Ok(Read::Meta(Ok(found))) => meta = Some(*found),
+                Ok(Read::Meta(Err(error))) if is_upstream(&error) || error.code == "NOT_FOUND" => {
+                    errors.push(error.message);
+                }
+                Ok(Read::Record(Err(error)) | Read::Meta(Err(error))) => {
+                    log::error(
+                        LOGGER,
+                        &format!("Watch state read failed: {}", error.message),
+                    );
+                }
+                Err(_) => break,
+            }
+        }
+        if record.is_none() && !errors.is_empty() {
+            return Err(
+                MediaError::upstream("the account's record of this title is unavailable")
+                    .with_details(json!({"errors": errors})),
+            );
+        }
+        Ok(watch_state_of(record.as_ref(), meta.as_ref()))
+    }
+
+    // ------------------------------------------------ the account's record
+
+    /// Where playback has got to, written as stremio-core writes it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_progress(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+        time_ms: i64,
+        duration_ms: i64,
+        seek: bool,
+        closed: bool,
+        name: &str,
+        poster: Option<&str>,
+    ) -> Result<Value, MediaError> {
+        if time_ms < 0 || duration_ms < 0 {
+            return Err(MediaError::invalid_request("a position cannot be negative"));
+        }
+        let target = video_id.unwrap_or(item_id).to_string();
+        self.change_record(
+            type_name,
+            item_id,
+            name,
+            poster,
+            true,
+            true,
+            |record, meta, now| {
+                library_state::progress(record, meta, &target, time_ms, duration_ms, seek, now);
+                if closed {
+                    library_state::closed(record, meta, now);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// A film, an episode, or a whole season, marked watched or not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_watched(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        watched: bool,
+        video_id: Option<&str>,
+        season: Option<i64>,
+        name: &str,
+        poster: Option<&str>,
+    ) -> Result<Value, MediaError> {
+        self.change_record(
+            type_name,
+            item_id,
+            name,
+            poster,
+            true,
+            true,
+            |record, meta, now| {
+                let Some(meta) = meta.filter(|_| video_id.is_some() || season.is_some()) else {
+                    library_state::mark_title_watched(record, watched, now);
+                    return Ok(());
+                };
+                if let Some(season) = season {
+                    let videos: Vec<_> = meta
+                        .videos
+                        .iter()
+                        .filter(|v| v.season == Some(season))
+                        .cloned()
+                        .collect();
+                    library_state::mark_videos_watched(
+                        record,
+                        meta,
+                        &videos,
+                        watched,
+                        now,
+                        Some(season),
+                    );
+                    return Ok(());
+                }
+                let wanted = video_id.unwrap_or_default();
+                let Some(video) = meta.videos.iter().find(|v| v.id == wanted).cloned() else {
+                    return Err(MediaError::not_found(format!(
+                        "{item_id} has no episode {wanted}"
+                    )));
+                };
+                library_state::mark_videos_watched(record, meta, &[video], watched, now, None);
+                Ok(())
+            },
+        )
+    }
+
+    pub fn set_in_library(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        in_library: bool,
+        name: &str,
+        poster: Option<&str>,
+    ) -> Result<Value, MediaError> {
+        self.change_record(
+            type_name,
+            item_id,
+            name,
+            poster,
+            false,
+            true,
+            |record, _, _| {
+                library_state::set_in_library(record, in_library);
+                Ok(())
+            },
+        )
+    }
+
+    /// Out of "Devam Et": the position is cleared and nothing else is.
+    pub fn rewind(&self, type_name: &str, item_id: &str) -> Result<Value, MediaError> {
+        self.change_record(
+            type_name,
+            item_id,
+            "",
+            None,
+            false,
+            false,
+            |record, _, _| {
+                library_state::rewind(record);
+                Ok(())
+            },
+        )
+    }
+
+    /// Read the title's record, change it, write it back, and say how it now
+    /// stands. A title the account has never seen gets the record
+    /// stremio-core makes for one: temporary and removed.
+    /// The stripe one (account, title) record is changed under.
+    fn record_lock(&self, auth_key: Option<&str>, item_id: &str) -> &Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        auth_key.hash(&mut hasher);
+        item_id.hash(&mut hasher);
+        &self.record_locks[(hasher.finish() as usize) % RECORD_LOCK_STRIPES]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn change_record(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        name: &str,
+        poster: Option<&str>,
+        needs_meta: bool,
+        create: bool,
+        change: impl FnOnce(&mut Record, Option<&Meta>, Moment) -> Result<(), MediaError>,
+    ) -> Result<Value, MediaError> {
+        if item_id.is_empty() {
+            return Err(MediaError::invalid_request("a title id is required"));
+        }
+        // The account is the one signed in now; the read and the write are
+        // both made as it, so a sign-out or a change of account between
+        // them never writes this change into another account. The stripe
+        // is held from the read to the write: two changes to one title in
+        // this worker never read the same old record.
+        let auth_key = self.api.session().auth_key;
+        let _turn = self
+            .record_lock(auth_key.as_deref(), item_id)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let found = self.api.library_item_as(auth_key.as_deref(), item_id)?;
+        let mut meta = None;
+        if needs_meta && type_name == "series" {
+            meta = Some(self.meta(type_name, item_id)?);
+        }
+        let now = clock::now();
+        let mut record = match found {
+            Some(record) => record,
+            None if !create => {
+                return Err(MediaError::not_found(format!(
+                    "the account has no record of {item_id}"
+                )));
+            }
+            None => {
+                let mut name = name.to_string();
+                let mut poster = poster.map(str::to_string);
+                if let Some(meta) = &meta {
+                    if name.is_empty() {
+                        name = meta.name.clone();
+                    }
+                    if poster.as_deref().is_none_or(str::is_empty) {
+                        poster = meta.poster.clone();
+                    }
+                }
+                let name = if name.is_empty() {
+                    item_id.to_string()
+                } else {
+                    name
+                };
+                library_state::new_record(item_id, type_name, &name, poster.as_deref(), now)
+            }
+        };
+        change(&mut record, meta.as_ref(), now)?;
+        library_state::touched(&mut record, now);
+        // Signed out, or into another account, since the read: the change
+        // belonged to that session and is not written into this one.
+        if self.api.session().auth_key != auth_key {
+            return Err(MediaError::new(
+                "ACCOUNT_CHANGED",
+                "the Stremio account changed while the title was being updated",
+                409,
+            ));
+        }
+        self.api
+            .datastore_put_as(auth_key.as_deref(), vec![Value::Object(record.clone())])?;
+        if type_name == "series" && meta.is_none() {
+            meta = match self.meta(type_name, item_id) {
+                Ok(found) => Some(found),
+                Err(error) if is_upstream(&error) || error.code == "NOT_FOUND" => None,
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(watch_state_of(Some(&record), meta.as_ref()))
+    }
+
+    // ------------------------------------------------------------- streams
+
+    /// Every way to watch one item, from every addon that offers one.
+    pub fn streams(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+    ) -> Result<Vec<Stream>, MediaError> {
+        Ok(self.stream_listing(type_name, item_id, video_id)?.0)
+    }
+
+    /// As [`Self::streams`], with the ids of the addons still loading. A
+    /// still-loading addon has not failed: its request goes on and its answer
+    /// is in the reply to the next request for the title.
+    pub fn stream_listing(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+    ) -> Result<(Vec<Stream>, Vec<String>), MediaError> {
+        let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
+        let collection = self.addons(false)?;
+        let addons: Vec<Addon> = addons_supporting(&collection, "stream", type_name, Some(target))
+            .into_iter()
+            .cloned()
+            .collect();
+        let (answers, loading) = self.gather_streams(&addons, type_name, target);
+
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Addon order, not answer order.
+        for (position, (addon, streams)) in addons.iter().zip(answers).enumerate() {
+            for mut stream in streams {
+                if !seen.insert(stream.identity()) {
+                    continue;
+                }
+                stream.addon_name = Some(addon.name.clone());
+                stream.addon_order = Some(position as i64);
+                found.push(stream);
+            }
+        }
+        Ok((
+            found,
+            loading
+                .into_iter()
+                .map(|index| addons[index].id.clone())
+                .collect(),
+        ))
+    }
+
+    /// Ask every addon at once, and do not let one hold the rest. Whatever
+    /// has not answered by the first reply is named as loading.
+    fn gather_streams(
+        &self,
+        addons: &[Addon],
+        type_name: &str,
+        target: &str,
+    ) -> (Vec<Vec<Stream>>, Vec<usize>) {
+        let asks: Vec<Arc<StreamAsk>> = addons
+            .iter()
+            .map(|addon| self.ask_for_streams(addon, type_name, target))
+            .collect();
+        let mut results: Vec<Vec<Stream>> = vec![Vec::new(); addons.len()];
+        let mut loading = Vec::new();
+        let mut state = self.lock();
+        // Requests a reply already went out without: this one is asking
+        // again, and waits for the next of them rather than for all.
+        let earlier: Vec<Arc<StreamAsk>> = asks
+            .iter()
+            .filter(|ask| {
+                let ask = ask.state();
+                ask.outlived && !ask.done
+            })
+            .cloned()
+            .collect();
+        let wait = if earlier.is_empty() {
+            self.timings.stream_first_reply
+        } else {
+            self.timings.stream_deadline
+        };
+        let deadline = self.now() + wait;
+        let began = std::time::Instant::now();
+        let settled = |asks: &[Arc<StreamAsk>], earlier: &[Arc<StreamAsk>]| {
+            asks.iter().all(|ask| ask.state().done) || earlier.iter().any(|ask| ask.state().done)
+        };
+        while !settled(&asks, &earlier) {
+            let left = (deadline - self.now()).min(wait - began.elapsed().as_secs_f64());
+            if left <= 0.0 || crate::cancel::Cancel::current().stopped() {
+                break;
+            }
+            state = self
+                .shared
+                .stream_answered
+                .wait_timeout(state, Duration::from_secs_f64(left.min(0.02)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        for (index, ask) in asks.iter().enumerate() {
+            let mut held = ask.state();
+            if !held.done {
+                held.outlived = true;
+                loading.push(index);
+                continue;
+            }
+            if held.outlived
+                && state
+                    .stream_asks
+                    .get(&ask.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, ask))
+            {
+                // A late answer is handed over once.
+                state.stream_asks.remove(&ask.key);
+            }
+            results[index] = held.streams.clone().unwrap_or_default();
+        }
+        drop(state);
+        for index in &loading {
+            log::info(
+                LOGGER,
+                &format!(
+                    "Streams from {} did not answer within {wait:.0}s; still loading",
+                    addons[*index].id
+                ),
+            );
+        }
+        (results, loading)
+    }
+
+    /// The request for one addon's streams: the one already running or
+    /// holding a late answer, or a new one.
+    fn ask_for_streams(&self, addon: &Addon, type_name: &str, target: &str) -> Arc<StreamAsk> {
+        let key = (addon.id.clone(), type_name.to_string(), target.to_string());
+        let ask = {
+            let mut state = self.lock();
+            let now = self.now();
+            state.stream_asks.retain(|_, held| {
+                held.state()
+                    .finished_at
+                    .is_none_or(|at| now - at < LATE_ANSWER_SECONDS)
+            });
+            if let Some(held) = state.stream_asks.get(&key) {
+                let current = held.state();
+                if !current.done || current.streams.is_some() {
+                    drop(current);
+                    return Arc::clone(held);
+                }
+            }
+            let ask = Arc::new(StreamAsk {
+                key: key.clone(),
+                state: Mutex::default(),
+            });
+            state.stream_asks.insert(key.clone(), Arc::clone(&ask));
+            ask
+        };
+
+        let client = Arc::clone(&self.addons_client);
+        let shared = Arc::clone(&self.shared);
+        let clock = Arc::clone(&self.clock);
+        let addon = addon.clone();
+        let (type_name, target) = (type_name.to_string(), target.to_string());
+        let running = Arc::clone(&ask);
+        let run = move || {
+            let answered = catch_unwind(AssertUnwindSafe(|| {
+                client.streams(&addon, &type_name, &target)
+            }));
+            let streams = match answered {
+                Ok(Ok(streams)) => Some(streams),
+                Ok(Err(error)) if is_upstream(&error) => {
+                    log::info(
+                        LOGGER,
+                        &format!("Streams from {} unavailable: {}", addon.id, error.message),
+                    );
+                    None
+                }
+                Ok(Err(error)) => {
+                    log::info(
+                        LOGGER,
+                        &format!("Streams from {} failed: {}", addon.id, error.message),
+                    );
+                    None
+                }
+                Err(_) => {
+                    log::info(LOGGER, &format!("Streams from {} failed", addon.id));
+                    None
+                }
+            };
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let failed = streams.is_none();
+            let outlived = {
+                let mut held = running.state();
+                held.streams = streams;
+                held.finished_at = Some(clock());
+                held.done = true;
+                held.outlived
+            };
+            shared.stream_answered.notify_all();
+            if outlived {
+                log::info(
+                    LOGGER,
+                    &format!(
+                        "Streams from {} answered late, kept for the next request",
+                        addon.id
+                    ),
+                );
+            }
+            // Nobody waits for an answer that came in time, or for a failure.
+            if (!outlived || failed)
+                && state
+                    .stream_asks
+                    .get(&running.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &running))
+            {
+                state.stream_asks.remove(&running.key);
+            }
+        };
+        let thread_name: String = format!("streams-{}", ask.key.0).chars().take(60).collect();
+        // Late addon replies intentionally outlive the HTTP request, but
+        // are owned by the worker's root cancellation scope.
+        let cancel = crate::cancel::Cancel::current().root();
+        if let Err(error) = cancel.spawn(std::thread::Builder::new().name(thread_name), run) {
+            log::warning(
+                LOGGER,
+                &format!("A stream request could not be started: {error}"),
+            );
+            let mut state = self.lock();
+            {
+                let mut held = ask.state();
+                held.done = true;
+                held.finished_at = Some(self.now());
+            }
+            if state
+                .stream_asks
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &ask))
+            {
+                state.stream_asks.remove(&key);
+            }
+        }
+        ask
+    }
+
+    /// Whether the home surface is leaving this addon out for now.
+    pub fn home_penalised(&self, addon_id: &str) -> bool {
+        let now = self.now();
+        let mut state = self.lock();
+        let Some(at) = state.home_failures.get(addon_id).copied() else {
+            return false;
+        };
+        if now - at >= ADDON_PENALTY_SECONDS {
+            state.home_failures.remove(addon_id);
+            return false;
+        }
+        true
+    }
+
+    pub fn resolve(&self, stream: &Stream) -> Result<ResolvedStream, MediaError> {
+        self.server.resolve(stream, true)
+    }
+
+    /// Resolve a stream given as the wire descriptor a client held on to.
+    pub fn resolve_descriptor(&self, descriptor: &Value) -> Result<ResolvedStream, MediaError> {
+        let Value::Object(descriptor) = descriptor else {
+            return Err(MediaError::invalid_request(
+                "a stream descriptor must be an object",
+            ));
+        };
+        let stream = parse_stream(
+            descriptor,
+            descriptor.get("addonId").and_then(Value::as_str),
+        );
+        if stream.kind == StreamKind::Unknown {
+            return Err(MediaError::invalid_request(
+                "that stream descriptor offers nothing playable",
+            ));
+        }
+        self.resolve(&stream)
+    }
+
+    // ----------------------------------------------------------- subtitles
+
+    /// Subtitles from every subtitle addon, a dead endpoint left out for a
+    /// while. The subtitle routes that use this are WP-04's.
+    pub fn subtitles(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+        extra: &[(String, String)],
+    ) -> Result<Vec<Subtitle>, MediaError> {
+        let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut sources: Vec<(String, Value)> = Vec::new();
+        let mut note =
+            |id: &str, value: Value| match sources.iter_mut().find(|(known, _)| known == id) {
+                Some(entry) => entry.1 = value,
+                None => sources.push((id.to_string(), value)),
+            };
+        let collection = self.addons(false)?;
+        for addon in addons_supporting(&collection, "subtitles", type_name, Some(target)) {
+            let now = self.now();
+            let suspended = self.lock().subtitle_suspended.get(&addon.id).cloned();
+            if let Some((_, why)) = suspended.filter(|(until, _)| *until > now) {
+                note(
+                    &addon.id,
+                    json!({"id": addon.id, "name": addon.name, "state": "suspended", "reason": why}),
+                );
+                continue;
+            }
+            match self
+                .addons_client
+                .subtitles(addon, type_name, target, extra)
+            {
+                Ok(subtitles) => {
+                    self.lock().subtitle_suspended.remove(&addon.id);
+                    note(
+                        &addon.id,
+                        json!({"id": addon.id, "name": addon.name, "state": "ok", "count": subtitles.len()}),
+                    );
+                    for subtitle in subtitles {
+                        if seen.insert(subtitle.url.clone()) {
+                            found.push(subtitle);
+                        }
+                    }
+                }
+                Err(error) if is_upstream(&error) => match dead_subtitle_answer(&error) {
+                    Some(why) => {
+                        self.lock().subtitle_suspended.insert(
+                            addon.id.clone(),
+                            (now + SUBTITLE_ADDON_SUSPEND_SECONDS, why.clone()),
+                        );
+                        log::warning(
+                            LOGGER,
+                            &format!(
+                                "Subtitles from {} unavailable ({why}): left out of the subtitle search for {} s",
+                                addon.id, SUBTITLE_ADDON_SUSPEND_SECONDS as i64
+                            ),
+                        );
+                        note(
+                            &addon.id,
+                            json!({"id": addon.id, "name": addon.name, "state": "suspended", "reason": why}),
+                        );
+                    }
+                    None => {
+                        log::info(
+                            LOGGER,
+                            &format!("Subtitles from {} unavailable: {}", addon.id, error.message),
+                        );
+                        note(
+                            &addon.id,
+                            json!({"id": addon.id, "name": addon.name, "state": "failed", "reason": "unreachable"}),
+                        );
+                    }
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        self.lock().subtitle_sources = sources.into_iter().map(|(_, value)| value).collect();
+        Ok(found)
+    }
+
+    /// What each subtitle addon did on the last search, for diagnostics.
+    pub fn subtitle_sources(&self) -> Vec<Value> {
+        self.lock().subtitle_sources.clone()
+    }
+
+    // ------------------------------------------------------------- library
+
+    pub fn library(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
+        self.api.library()
+    }
+
+    /// The account's library and its "Devam Et", from one read of it: the
+    /// library without removed or temporary records, newest `lastWatched`
+    /// first; "Devam Et" by `is_in_continue_watching`, newest `_mtime`
+    /// first, 100 of them.
+    pub fn library_listing(&self) -> Result<(Vec<Value>, Vec<Value>), MediaError> {
+        let mut library: Vec<(String, Value)> = Vec::new();
+        let mut watching: Vec<(String, Value)> = Vec::new();
+        for record in self.library()? {
+            let Some(preview) = library_preview(&record) else {
+                continue;
+            };
+            let removed = truthy(record.get("removed"));
+            let temp = truthy(record.get("temp"));
+            if !removed && !temp {
+                let key = preview["state"]["lastWatched"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                library.push((key, preview.clone()));
+            }
+            if in_continue_watching(&record, removed, temp) {
+                watching.push((text(record.get("_mtime")).unwrap_or_default(), preview));
+            }
+        }
+        library.sort_by(|a, b| b.0.cmp(&a.0));
+        watching.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok((
+            library.into_iter().map(|(_, preview)| preview).collect(),
+            watching
+                .into_iter()
+                .take(CONTINUE_WATCHING_SIZE)
+                .map(|(_, preview)| preview)
+                .collect(),
+        ))
+    }
+}
+
+/// Why an addon's subtitle answer says the endpoint itself is gone, or
+/// `None` when the failure may be the network's (no status, a 5xx, 408, 429).
+pub fn dead_subtitle_answer(error: &MediaError) -> Option<String> {
+    let status = error.details.as_ref()?.get("status")?.as_i64()?;
+    if status < 400 {
+        return Some("not-json".into());
+    }
+    if status < 500 && status != 408 && status != 429 {
+        return Some(format!("http-{status}"));
+    }
+    None
+}

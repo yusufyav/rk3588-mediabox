@@ -860,9 +860,12 @@ else
   "$here/tests/check-deploy-only.sh" | sed 's/^/     /'
   failures=$((failures + 1))
 fi
-contains "deploy --only ships that script and names each unit's binary" \
+contains "deploy --only installs through the staged transaction" \
   "$(sed -n '/^if \[ -n "\$only" \]; then/,/^fi$/p' "$here/scripts/deploy-mediabox-v3.sh")" \
-  'cp "$here/scripts/deploy-only-install.sh" "$stage/install.sh"'
+  'only_install 0 "${specs[@]}"'
+contains "and that stage carries the install script" \
+  "$(cat "$here/scripts/deploy-only-stage.sh")" \
+  '"$here/scripts/deploy-only-install.sh" "$stage/install.sh"'
 # The text, too, so a verifier that grows a readelf back is caught even if the
 # fixture ever stops exercising the line that would use it.
 if strip_sh "$here/packaging/mediabox-product-verify" |
