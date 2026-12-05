@@ -46,7 +46,7 @@ pub const LATE_ANSWER_SECONDS: f64 = 120.0;
 pub const STREAM_QUERY_BUDGET: f64 = 20.0;
 /// Discoveries kept at once; the least recently asked goes first.
 pub const STREAM_QUERIES_MAX: usize = 32;
-/// How long an addon whose catalogue just hung is left off the home screen.
+/// How long a catalogue that just hung is left off the home screen.
 pub const ADDON_PENALTY_SECONDS: f64 = 300.0;
 /// How long the addon collection is reused before it is fetched again.
 pub const ADDON_CACHE_SECONDS: f64 = 300.0;
@@ -83,6 +83,11 @@ impl Default for Timings {
             search_deadline: SEARCH_DEADLINE,
         }
     }
+}
+
+/// The home surface's record of one catalogue that hung.
+fn penalty_key(addon_id: &str, catalog_id: &str) -> String {
+    format!("{addon_id}\n{catalog_id}")
 }
 
 /// A series episode id is `{seriesId}:{season}:{episode}`.
@@ -458,7 +463,8 @@ struct State {
     avatar: Option<(Option<String>, f64, String)>,
     addons: Arc<Vec<Addon>>,
     addons_fetched_at: Option<f64>,
-    /// Catalogues that just hung on the home screen, and when.
+    /// Catalogues (addon, catalogue) that just hung on the home screen, and
+    /// when.
     home_failures: HashMap<String, f64>,
     /// Requests in flight, shared by every discovery that wants them.
     stream_asks: HashMap<AskKey, Arc<StreamAsk>>,
@@ -801,26 +807,11 @@ impl HeadlessStremio {
     /// in the order the manifests declare them. A failing addon costs its own
     /// rows; one that hangs past the deadline is left off for a while.
     pub fn home(&self, types: &[String]) -> Result<Vec<CatalogRow>, MediaError> {
-        let mut jobs: Vec<(Addon, AddonCatalog)> = Vec::new();
-        for addon in self.addons(false)?.iter() {
-            if self.home_penalised(&addon.id) {
-                continue;
-            }
-            let mut taken = 0;
-            for catalog in &addon.catalogs {
-                if taken >= HOME_CATALOGS_PER_ADDON {
-                    break;
-                }
-                if !types.is_empty() && !types.contains(&catalog.kind) {
-                    continue;
-                }
-                if !catalog.extra_required.is_empty() {
-                    continue;
-                }
-                jobs.push((addon.clone(), catalog.clone()));
-                taken += 1;
-            }
-        }
+        let jobs: Vec<(Addon, AddonCatalog)> = self
+            .home_selection(types)?
+            .into_iter()
+            .filter(|(addon, catalog)| !self.home_penalised(&addon.id, &catalog.id))
+            .collect();
 
         let client = Arc::clone(&self.addons_client);
         let clock = Arc::clone(&self.clock);
@@ -861,7 +852,9 @@ impl HeadlessStremio {
                     ),
                 );
                 let now = self.now();
-                self.lock().home_failures.insert(addon.id.clone(), now);
+                self.lock()
+                    .home_failures
+                    .insert(penalty_key(&addon.id, &catalog.id), now);
             }
         }
 
@@ -889,6 +882,54 @@ impl HeadlessStremio {
             });
         }
         Ok(rows)
+    }
+
+    /// The catalogues of a home surface, in the order the manifests declare
+    /// them: up to `HOME_CATALOGS_PER_ADDON` per addon, of the wanted types,
+    /// none that needs an extra to be asked.
+    fn home_selection(&self, types: &[String]) -> Result<Vec<(Addon, AddonCatalog)>, MediaError> {
+        let mut jobs = Vec::new();
+        for addon in self.addons(false)?.iter() {
+            let mut taken = 0;
+            for catalog in &addon.catalogs {
+                if taken >= HOME_CATALOGS_PER_ADDON {
+                    break;
+                }
+                if !types.is_empty() && !types.contains(&catalog.kind) {
+                    continue;
+                }
+                if !catalog.extra_required.is_empty() {
+                    continue;
+                }
+                jobs.push((addon.clone(), catalog.clone()));
+                taken += 1;
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The rows of a home surface without their items, for a caller that
+    /// asks each catalogue itself and shows each as it comes (stremio-core's
+    /// board: one loadable per catalogue). No catalogue is left out for
+    /// having been slow: a slow one is late, it does not hold the others.
+    pub fn home_catalogs(&self, types: &[String]) -> Result<Vec<Value>, MediaError> {
+        Ok(self
+            .home_selection(types)?
+            .into_iter()
+            .map(|(addon, catalog)| {
+                json!({
+                    "addonId": addon.id,
+                    "addonName": addon.name,
+                    "catalogId": catalog.id,
+                    "type": catalog.kind,
+                    "name": catalog
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                })
+            })
+            .collect())
     }
 
     /// Every searchable catalogue asked once, all at the same time. A
@@ -1750,15 +1791,17 @@ impl HeadlessStremio {
         ask
     }
 
-    /// Whether the home surface is leaving this addon out for now.
-    pub fn home_penalised(&self, addon_id: &str) -> bool {
+    /// Whether the home surface is leaving this catalogue out for now. Only
+    /// the catalogue that hung is left out: the addon's others answered.
+    pub fn home_penalised(&self, addon_id: &str, catalog_id: &str) -> bool {
+        let key = penalty_key(addon_id, catalog_id);
         let now = self.now();
         let mut state = self.lock();
-        let Some(at) = state.home_failures.get(addon_id).copied() else {
+        let Some(at) = state.home_failures.get(&key).copied() else {
             return false;
         };
         if now - at >= ADDON_PENALTY_SECONDS {
-            state.home_failures.remove(addon_id);
+            state.home_failures.remove(&key);
             return false;
         }
         true

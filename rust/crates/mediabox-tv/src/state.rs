@@ -21,7 +21,7 @@ use crate::model::{LibraryListing, MetaPreview};
 /// Shelves are capped so one addon with forty catalogues cannot make the home
 /// screen its own. The media core caps them too; this is the interface saying
 /// the same thing about its own memory.
-const RAIL_LIMIT: usize = 20;
+pub(crate) const RAIL_LIMIT: usize = 20;
 
 /// The width posters are decoded at. The card is about 238 logical pixels wide
 /// at the 1920-pixel design, and twice that on a 4K panel at integer scale two.
@@ -469,6 +469,29 @@ pub enum More {
 /// core returned them. The account's library and this device's own titles
 /// are not on the board -- they are in the library, where the reference keeps
 /// them.
+/// The board's catalogues for a new plan, in the plan's order: one still in
+/// it keeps what it last showed until it answers again; one no longer in it
+/// is gone.
+pub fn plan_board(
+    mut before: Vec<crate::model::CatalogRow>,
+    plan: Vec<crate::model::CatalogRow>,
+) -> Vec<crate::model::CatalogRow> {
+    plan.into_iter()
+        .map(|mut row| {
+            row.items = before
+                .iter_mut()
+                .find(|held| {
+                    held.addon_id == row.addon_id
+                        && held.kind == row.kind
+                        && held.catalog_id == row.catalog_id
+                })
+                .map(|held| std::mem::take(&mut held.items))
+                .unwrap_or_default();
+            row
+        })
+        .collect()
+}
+
 pub fn shelves_from(home: &crate::model::HomeRows, library: Option<&LibraryListing>) -> Vec<Shelf> {
     let mut shelves = Vec::new();
 
@@ -598,6 +621,37 @@ fn hue_of(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn planned(addon: &str, id: &str, items: &[&str]) -> crate::model::CatalogRow {
+        crate::model::CatalogRow {
+            addon_id: addon.into(),
+            addon_name: addon.into(),
+            catalog_id: id.into(),
+            kind: "movie".into(),
+            name: id.into(),
+            items: items
+                .iter()
+                .map(|item| {
+                    serde_json::from_value(serde_json::json!({"id": item, "name": item})).unwrap()
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_new_plan_keeps_order_and_what_each_catalogue_showed() {
+        let before = vec![planned("a", "top", &["x"]), planned("b", "old", &["y"])];
+        let plan = vec![planned("c", "new", &[]), planned("a", "top", &[])];
+        let board = plan_board(before, plan);
+        let shown: Vec<(&str, usize)> = board
+            .iter()
+            .map(|row| (row.catalog_id.as_str(), row.items.len()))
+            .collect();
+        // In the plan's order; "top" keeps its item until it answers again;
+        // "old", no longer planned, is gone.
+        assert_eq!(shown, [("new", 0), ("top", 1)]);
+    }
 
     /// Hover is focus: the pointer moves the same column the remote does,
     /// and a tile that is already focused is not a change to draw.

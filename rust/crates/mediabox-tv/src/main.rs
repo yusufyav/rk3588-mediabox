@@ -412,6 +412,10 @@ struct App {
     /// library screen is built from this, not from the shelves, which carry
     /// only the first few titles of it.
     library_listing: Option<model::LibraryListing>,
+    /// The board's catalogues in the order they are shown, with what each
+    /// last answered, and the load they belong to (`spawn_loader`).
+    board: Vec<model::CatalogRow>,
+    board_load: u64,
 
     detail_backdrop: Option<String>,
     /// When the line along the bottom stops being true. See `say`.
@@ -7196,47 +7200,88 @@ impl App {
 
     /// Both answers, or whichever of them arrived. False when there was nothing
     /// in either, which is the loader's signal to ask again.
-    fn loaded(
+    /// The board as planned: its catalogues in the order they are shown. A
+    /// catalogue still in the plan keeps what it showed until it answers
+    /// again, so asking the board again never empties it; one no longer in
+    /// it (another account, an addon removed) goes.
+    fn board_planned(
         &mut self,
-        home: Option<model::HomeRows>,
+        load: u64,
+        plan: Option<Vec<model::CatalogRow>>,
         library: Option<model::LibraryListing>,
-    ) -> bool {
-        let rows = home.unwrap_or(model::HomeRows { rows: Vec::new() });
-        let shelves = state::shelves_from(&rows, library.as_ref());
+    ) {
+        if load < self.board_load {
+            return;
+        }
+        self.board_load = load;
         if library.is_some() {
-            self.library_listing = library.clone();
+            self.library_listing = library;
         }
+        if let Some(plan) = plan {
+            self.board = state::plan_board(std::mem::take(&mut self.board), plan);
+        }
+        self.show_board();
+    }
 
+    /// One catalogue of the board answered. A catalogue that failed keeps
+    /// what it showed: it costs its own row and nothing else.
+    fn board_row(
+        &mut self,
+        load: u64,
+        index: usize,
+        answer: Result<Vec<model::MetaPreview>, String>,
+    ) {
+        if load != self.board_load {
+            return;
+        }
+        let Some(row) = self.board.get_mut(index) else {
+            return;
+        };
+        match answer {
+            Ok(items) => row.items = items,
+            Err(_) => return,
+        }
+        self.show_board();
+    }
+
+    /// Every catalogue of this load has answered or failed. True when the
+    /// board has a catalogue on it, which is when the loader stops asking.
+    fn board_done(&mut self, load: u64) -> bool {
+        if load != self.board_load {
+            return true;
+        }
+        let from_catalogue = self.board.iter().any(|row| !row.items.is_empty());
+        self.loading = !from_catalogue;
+        if !from_catalogue {
+            eprintln!(
+                "mediabox-tv.load only this board's own library so far; still asking for the catalogue"
+            );
+        }
+        from_catalogue
+    }
+
+    /// Draws the board from what has come so far: the library's shelf, then
+    /// every catalogue that has answered with something, in the plan's order.
+    /// The remote stays on the shelf and the title it was on (`Shelves::set`).
+    ///
+    /// A catalogue on the board is what makes the board final, not the
+    /// library, which is read from a file and is therefore always there:
+    /// conflating the two made a cold boot show three local files and no
+    /// catalogue at all, with nothing asking again (see `spawn_loader`).
+    fn show_board(&mut self) {
+        let rows = model::HomeRows {
+            rows: self.board.clone(),
+        };
+        let shelves = state::shelves_from(&rows, self.library_listing.as_ref());
         if shelves.is_empty() {
-            return false;
+            return;
         }
-
-        // Whether the catalogue itself has arrived, as opposed to this board's
-        // own library, which is read from a file and is therefore always
-        // there.
-        //
-        // This is the difference between "there is something to draw" and
-        // "there is nothing more coming", and conflating the two is what made
-        // a cold boot show a television with three local files on it and no
-        // catalogue at all. The loader stops asking when this function says
-        // the answer is final; the library alone made it say so on the very
-        // first attempt, sixteen milliseconds in, while the worker's upstreams
-        // were still unreachable -- and nothing asked again for the rest of
-        // the run. What put it right was starting an application and coming
-        // back, because that restarts this process.
-        //
-        // So the shelves are drawn either way, and only a row from the
-        // catalogue ends the retry.
-        let from_catalogue = rows
-            .rows
-            .iter()
-            .any(|row| row.addon_id != model::LIBRARY_ADDON_ID && !row.items.is_empty());
-
-        self.meter.data_arrived();
-
-        // Whatever the last attempt said, there is a catalogue now.
-        if let Some(window) = self.window.upgrade() {
-            window.set_failed(false);
+        if rows.rows.iter().any(|row| !row.items.is_empty()) {
+            self.meter.data_arrived();
+            // Whatever the last attempt said, there is a catalogue now.
+            if let Some(window) = self.window.upgrade() {
+                window.set_failed(false);
+            }
         }
 
         self.shelves = shelves;
@@ -7247,14 +7292,7 @@ impl App {
         if let Some(window) = self.window.upgrade() {
             window.set_media_rails(slint::ModelRc::from(self.media.rails()));
         }
-        self.loading = !from_catalogue;
         self.paint();
-        if !from_catalogue {
-            eprintln!(
-                "mediabox-tv.load only this board's own library so far; still asking for the catalogue"
-            );
-        }
-        from_catalogue
     }
 
     /// Puts the remote back where it was before the display changed hands.
@@ -9298,6 +9336,8 @@ impl App {
             hero_meta: std::collections::HashMap::new(),
             hero_state: std::collections::HashMap::new(),
             library_listing: None,
+            board: Vec::new(),
+            board_load: 0,
             detail_backdrop: None,
             notice_until: None,
             device_toast_until: None,
@@ -10988,20 +11028,9 @@ fn spawn_media_logout() {
 /// right for a box that has just been turned on and wrong for one whose
 /// add-ons have just been replaced.
 fn spawn_home_reload() {
-    detached("mediabox-tv-reload", async move {
-        let client = rpc::Client::new(socket_path());
-        let (home, library) = tokio::join!(client.home(), client.library());
-        let home = home.ok();
-        let library = library.ok();
-        if home.is_none() && library.is_none() {
-            return;
-        }
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| {
-                app.loaded(home, library);
-            });
-        });
-    });
+    // A new load: rows of the account before this one are not taken for this
+    // one's, and a catalogue the new account does not have leaves the board.
+    spawn_loader();
 }
 
 /// The board's indicator lights.
@@ -11305,10 +11334,11 @@ fn spawn_open(url: String) {
 /// Asks the control plane for the catalogue and the account's library, until
 /// it answers with the catalogue. Sent when "Filmler ve Diziler" is opened.
 ///
-/// The two calls go out together on purpose: the library is this appliance's
-/// own and answers in milliseconds, while the catalogues are a fan-out over
-/// third-party hosts. Waiting for the second before drawing the first is time
-/// the viewer spends looking at a name and a spinner.
+/// The board is asked for as stremio-core's board is: the list of its
+/// catalogues first, with the library, then every catalogue on its own, each
+/// shown in its place the moment it answers. Asked as one answer, the board
+/// was as slow as its slowest third-party host -- up to the media core's six
+/// seconds, measured 5.4 s on the appliance for one slow row among fifteen.
 ///
 /// It asks again if nothing came back, and that is not defensive
 /// programming — it is the difference between a working television and a broken
@@ -11325,6 +11355,16 @@ fn spawn_open(url: String) {
 /// restarted the unit — which, on this box, is what starting a film and coming
 /// back happens to do. Hence the retry, and hence the unit now waiting for the
 /// network as well as for the daemon.
+/// One load of the board: rows answered for an earlier one are not this one's.
+static BOARD_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Catalogues of the board asked at once: the media core's own home fan-out.
+/// It serves twelve ordinary requests at a time, and the detail page,
+/// Discover and the player share the other four. Measured on the appliance,
+/// six left the last two addons' rows to a second round (all rows at
+/// 1.4-2.6 s against 0.8-1.2 s for the board asked as one answer).
+const BOARD_FAN_OUT: usize = 8;
+
 fn spawn_loader() {
     std::thread::Builder::new()
         .name("mediabox-tv-data".into())
@@ -11338,37 +11378,122 @@ fn spawn_loader() {
 
             runtime.block_on(async {
                 let client = rpc::Client::new(socket_path());
+                let load = BOARD_LOAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let began = Instant::now();
 
                 for attempt in 1u32.. {
                     let at = Instant::now();
-                    let (home, library) = tokio::join!(client.home(), client.library());
+                    // The library comes on its own: it is the account's, asked
+                    // of Stremio, and measured at 350 ms it held every row back
+                    // by as much when the two were awaited together.
+                    let library = {
+                        let client = client.clone();
+                        tokio::spawn(async move { client.library().await })
+                    };
+                    let plan = client.home_catalogs().await;
                     eprintln!(
-                        "mediabox-tv.load attempt={attempt} media_home+library_ms={}",
+                        "mediabox-tv.load attempt={attempt} catalogs_ms={}",
                         at.elapsed().as_millis()
                     );
 
-                    let home = match home {
-                        Ok(home) => Some(home),
+                    let plan = match plan {
+                        Ok(plan) => Some(plan.catalogs),
                         Err(e) => {
-                            eprintln!("mediabox-tv.load home failed: {e}");
+                            eprintln!("mediabox-tv.load catalogues failed: {e}");
                             None
                         }
                     };
-                    let library = match library {
-                        Ok(library) => Some(library),
-                        Err(e) => {
-                            eprintln!("mediabox-tv.load library failed: {e}");
-                            None
+                    // The board as planned: every catalogue in its place, with
+                    // what it showed before until it answers again.
+                    let asked = plan.clone().unwrap_or_default();
+                    let posted = slint::invoke_from_event_loop(move || {
+                        with_app(|app| app.board_planned(load, plan, None));
+                    });
+                    if posted.is_err() {
+                        return;
+                    }
+                    let library = tokio::spawn(async move {
+                        let library = match library.await {
+                            Ok(Ok(library)) => Some(library),
+                            Ok(Err(e)) => {
+                                eprintln!("mediabox-tv.load library failed: {e}");
+                                None
+                            }
+                            Err(_) => None,
+                        };
+                        if library.is_some() {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_app(|app| app.board_planned(load, None, library));
+                            });
                         }
-                    };
+                    });
 
-                    // Whether this answer is worth drawing is the home model's
-                    // decision, not this thread's, so it is asked.
+                    // Each catalogue on its own, shown as it comes: a slow one
+                    // is late, it does not hold the others.
+                    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(BOARD_FAN_OUT));
+                    let mut rows = tokio::task::JoinSet::new();
+                    for (index, row) in asked.into_iter().enumerate() {
+                        let client = client.clone();
+                        let gate = gate.clone();
+                        rows.spawn(async move {
+                            let _place = gate.acquire_owned().await;
+                            let at = Instant::now();
+                            let answer = client
+                                .catalog_row(&row.kind, &row.catalog_id, &row.addon_id, state::RAIL_LIMIT as u32)
+                                .await
+                                .map(|found| found.items)
+                                .map_err(|e| e.to_string());
+                            (index, row, answer, at.elapsed())
+                        });
+                    }
+                    let mut first = true;
+                    while let Some(done) = rows.join_next().await {
+                        let Ok((index, row, answer, took)) = done else {
+                            continue;
+                        };
+                        match &answer {
+                            Ok(items) => {
+                                eprintln!(
+                                    "mediabox-tv.load row={index} {}/{} items={} ms={} since_open_ms={}",
+                                    row.addon_id,
+                                    row.catalog_id,
+                                    items.len(),
+                                    took.as_millis(),
+                                    began.elapsed().as_millis()
+                                );
+                                if first && !items.is_empty() {
+                                    first = false;
+                                    eprintln!(
+                                        "mediabox-tv.load first_row_ms={}",
+                                        began.elapsed().as_millis()
+                                    );
+                                }
+                            }
+                            Err(e) => eprintln!(
+                                "mediabox-tv.load row={index} {}/{} failed after {} ms: {e}",
+                                row.addon_id,
+                                row.catalog_id,
+                                took.as_millis()
+                            ),
+                        }
+                        let posted = slint::invoke_from_event_loop(move || {
+                            with_app(|app| app.board_row(load, index, answer));
+                        });
+                        if posted.is_err() {
+                            return;
+                        }
+                    }
+                    eprintln!("mediabox-tv.load all_rows_ms={}", began.elapsed().as_millis());
+                    // The library's shelf, if it is later than every row: the
+                    // runtime it runs on ends with this loop.
+                    let _ = library.await;
+
+                    // Whether this answer is worth stopping at is the home
+                    // model's decision, not this thread's, so it is asked.
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     let posted = slint::invoke_from_event_loop(move || {
                         with_app(|app| {
-                            let landed = app.loaded(home, library);
-                            let _ = sender.send(landed);
+                            let _ = sender.send(app.board_done(load));
                         });
                     });
                     if posted.is_err() {

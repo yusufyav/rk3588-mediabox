@@ -97,6 +97,10 @@ impl MediaClient {
         self.get(&["media", "home"], &[]).await
     }
 
+    pub async fn home_catalogs(&self) -> Result<Value, MediaError> {
+        self.get(&["media", "home", "catalogs"], &[]).await
+    }
+
     pub async fn catalog(
         &self,
         media_type: &str,

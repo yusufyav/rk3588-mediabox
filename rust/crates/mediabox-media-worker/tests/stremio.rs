@@ -1403,7 +1403,7 @@ fn test_a_catalogue_that_refuses_quickly_is_asked_again() {
         },
     );
     adapter.home(&movie_types()).unwrap();
-    assert!(!adapter.home_penalised("a"));
+    assert!(!adapter.home_penalised("a", "top"));
 }
 
 #[test]
@@ -1421,9 +1421,77 @@ fn test_a_hanging_catalogue_is_penalised_only_on_the_home_surface() {
     adapter.timings.home_deadline = 0.05;
     let rows = adapter.home(&movie_types()).unwrap();
     assert!(rows.is_empty());
-    assert!(adapter.home_penalised("a"));
+    assert!(adapter.home_penalised("a", "top"));
     assert!(adapter.streams("movie", "tt1", None).unwrap().is_empty());
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+}
+
+fn two_catalogues() -> Map<String, Value> {
+    manifest(
+        "a",
+        "A",
+        json!(["catalog"]),
+        json!(["movie"]),
+        json!([
+            {"type": "movie", "id": "slow", "name": "Slow"},
+            {"type": "movie", "id": "fast", "name": "Fast"},
+            {"type": "movie", "id": "genre", "name": "By genre",
+             "extra": [{"name": "genre", "isRequired": true, "options": ["Drama"]}]},
+        ]),
+    )
+}
+
+#[test]
+fn test_one_hanging_catalogue_does_not_leave_out_the_addons_others() {
+    let (mut adapter, fake) = adapter_with(
+        &[two_catalogues()],
+        FakeAddons {
+            catalog_hook: Some(Box::new(|_, _, id| {
+                if id == "slow" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Ok(vec![preview(id, id)])
+            })),
+            ..FakeAddons::default()
+        },
+    );
+    adapter.timings.home_deadline = 0.1;
+    let ids = |rows: Vec<mediabox_media_worker::stremio::adapter::CatalogRow>| {
+        rows.into_iter().map(|r| r.catalog_id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(adapter.home(&movie_types()).unwrap()), ["fast"]);
+    assert!(adapter.home_penalised("a", "slow"));
+    assert!(!adapter.home_penalised("a", "fast"));
+    assert_eq!(ids(adapter.home(&movie_types()).unwrap()), ["fast"]);
+    assert_eq!(fake.called("catalog", "a", "movie", "slow"), 1);
+    assert_eq!(fake.called("catalog", "a", "movie", "fast"), 2);
+}
+
+#[test]
+fn test_the_board_plan_keeps_order_and_leaves_no_catalogue_out() {
+    let (mut adapter, _) = adapter_with(
+        &[two_catalogues(), simple("b", "stream", "movie")],
+        FakeAddons {
+            catalog_hook: Some(Box::new(|_, _, id| {
+                if id == "slow" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Ok(Vec::new())
+            })),
+            ..FakeAddons::default()
+        },
+    );
+    adapter.timings.home_deadline = 0.05;
+    adapter.home(&movie_types()).unwrap();
+    assert!(adapter.home_penalised("a", "slow"));
+    let plan = adapter.home_catalogs(&movie_types()).unwrap();
+    let ids: Vec<&str> = plan
+        .iter()
+        .map(|c| c["catalogId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["slow", "fast"]);
+    assert_eq!(plan[0]["addonId"], "a");
+    assert_eq!(plan[0]["name"], "Slow");
 }
 
 #[test]

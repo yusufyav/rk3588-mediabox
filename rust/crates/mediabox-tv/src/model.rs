@@ -117,6 +117,14 @@ pub struct CatalogRow {
     pub error: Option<String>,
 }
 
+/// The home surface's catalogues, in the order they are shown, without their
+/// items: each is asked for on its own and shown as it comes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HomeCatalogs {
+    #[serde(default)]
+    pub catalogs: Vec<CatalogRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct HomeRows {
     #[serde(default)]

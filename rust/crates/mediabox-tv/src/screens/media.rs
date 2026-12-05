@@ -191,6 +191,13 @@ impl Media {
     /// still there. Nothing to stand on is the search box.
     pub fn set_shelves(&mut self, shelves: Vec<Shelf>) {
         self.shelves.set(shelves);
+        // Shelves come one by one now, each in its place. Until the viewer has
+        // moved, the remote is on the board's first poster, whichever shelf
+        // answered first; once they have, it stays on the shelf and title it
+        // is on (`Shelves::set`).
+        if !self.moved {
+            self.shelves.to_top();
+        }
         if self.shelves.is_empty() && self.zone == Zone::Shelves {
             self.zone = Zone::Search;
         } else if !self.shelves.is_empty() && !self.moved {
@@ -333,6 +340,22 @@ mod tests {
                 .map(|i| Item::stub(&format!("{name}-{i}")))
                 .collect(),
         }
+    }
+
+    /// Shelves answering one by one: until the viewer moves, the remote is
+    /// on the board's first poster, whichever shelf answered first; after,
+    /// on the shelf and title the viewer chose, wherever shelves land.
+    #[test]
+    fn late_shelves_keep_the_top_until_the_viewer_moves_then_their_place() {
+        let mut media = Media::new();
+        media.set_shelves(vec![shelf("imdb", 5)]);
+        media.set_shelves(vec![shelf("top", 5), shelf("imdb", 5)]);
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("top-0"));
+        assert!(media.step(0, 1));
+        assert!(media.step(1, 0));
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("imdb-1"));
+        media.set_shelves(vec![shelf("cw", 5), shelf("top", 5), shelf("imdb", 5)]);
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("imdb-1"));
     }
 
     /// A pointer on a poster is the remote on it, one past the last is

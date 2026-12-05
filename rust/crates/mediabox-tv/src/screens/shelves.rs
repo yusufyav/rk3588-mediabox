@@ -118,10 +118,34 @@ impl Shelves {
     /// Rebuilds the shelves, keeping the remote on the same title if it is
     /// still there. A catalogue is re-read whenever its screen is opened, and
     /// focus that jumped each time would be unusable.
+    ///
+    /// A shelf is held by what it is, not by where it is: a catalogue that
+    /// answers late is put in its place above the remote, and the remote
+    /// stays on the shelf it was on, at the column it was at, rather than on
+    /// whichever shelf now has that row number.
     pub fn set(&mut self, shelves: Vec<Shelf>) {
         let holding = self.focused().map(|item| item.id.clone());
+        let holding_shelf = self.shelves.get(self.row).map(shelf_key);
+        let columns: std::collections::HashMap<String, usize> = self
+            .shelves
+            .iter()
+            .zip(&self.columns)
+            .map(|(shelf, column)| (shelf_key(shelf), *column))
+            .collect();
 
         self.shelves = shelves;
+        if let Some(row) = holding_shelf.and_then(|key| {
+            self.shelves
+                .iter()
+                .position(|shelf| shelf_key(shelf) == key)
+        }) {
+            self.row = row;
+        }
+        self.columns = self
+            .shelves
+            .iter()
+            .map(|shelf| columns.get(&shelf_key(shelf)).copied().unwrap_or(0))
+            .collect();
         self.columns.resize(self.len().max(1), 0);
         self.tiles.clear();
 
@@ -351,6 +375,23 @@ pub mod tests {
     }
 
     #[test]
+    fn a_shelf_answering_above_keeps_the_remote_where_it_was() {
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 9), shelf("c", 9)]);
+        assert!(shelves.step_row(1));
+        shelves.step_column(1);
+        shelves.step_column(1);
+        // "b" answered late and is put in its place, above the remote.
+        shelves.set(vec![shelf("a", 9), shelf("b", 9), shelf("c", 9)]);
+        assert_eq!((shelves.row, shelves.column()), (2, 2));
+        assert_eq!(shelves.focused().map(|item| item.id.as_str()), Some("c-2"));
+        // And when a shelf above goes, the remote follows its own.
+        shelves.set(vec![shelf("b", 9), shelf("c", 9)]);
+        assert_eq!((shelves.row, shelves.column()), (1, 2));
+        assert_eq!(shelves.focused().map(|item| item.id.as_str()), Some("c-2"));
+    }
+
+    #[test]
     fn clearing_forgets_the_old_position() {
         let mut shelves = Shelves::new();
         shelves.set(vec![shelf("a", 9), shelf("b", 9)]);
@@ -373,5 +414,17 @@ pub mod tests {
         assert_eq!(shelves.focused_more(), Some(&crate::state::More::Continuing));
         assert!(shelves.focused().is_none());
         assert!(!shelves.step_column(1), "nothing past it");
+    }
+}
+
+/// What a shelf is, whatever row it is on: its catalogue, "İzlemeye devam
+/// edin", or its title.
+fn shelf_key(shelf: &Shelf) -> String {
+    match &shelf.more {
+        Some(crate::state::More::Catalogue { addon_id, kind, id }) => {
+            format!("catalogue\n{addon_id}\n{kind}\n{id}")
+        }
+        Some(crate::state::More::Continuing) => "continuing".into(),
+        None => format!("title\n{}", shelf.title),
     }
 }

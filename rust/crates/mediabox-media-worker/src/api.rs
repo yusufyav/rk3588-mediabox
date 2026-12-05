@@ -647,6 +647,16 @@ impl MediaCore {
         match (head, n) {
             ("status", 1) => Ok(json_response(200, &self.status()?)),
             ("capabilities", 1) => Ok(json_response(200, &self.profile.as_json())),
+            ("home", 2) if parts[1] == "catalogs" => {
+                let mut types = split_csv(values(params, "type"));
+                if types.is_empty() {
+                    types = vec!["movie".into(), "series".into()];
+                }
+                Ok(json_response(
+                    200,
+                    &json!({"catalogs": self.stremio.home_catalogs(&types)?}),
+                ))
+            }
             ("home", 1) => {
                 let mut types = split_csv(values(params, "type"));
                 if types.is_empty() {

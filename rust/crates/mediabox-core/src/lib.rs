@@ -1711,6 +1711,10 @@ pub enum Request {
     MediaStatus,
     MediaCapabilities,
     MediaHome,
+    /// The home surface's catalogues, without their items, in the order they
+    /// are shown: each is then asked for with `MediaCatalog` and shown as it
+    /// comes, so a slow one does not hold the others.
+    MediaHomeCatalogs,
     MediaCatalog {
         media_type: String,
         id: String,
