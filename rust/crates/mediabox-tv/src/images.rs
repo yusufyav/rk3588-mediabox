@@ -248,6 +248,7 @@ fn worker(dir: PathBuf, wanted: Receiver<Key>, done: Sender<Done>, poke: Poke) {
         };
 
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT));
+        let tally = std::sync::Arc::new(std::sync::Mutex::new(Tally::default()));
 
         // The channel is synchronous and this is an async context, so the
         // blocking receive is moved off the runtime's own threads.
@@ -269,14 +270,22 @@ fn worker(dir: PathBuf, wanted: Receiver<Key>, done: Sender<Done>, poke: Poke) {
             let done = done.clone();
             let gate = gate.clone();
             let poke = poke.clone();
+            let tally = tally.clone();
+            let queued = std::time::Instant::now();
 
             tokio::spawn(async move {
                 let Ok(_permit) = gate.acquire().await else {
                     return;
                 };
-                let answer = match fetch_and_decode(&client, &dir, &key).await {
-                    Some(buffer) => Done::Ready(key, buffer),
-                    None => Done::Failed(key),
+                let waited = queued.elapsed();
+                let answer = fetch_and_decode(&client, &dir, &key).await;
+                tally
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .note(&key, waited, &answer);
+                let answer = match answer {
+                    Ok(fetched) => Done::Ready(key, fetched.buffer),
+                    Err(_) => Done::Failed(key),
                 };
                 if done.send(answer).is_ok() {
                     poke();
@@ -286,23 +295,130 @@ fn worker(dir: PathBuf, wanted: Receiver<Key>, done: Sender<Done>, poke: Poke) {
     });
 }
 
+/// A picture fetched and decoded, and what each part took.
+struct Fetched {
+    buffer: SharedPixelBuffer<Rgba8Pixel>,
+    from_disk: bool,
+    fetch: std::time::Duration,
+    decode: std::time::Duration,
+}
+
+/// What the artwork pipeline has done since it last said so: enough to tell
+/// a slow host from a long queue from a slow decode, and a failure from a
+/// picture that never came. Said every `TALLY_EVERY` pictures; a backdrop or a
+/// failure is said on its own line as it happens.
+#[derive(Default)]
+struct Tally {
+    waited: Vec<u128>,
+    fetched: Vec<u128>,
+    decoded: Vec<u128>,
+    from_disk: usize,
+    failed: usize,
+}
+
+const TALLY_EVERY: usize = 50;
+
+impl Tally {
+    fn note(&mut self, key: &Key, waited: std::time::Duration, answer: &Result<Fetched, String>) {
+        let host = host_of(&key.url);
+        match answer {
+            Ok(fetched) => {
+                self.waited.push(waited.as_millis());
+                self.fetched.push(fetched.fetch.as_millis());
+                self.decoded.push(fetched.decode.as_millis());
+                self.from_disk += usize::from(fetched.from_disk);
+                if key.width == crate::state::BACKDROP_WIDTH {
+                    eprintln!(
+                        "mediabox-tv.art backdrop host={host} queued_ms={} {}_ms={} decode_ms={}",
+                        waited.as_millis(),
+                        if fetched.from_disk { "disk" } else { "net" },
+                        fetched.fetch.as_millis(),
+                        fetched.decode.as_millis()
+                    );
+                }
+            }
+            Err(why) => {
+                self.failed += 1;
+                eprintln!(
+                    "mediabox-tv.art failed width={} host={host} queued_ms={}: {why}; asked again after {} s",
+                    key.width,
+                    waited.as_millis(),
+                    RETRY_AFTER.as_secs()
+                );
+            }
+        }
+        if self.waited.len() + self.failed >= TALLY_EVERY {
+            let tell = |values: &mut Vec<u128>| {
+                values.sort_unstable();
+                let at = |q: f64| {
+                    values
+                        .get(((values.len() as f64 - 1.0) * q).round() as usize)
+                        .copied()
+                        .unwrap_or(0)
+                };
+                format!(
+                    "p50={} p95={} max={}",
+                    at(0.5),
+                    at(0.95),
+                    values.last().copied().unwrap_or(0)
+                )
+            };
+            eprintln!(
+                "mediabox-tv.art n={} from_disk={} failed={} queued_ms {} fetch_ms {} decode_ms {}",
+                self.waited.len() + self.failed,
+                self.from_disk,
+                self.failed,
+                tell(&mut self.waited),
+                tell(&mut self.fetched),
+                tell(&mut self.decoded)
+            );
+            *self = Tally::default();
+        }
+    }
+}
+
+/// The host of a picture's URL, for a log line: the path can carry a key.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or("")
+}
+
 async fn fetch_and_decode(
     client: &reqwest::Client,
     dir: &Path,
     key: &Key,
-) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+) -> Result<Fetched, String> {
     let path = dir.join(digest(&key.url));
+    let began = std::time::Instant::now();
+    let mut from_disk = true;
 
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) if !bytes.is_empty() => bytes,
         _ => {
-            let response = client.get(&key.url).send().await.ok()?;
+            from_disk = false;
+            let response = client.get(&key.url).send().await.map_err(|e| {
+                format!(
+                    "not fetched after {} ms ({})",
+                    began.elapsed().as_millis(),
+                    reqwest_why(&e)
+                )
+            })?;
             if !response.status().is_success() {
-                return None;
+                return Err(format!("HTTP {}", response.status().as_u16()));
             }
-            let bytes = response.bytes().await.ok()?.to_vec();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| {
+                    format!(
+                        "body cut after {} ms ({})",
+                        began.elapsed().as_millis(),
+                        reqwest_why(&e)
+                    )
+                })?
+                .to_vec();
             if bytes.is_empty() {
-                return None;
+                return Err("empty body".into());
             }
             // Written through a temporary and renamed: two shelves can want the
             // same backdrop, and a half-written file read by the other is a
@@ -319,10 +435,31 @@ async fn fetch_and_decode(
         }
     };
 
+    let fetch = began.elapsed();
     let width = key.width;
-    tokio::task::spawn_blocking(move || decode(&bytes, width))
+    let decoding = std::time::Instant::now();
+    let buffer = tokio::task::spawn_blocking(move || decode(&bytes, width))
         .await
-        .ok()?
+        .ok()
+        .flatten()
+        .ok_or_else(|| "does not decode".to_string())?;
+    Ok(Fetched {
+        buffer,
+        from_disk,
+        fetch,
+        decode: decoding.elapsed(),
+    })
+}
+
+/// Why a request failed, without its URL.
+fn reqwest_why(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "could not connect"
+    } else {
+        "transport error"
+    }
 }
 
 fn decode(bytes: &[u8], target_width: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {

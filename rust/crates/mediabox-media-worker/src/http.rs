@@ -253,6 +253,7 @@ impl reqwest::dns::Resolve for CheckedResolver {
             // thread until it returns, even if the HTTP future is dropped.
             let (sent, received) = tokio::sync::oneshot::channel();
             let name = host.clone();
+            let asked = std::time::Instant::now();
             cancel.spawn(
                 std::thread::Builder::new().name("media-dns".into()),
                 move || {
@@ -264,6 +265,13 @@ impl reqwest::dns::Resolve for CheckedResolver {
                 },
             )?;
             let found = received.await??;
+            let took = asked.elapsed();
+            if took >= Duration::from_millis(50) {
+                log::info(
+                    LOGGER,
+                    &format!("{host} resolved in {} ms", took.as_millis()),
+                );
+            }
             let Some(policy) = policy else {
                 return Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs);
             };
@@ -305,7 +313,11 @@ pub fn admit(
 /// One client per timeout and address policy: connect and read deadlines
 /// are the client's, as a socket timeout was the reference's. No pool is
 /// kept, as urllib kept none, and no proxy is ever used.
-fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, MediaError> {
+/// The client, and how long it took to build when this call built it.
+fn client(
+    timeout_seconds: f64,
+    access: &Access,
+) -> Result<(reqwest::Client, Option<Duration>), MediaError> {
     type Clients = HashMap<String, (crate::cancel::Cancel, reqwest::Client)>;
     static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
     let timeout = Duration::from_secs_f64(timeout_seconds.max(0.001));
@@ -325,8 +337,9 @@ fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, Medi
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     clients.retain(|_, (cancel, _)| !cancel.stopped());
     if let Some((_, existing)) = clients.get(&key) {
-        return Ok(existing.clone());
+        return Ok((existing.clone(), None));
     }
+    let building = std::time::Instant::now();
     if clients.len() >= 64 {
         clients.clear();
     }
@@ -349,7 +362,7 @@ fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, Medi
             MediaError::internal()
         })?;
     clients.insert(key, (cancel, built.clone()));
-    Ok(built)
+    Ok((built, Some(building.elapsed())))
 }
 
 /// What went wrong, without the URL reqwest would otherwise print.
@@ -458,7 +471,10 @@ pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError>
     let mut method = options.method;
     let mut body = options.body.clone();
     let mut headers_out = options.headers.clone();
-    let client = client(options.timeout_seconds, &options.access)?;
+    let (client, built_in) = client(options.timeout_seconds, &options.access)?;
+    // The first request on a new client, timed: what a cold worker's first
+    // call to a provider costs, in parts (the resolver logs its own).
+    let first = built_in.map(|build| (build, std::time::Instant::now()));
 
     loop {
         let mut outgoing = client.request(
@@ -589,6 +605,18 @@ pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError>
             .with_details(json!({"limit": options.max_bytes})));
         }
         let body = decode(raw, &headers, options.max_bytes, &target)?;
+        if let Some((build, at)) = first {
+            log::info(
+                LOGGER,
+                &format!(
+                    "first request on a new client for {} to {}: client built in {} ms, answered in {} ms",
+                    options.access.describe(),
+                    redact(&target),
+                    build.as_millis(),
+                    at.elapsed().as_millis()
+                ),
+            );
+        }
         return Ok(HttpResponse {
             status,
             headers,

@@ -2842,11 +2842,18 @@ impl App {
     fn discover_catalogs_arrived(&mut self, answer: Result<Vec<model::DiscoverCatalog>, String>) {
         match answer {
             Ok(catalogs) => {
+                let count = catalogs.len();
                 if let Some(page) = self.discover.take_catalogs(catalogs) {
                     spawn_discover_page(page);
+                } else if self.discover.items.is_empty() {
+                    eprintln!(
+                        "mediabox-tv.discover {count} catalogues and no page asked for (loading={}, error={:?})",
+                        self.discover.loading, self.discover.error
+                    );
                 }
             }
             Err(why) => {
+                eprintln!("mediabox-tv.discover catalogues unavailable: {why}");
                 if self.discover.catalogs.is_empty() {
                     self.discover.error = Some(why);
                 }
