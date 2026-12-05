@@ -761,15 +761,22 @@ impl MediaCore {
                 &json!({"state": self.stremio.watch_state(parts[1], parts[2])?}),
             )),
             ("streams", 3) => {
-                let (streams, loading) =
-                    self.stremio
-                        .stream_listing(parts[1], parts[2], one(params, "videoId"))?;
+                let listing = self.stremio.stream_query(
+                    parts[1],
+                    parts[2],
+                    one(params, "videoId"),
+                    one(params, "query"),
+                )?;
+                let streams = &listing.streams;
                 Ok(json_response(
                     200,
                     &json!({
                         "streams": streams.iter().map(|stream| stream.as_json()).collect::<Vec<_>>(),
                         "playable": streams.iter().filter(|stream| stream.is_playable()).count(),
-                        "loading": loading,
+                        "loading": listing.loading,
+                        "addons": listing.addons,
+                        "complete": listing.complete,
+                        "elapsed": listing.elapsed,
                     }),
                 ))
             }

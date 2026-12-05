@@ -514,9 +514,10 @@ impl AppState {
                 media_type,
                 id,
                 video_id,
+                query,
             } => media_result(
                 self.media
-                    .streams(&media_type, &id, video_id.as_deref())
+                    .streams(&media_type, &id, video_id.as_deref(), query.as_deref())
                     .await,
             ),
             Request::MediaWatchState { media_type, id } => {

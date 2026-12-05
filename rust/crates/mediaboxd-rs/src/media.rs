@@ -253,8 +253,13 @@ impl MediaClient {
         media_type: &str,
         id: &str,
         video_id: Option<&str>,
+        discovery: Option<&str>,
     ) -> Result<Value, MediaError> {
-        let query: Vec<(&str, &str)> = video_id.map(|v| ("videoId", v)).into_iter().collect();
+        let query: Vec<(&str, &str)> = video_id
+            .map(|v| ("videoId", v))
+            .into_iter()
+            .chain(discovery.map(|q| ("query", q)))
+            .collect();
         self.get(&["media", "streams", media_type, id], &query).await
     }
 

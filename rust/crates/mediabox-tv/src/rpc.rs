@@ -129,10 +129,21 @@ impl Client {
     /// an addon sent is what has to be handed back when the viewer picks it,
     /// and a round trip through our own struct would drop the fields we do not
     /// model. A series is asked about the episode's own id, never about itself.
-    pub async fn streams(&self, kind: &str, id: &str, video_id: Option<&str>) -> Result<Value> {
+    /// `query` names the source discovery the ask belongs to (see
+    /// `spawn_sources`).
+    pub async fn streams(
+        &self,
+        kind: &str,
+        id: &str,
+        video_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Value> {
         let mut request = json!({"command": "media_streams", "media_type": kind, "id": id});
         if let Some(video) = video_id {
             request["video_id"] = json!(video);
+        }
+        if let Some(query) = query {
+            request["query"] = json!(query);
         }
         self.call(request)
             .await

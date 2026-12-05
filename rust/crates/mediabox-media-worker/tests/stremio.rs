@@ -8,7 +8,8 @@
 use mediabox_media_worker::error::MediaError;
 use mediabox_media_worker::stremio::StremioConfig;
 use mediabox_media_worker::stremio::adapter::{
-    Account, AddonSource, HeadlessStremio, SUBTITLE_ADDON_SUSPEND_SECONDS, video_id_for,
+    Account, AddonSource, HeadlessStremio, STREAM_QUERIES_MAX, STREAM_QUERY_BUDGET,
+    SUBTITLE_ADDON_SUSPEND_SECONDS, video_id_for,
 };
 use mediabox_media_worker::stremio::addons::{
     addons_supporting, base_url_of, encode_extra, parse_manifest, parse_stream, parse_subtitles,
@@ -814,6 +815,257 @@ fn test_an_addon_that_failed_is_asked_again_next_time() {
         assert!(found.is_empty() && loading.is_empty());
     }
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
+}
+
+// ------------------------------------------------ StreamQuery (WP-02)
+
+/// "a" waits behind `gate`; "b" and "c" answer at once (Mulholland Falls:
+/// the addons that answer, and one that is late).
+fn three_stream_adapter(gate: Arc<Gate>) -> (HeadlessStremio, Arc<FakeAddons>) {
+    let (mut adapter, fake) = adapter_with(
+        &[
+            simple("a", "stream", "movie"),
+            simple("b", "stream", "movie"),
+            simple("c", "stream", "movie"),
+        ],
+        FakeAddons {
+            streams: ["a", "b", "c"]
+                .iter()
+                .map(|id| {
+                    (
+                        key(id, "movie", "tt1"),
+                        vec![stream(
+                            json!({"url": format!("https://cdn/{id}.mkv")}),
+                            None,
+                        )],
+                    )
+                })
+                .collect(),
+            stream_gate: Some(("a".into(), gate)),
+            ..FakeAddons::default()
+        },
+    );
+    with_stream_deadline(&mut adapter, 0.02);
+    (adapter, fake)
+}
+
+#[test]
+fn test_a_query_never_asks_an_addon_that_answered_again_and_never_shrinks() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    for _ in 0..10 {
+        let listing = adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap();
+        assert_eq!(
+            stream_urls(&listing.streams),
+            ["https://cdn/b.mkv", "https://cdn/c.mkv"]
+        );
+        assert_eq!(listing.loading, ["a"]);
+        assert!(!listing.complete);
+    }
+    assert_eq!(fake.called("stream", "b", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "c", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+    gate.set();
+}
+
+#[test]
+fn test_late_sources_arrive_after_five_quick_partial_answers() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    for _ in 0..6 {
+        adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap();
+    }
+    gate.set();
+    std::thread::sleep(Duration::from_millis(50));
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert_eq!(
+        stream_urls(&listing.streams),
+        [
+            "https://cdn/a.mkv",
+            "https://cdn/b.mkv",
+            "https://cdn/c.mkv"
+        ]
+    );
+    assert!(listing.complete && listing.loading.is_empty());
+    let states: Vec<&str> = listing
+        .addons
+        .iter()
+        .map(|a| a["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["ok", "ok", "ok"]);
+    // Complete: asked again, nobody is asked.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    for id in ["a", "b", "c"] {
+        assert_eq!(fake.called("stream", id, "movie", "tt1"), 1, "{id}");
+    }
+}
+
+#[test]
+fn test_a_later_ask_answers_as_soon_as_the_late_addon_does() {
+    let gate = Arc::new(Gate::default());
+    let (mut adapter, _) = three_stream_adapter(gate.clone());
+    adapter.timings.stream_deadline = 5.0;
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    let opener = gate.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        opener.set();
+    });
+    let began = Instant::now();
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(listing.complete);
+}
+
+#[test]
+fn test_a_new_query_asks_afresh_but_shares_a_request_in_flight() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    // The title opened again while "a" is still being asked.
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q2"))
+        .unwrap();
+    assert_eq!(listing.loading, ["a"]);
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "b", "movie", "tt1"), 2);
+    gate.set();
+    std::thread::sleep(Duration::from_millis(50));
+    for query in ["q1", "q2"] {
+        assert!(
+            adapter
+                .stream_query("movie", "tt1", None, Some(query))
+                .unwrap()
+                .complete
+        );
+    }
+    // Opened a third time, after it all came in: asked again.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q3"))
+        .unwrap();
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
+}
+
+#[test]
+fn test_a_query_for_one_title_does_not_answer_for_another() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, _) = three_stream_adapter(gate.clone());
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    let other = adapter
+        .stream_query("movie", "tt2", None, Some("q1"))
+        .unwrap();
+    assert!(other.streams.is_empty());
+    let episode = adapter
+        .stream_query("movie", "tt1", Some("tt1:1:2"), Some("q1"))
+        .unwrap();
+    assert!(episode.streams.is_empty());
+    gate.set();
+}
+
+#[test]
+fn test_an_addon_still_loading_past_the_budget_times_out() {
+    let gate = Arc::new(Gate::default());
+    let now: Shared = Arc::new(Mutex::new(1000.0));
+    let clock = Arc::clone(&now);
+    let (fake_adapter, fake) = three_stream_adapter(gate.clone());
+    let mut adapter = HeadlessStremio::with_clock(
+        &StremioConfig::default(),
+        Arc::new(move || *clock.lock().unwrap()),
+    );
+    adapter.api = Arc::new(Offline);
+    adapter.addons_client = fake.clone();
+    adapter.set_addons(fake_adapter.addons(false).unwrap().to_vec());
+    with_stream_deadline(&mut adapter, 0.02);
+    assert!(
+        !adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap()
+            .complete
+    );
+    *now.lock().unwrap() += STREAM_QUERY_BUDGET;
+    let began = Instant::now();
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(listing.complete && listing.loading.is_empty());
+    assert_eq!(listing.addons[0]["state"], "timeout");
+    assert_eq!(listing.streams.len(), 2);
+    gate.set();
+}
+
+#[test]
+fn test_a_changed_addon_configuration_is_asked_within_the_same_query() {
+    let (adapter, fake) = adapter_with(
+        &[simple("a", "stream", "movie")],
+        FakeAddons {
+            streams: [(
+                key("a", "movie", "tt1"),
+                vec![stream(json!({"url": "https://cdn/a.mkv"}), None)],
+            )]
+            .into(),
+            ..FakeAddons::default()
+        },
+    );
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    // The same addon, installed for another account: its own transport URL.
+    adapter.set_addons(vec![parse_manifest(
+        "https://addon0/other-account/manifest.json",
+        &simple("a", "stream", "movie"),
+    )]);
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
+}
+
+#[test]
+fn test_discoveries_are_bounded_and_the_oldest_goes_first() {
+    let (adapter, fake) = adapter_with(&[simple("a", "stream", "movie")], FakeAddons::default());
+    for query in 0..=STREAM_QUERIES_MAX {
+        adapter
+            .stream_query("movie", "tt1", None, Some(&format!("q{query}")))
+            .unwrap();
+    }
+    assert_eq!(
+        fake.called("stream", "a", "movie", "tt1"),
+        STREAM_QUERIES_MAX + 1
+    );
+    // q0 was the least recently asked and is gone: asking it is a new
+    // discovery. The newest is still held.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q0"))
+        .unwrap();
+    adapter
+        .stream_query(
+            "movie",
+            "tt1",
+            None,
+            Some(&format!("q{STREAM_QUERIES_MAX}")),
+        )
+        .unwrap();
+    assert_eq!(
+        fake.called("stream", "a", "movie", "tt1"),
+        STREAM_QUERIES_MAX + 2
+    );
 }
 
 #[test]

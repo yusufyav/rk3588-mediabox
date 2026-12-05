@@ -38,8 +38,14 @@ pub const CONTINUE_WATCHING_SIZE: usize = 100;
 pub const STREAM_FIRST_REPLY: f64 = 2.0;
 /// The longest a reply waits for an addon a previous reply went out without.
 pub const STREAM_DEADLINE: f64 = 6.0;
-/// How long a late answer is kept for the next request for the same title.
+/// How long a title's source discovery is kept after its last ask: what its
+/// addons answered, late or in time, is part of it until then.
 pub const LATE_ANSWER_SECONDS: f64 = 120.0;
+/// How long after a discovery began an addon still loading is reported as
+/// timed out, so a discovery is complete in bounded time.
+pub const STREAM_QUERY_BUDGET: f64 = 20.0;
+/// Discoveries kept at once; the least recently asked goes first.
+pub const STREAM_QUERIES_MAX: usize = 32;
 /// How long an addon whose catalogue just hung is left off the home screen.
 pub const ADDON_PENALTY_SECONDS: f64 = 300.0;
 /// How long the addon collection is reused before it is fetched again.
@@ -388,7 +394,37 @@ impl CatalogRow {
     }
 }
 
+/// (addon transport URL, type, item): one request in flight.
 type AskKey = (String, String, String);
+/// (query, type, item): one title's source discovery.
+type QueryKey = (String, String, String);
+
+/// One title's source discovery: the request each addon has in it, by
+/// transport URL.
+#[derive(Debug)]
+struct StreamQuery {
+    asks: HashMap<String, Arc<StreamAsk>>,
+    started: f64,
+    touched: f64,
+    /// A reply has gone out for it.
+    replied: bool,
+}
+
+/// What one ask of a discovery answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamListing {
+    /// Every addon's answer so far, in addon order.
+    pub streams: Vec<Stream>,
+    /// The ids of the addons still loading.
+    pub loading: Vec<String>,
+    /// `{id, name, state, count}` per addon; `state` is `loading`, `ok`,
+    /// `error` or `timeout`.
+    pub addons: Vec<Value>,
+    /// No addon is loading: asking again changes nothing.
+    pub complete: bool,
+    /// Seconds since the discovery began.
+    pub elapsed: f64,
+}
 
 #[derive(Debug, Default)]
 struct AskState {
@@ -424,7 +460,9 @@ struct State {
     addons_fetched_at: Option<f64>,
     /// Catalogues that just hung on the home screen, and when.
     home_failures: HashMap<String, f64>,
+    /// Requests in flight, shared by every discovery that wants them.
     stream_asks: HashMap<AskKey, Arc<StreamAsk>>,
+    stream_queries: HashMap<QueryKey, StreamQuery>,
     meta_cache: HashMap<(String, String), (f64, Meta)>,
     /// Subtitle addons left out: id -> (until, why).
     subtitle_suspended: HashMap<String, (f64, String)>,
@@ -1400,79 +1438,128 @@ impl HeadlessStremio {
         Ok(self.stream_listing(type_name, item_id, video_id)?.0)
     }
 
-    /// As [`Self::streams`], with the ids of the addons still loading. A
-    /// still-loading addon has not failed: its request goes on and its answer
-    /// is in the reply to the next request for the title.
+    /// As [`Self::streams`], with the ids of the addons still loading, for a
+    /// caller that names no query of its own.
     pub fn stream_listing(
         &self,
         type_name: &str,
         item_id: &str,
         video_id: Option<&str>,
     ) -> Result<(Vec<Stream>, Vec<String>), MediaError> {
+        let listing = self.stream_query(type_name, item_id, video_id, None)?;
+        Ok((listing.streams, listing.loading))
+    }
+
+    /// One step of a title's source discovery (stremio-core's
+    /// `ResourceLoadable` per addon, kept by the media core).
+    ///
+    /// `query` names the discovery: the page that opened the title makes one
+    /// and sends it with every ask. Within a query every addon is asked once;
+    /// what it answered, or that it failed, is kept for as long as the query
+    /// lives, so the listing of a query only ever grows and an addon that
+    /// answered is never asked again by it. A new query (the title opened
+    /// again, another episode) asks every addon afresh, sharing a request
+    /// still in flight rather than sending a second one. A caller that names
+    /// no query has one per title.
+    ///
+    /// The first ask of a query waits up to `stream_first_reply` for every
+    /// addon; each later ask waits up to `stream_deadline` for the next of
+    /// those still loading. An addon still loading `STREAM_QUERY_BUDGET`
+    /// after the query began is reported as timed out, and the query is
+    /// complete when no addon is loading.
+    pub fn stream_query(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<StreamListing, MediaError> {
         let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
         let collection = self.addons(false)?;
         let addons: Vec<Addon> = addons_supporting(&collection, "stream", type_name, Some(target))
             .into_iter()
             .cloned()
             .collect();
-        let (answers, loading) = self.gather_streams(&addons, type_name, target);
+        let key: QueryKey = (
+            query.unwrap_or("").chars().take(128).collect(),
+            type_name.to_string(),
+            target.to_string(),
+        );
 
-        let mut found = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        // Addon order, not answer order.
-        for (position, (addon, streams)) in addons.iter().zip(answers).enumerate() {
-            for mut stream in streams {
-                if !seen.insert(stream.identity()) {
-                    continue;
-                }
-                stream.addon_name = Some(addon.name.clone());
-                stream.addon_order = Some(position as i64);
-                found.push(stream);
+        // The query, and the request each addon has in it.
+        let (asks, first, started) = {
+            let now = self.now();
+            let mut state = self.lock();
+            state
+                .stream_queries
+                .retain(|_, held| now - held.touched < LATE_ANSWER_SECONDS);
+            if !state.stream_queries.contains_key(&key)
+                && state.stream_queries.len() >= STREAM_QUERIES_MAX
+                && let Some(oldest) = state
+                    .stream_queries
+                    .iter()
+                    .min_by(|a, b| a.1.touched.total_cmp(&b.1.touched))
+                    .map(|(key, _)| key.clone())
+            {
+                state.stream_queries.remove(&oldest);
             }
-        }
-        Ok((
-            found,
-            loading
-                .into_iter()
-                .map(|index| addons[index].id.clone())
-                .collect(),
-        ))
-    }
+            let held = state
+                .stream_queries
+                .entry(key.clone())
+                .or_insert_with(|| StreamQuery {
+                    asks: HashMap::new(),
+                    started: now,
+                    touched: now,
+                    replied: false,
+                });
+            held.touched = now;
+            let first = !held.replied;
+            let started = held.started;
+            let known: Vec<Option<Arc<StreamAsk>>> = addons
+                .iter()
+                .map(|addon| held.asks.get(&addon.transport_url).cloned())
+                .collect();
+            drop(state);
+            let asks: Vec<Arc<StreamAsk>> = addons
+                .iter()
+                .zip(known)
+                .map(|(addon, known)| {
+                    known.unwrap_or_else(|| self.ask_for_streams(addon, type_name, target))
+                })
+                .collect();
+            let mut state = self.lock();
+            if let Some(held) = state.stream_queries.get_mut(&key) {
+                for (addon, ask) in addons.iter().zip(&asks) {
+                    held.asks
+                        .entry(addon.transport_url.clone())
+                        .or_insert_with(|| Arc::clone(ask));
+                }
+            }
+            (asks, first, started)
+        };
 
-    /// Ask every addon at once, and do not let one hold the rest. Whatever
-    /// has not answered by the first reply is named as loading.
-    fn gather_streams(
-        &self,
-        addons: &[Addon],
-        type_name: &str,
-        target: &str,
-    ) -> (Vec<Vec<Stream>>, Vec<usize>) {
-        let asks: Vec<Arc<StreamAsk>> = addons
-            .iter()
-            .map(|addon| self.ask_for_streams(addon, type_name, target))
-            .collect();
-        let mut results: Vec<Vec<Stream>> = vec![Vec::new(); addons.len()];
-        let mut loading = Vec::new();
-        let mut state = self.lock();
-        // Requests a reply already went out without: this one is asking
-        // again, and waits for the next of them rather than for all.
-        let earlier: Vec<Arc<StreamAsk>> = asks
-            .iter()
-            .filter(|ask| {
-                let ask = ask.state();
-                ask.outlived && !ask.done
-            })
-            .cloned()
-            .collect();
-        let wait = if earlier.is_empty() {
+        let timed_out = |now: f64| now - started >= STREAM_QUERY_BUDGET;
+        let wait = if first {
             self.timings.stream_first_reply
         } else {
             self.timings.stream_deadline
         };
+        let mut state = self.lock();
+        // A later ask waits for the next of the addons that were loading when
+        // the last reply went out, not for all of them.
+        let earlier: Vec<Arc<StreamAsk>> = if first || timed_out(self.now()) {
+            Vec::new()
+        } else {
+            asks.iter()
+                .filter(|ask| !ask.state().done)
+                .cloned()
+                .collect()
+        };
         let deadline = self.now() + wait;
         let began = std::time::Instant::now();
         let settled = |asks: &[Arc<StreamAsk>], earlier: &[Arc<StreamAsk>]| {
-            asks.iter().all(|ask| ask.state().done) || earlier.iter().any(|ask| ask.state().done)
+            asks.iter().all(|ask| ask.state().done)
+                || (!first && (earlier.is_empty() || earlier.iter().any(|ask| ask.state().done)))
         };
         while !settled(&asks, &earlier) {
             let left = (deadline - self.now()).min(wait - began.elapsed().as_secs_f64());
@@ -1486,55 +1573,85 @@ impl HeadlessStremio {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
-        for (index, ask) in asks.iter().enumerate() {
-            let mut held = ask.state();
-            if !held.done {
-                held.outlived = true;
-                loading.push(index);
-                continue;
-            }
-            if held.outlived
-                && state
-                    .stream_asks
-                    .get(&ask.key)
-                    .is_some_and(|current| Arc::ptr_eq(current, ask))
-            {
-                // A late answer is handed over once.
-                state.stream_asks.remove(&ask.key);
-            }
-            results[index] = held.streams.clone().unwrap_or_default();
+        let all_done = asks.iter().all(|ask| ask.state().done);
+        if query.is_none() && (all_done || timed_out(self.now())) {
+            // A caller with no query of its own opens the title afresh once
+            // the opening it was in has nothing more to give.
+            state.stream_queries.remove(&key);
+        } else if let Some(held) = state.stream_queries.get_mut(&key) {
+            held.replied = true;
         }
         drop(state);
-        for index in &loading {
+
+        let now = self.now();
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut loading = Vec::new();
+        let mut states = Vec::new();
+        // Addon order, not answer order.
+        for (position, (addon, ask)) in addons.iter().zip(&asks).enumerate() {
+            let mut held = ask.state();
+            let status = if !held.done {
+                if timed_out(now) {
+                    "timeout"
+                } else {
+                    held.outlived = true;
+                    loading.push(addon.id.clone());
+                    "loading"
+                }
+            } else if held.streams.is_some() {
+                "ok"
+            } else {
+                "error"
+            };
+            let streams = held.streams.clone().unwrap_or_default();
+            drop(held);
+            states.push(json!({
+                "id": addon.id,
+                "name": addon.name,
+                "state": status,
+                "count": streams.len(),
+            }));
+            for mut stream in streams {
+                if !seen.insert(stream.identity()) {
+                    continue;
+                }
+                stream.addon_name = Some(addon.name.clone());
+                stream.addon_order = Some(position as i64);
+                found.push(stream);
+            }
+        }
+        for id in &loading {
             log::info(
                 LOGGER,
-                &format!(
-                    "Streams from {} did not answer within {wait:.0}s; still loading",
-                    addons[*index].id
-                ),
+                &format!("Streams from {id} did not answer within {wait:.0}s; still loading"),
             );
         }
-        (results, loading)
+        Ok(StreamListing {
+            streams: found,
+            complete: loading.is_empty(),
+            loading,
+            addons: states,
+            elapsed: now - started,
+        })
     }
 
-    /// The request for one addon's streams: the one already running or
-    /// holding a late answer, or a new one.
+    /// The request for one addon's streams: one still in flight for the same
+    /// addon (by its transport URL, which carries the account's own
+    /// configuration) and item, or a new one. Answers are kept by the queries
+    /// that asked, not here.
     fn ask_for_streams(&self, addon: &Addon, type_name: &str, target: &str) -> Arc<StreamAsk> {
-        let key = (addon.id.clone(), type_name.to_string(), target.to_string());
+        let key = (
+            addon.transport_url.clone(),
+            type_name.to_string(),
+            target.to_string(),
+        );
         let ask = {
             let mut state = self.lock();
-            let now = self.now();
-            state.stream_asks.retain(|_, held| {
-                held.state()
-                    .finished_at
-                    .is_none_or(|at| now - at < LATE_ANSWER_SECONDS)
-            });
-            if let Some(held) = state.stream_asks.get(&key) {
-                let current = held.state();
-                if !current.done || current.streams.is_some() {
-                    drop(current);
-                    return Arc::clone(held);
-                }
+            if let Some(held) = state.stream_asks.get(&key)
+                && !held.state().done
+            {
+                return Arc::clone(held);
             }
             let ask = Arc::new(StreamAsk {
                 key: key.clone(),
@@ -1544,6 +1661,9 @@ impl HeadlessStremio {
             ask
         };
 
+        // Named for the addon's id: its transport URL carries the account's
+        // own tokens and does not belong in a thread name.
+        let thread_name: String = format!("streams-{}", addon.id).chars().take(60).collect();
         let client = Arc::clone(&self.addons_client);
         let shared = Arc::clone(&self.shared);
         let clock = Arc::clone(&self.clock);
@@ -1579,7 +1699,6 @@ impl HeadlessStremio {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let failed = streams.is_none();
             let outlived = {
                 let mut held = running.state();
                 held.streams = streams;
@@ -1587,27 +1706,25 @@ impl HeadlessStremio {
                 held.done = true;
                 held.outlived
             };
+            if state
+                .stream_asks
+                .get(&running.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &running))
+            {
+                state.stream_asks.remove(&running.key);
+            }
+            drop(state);
             shared.stream_answered.notify_all();
             if outlived {
                 log::info(
                     LOGGER,
                     &format!(
-                        "Streams from {} answered late, kept for the next request",
+                        "Streams from {} answered late, kept by the queries that asked",
                         addon.id
                     ),
                 );
             }
-            // Nobody waits for an answer that came in time, or for a failure.
-            if (!outlived || failed)
-                && state
-                    .stream_asks
-                    .get(&running.key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &running))
-            {
-                state.stream_asks.remove(&running.key);
-            }
         };
-        let thread_name: String = format!("streams-{}", ask.key.0).chars().take(60).collect();
         // Late addon replies intentionally outlive the HTTP request, but
         // are owned by the worker's root cancellation scope.
         let cancel = crate::cancel::Cancel::current().root();

@@ -3241,7 +3241,14 @@ impl App {
             }
             if let Some(episode) = detail.choose_episode() {
                 let (kind, id) = (detail.kind.clone(), detail.id.clone());
-                spawn_sources(self.epoch, kind, id, Some(episode), 0);
+                spawn_sources(
+                    self.epoch,
+                    kind,
+                    id,
+                    Some(episode),
+                    0,
+                    std::time::Instant::now(),
+                );
                 self.paint();
             }
             return;
@@ -3314,6 +3321,7 @@ impl App {
                 listing,
                 raw,
                 again,
+                started,
             }) => {
                 // An episode's sources arriving after the viewer went on to
                 // another episode are the wrong episode's.
@@ -3321,14 +3329,22 @@ impl App {
                     return;
                 }
                 // Addons still loading are asked again, as Stremio waits on
-                // each addon rather than on the slowest.
-                if !listing.loading.is_empty() && again < SOURCE_ASKS_AGAIN {
+                // each addon rather than on the slowest: for as long as any is
+                // loading, within the interface's bound.
+                if !listing.loading.is_empty() && started.elapsed() < SOURCE_BUDGET {
                     spawn_sources(
                         self.epoch,
                         detail.kind.clone(),
                         detail.id.clone(),
                         episode.clone(),
                         again + 1,
+                        started,
+                    );
+                } else if !listing.loading.is_empty() {
+                    eprintln!(
+                        "mediabox-tv.detail sources still loading after {} s: {}",
+                        SOURCE_BUDGET.as_secs(),
+                        listing.loading.join(", ")
                     );
                 }
                 if again == 0 {
@@ -9151,6 +9167,8 @@ enum DetailAnswer {
         /// 0 for the first ask; more for one made because addons were still
         /// loading.
         again: u32,
+        /// When the first ask of this discovery was made.
+        started: std::time::Instant,
     },
     /// The sources could not be had. Everything else on the page stays.
     NoSources {
@@ -9815,7 +9833,14 @@ fn spawn_detail_load(epoch: u64, kind: String, id: String) {
     }
     // A series has no sources of its own: they are asked for per episode.
     if kind != "series" {
-        spawn_sources(epoch, kind.clone(), id.clone(), None, 0);
+        spawn_sources(
+            epoch,
+            kind.clone(),
+            id.clone(),
+            None,
+            0,
+            std::time::Instant::now(),
+        );
     }
     detached("mediabox-tv-detail-watch", async move {
         let client = rpc::Client::new(socket_path());
@@ -9901,16 +9926,47 @@ fn spawn_account(action: &'static str, id: String, change: serde_json::Value) {
     });
 }
 
-/// How many times a title's sources are asked for again while addons are
-/// still loading. Each ask waits up to the media core's deadline for them.
-const SOURCE_ASKS_AGAIN: u32 = 5;
+/// How long a title's sources are asked for again while addons are still
+/// loading. Each ask waits for the next addon to answer; the media core keeps
+/// every answer of the discovery and reports an addon still loading after 20 s
+/// as timed out, so the discovery ends on its own well inside this. This is the
+/// interface's own bound, not the expected wait.
+const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// The least time between two asks of one discovery, so a media core that
+/// answered at once could not turn the asks into a busy loop.
+const SOURCE_ASK_SPACING: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The ways to watch a title, or one episode of a series, by the episode's
-/// own id. `again` counts the asks made because addons were still loading.
-fn spawn_sources(epoch: u64, kind: String, id: String, episode: Option<String>, again: u32) {
+/// own id. `again` counts the asks made because addons were still loading;
+/// `started` is when the first of them was made.
+///
+/// Every ask of one opening of the page, for one episode, names the same
+/// discovery: the media core asks each addon once in it and keeps what each
+/// answered, so the listing only grows. The process id keeps a discovery of a
+/// previous run of this interface from being taken for this one's.
+fn spawn_sources(
+    epoch: u64,
+    kind: String,
+    id: String,
+    episode: Option<String>,
+    again: u32,
+    started: std::time::Instant,
+) {
     detached("mediabox-tv-detail-sources", async move {
+        if again > 0 {
+            tokio::time::sleep(SOURCE_ASK_SPACING).await;
+        }
         let client = rpc::Client::new(socket_path());
-        let answer = match client.streams(&kind, &id, episode.as_deref()).await {
+        let query = format!(
+            "{}.{epoch}.{}",
+            std::process::id(),
+            episode.as_deref().unwrap_or("-")
+        );
+        let answer = match client
+            .streams(&kind, &id, episode.as_deref(), Some(&query))
+            .await
+        {
             Ok(streams) => {
                 // The parsed listing is what the rows are laid out from; the
                 // raw array is what goes back when one is chosen.
@@ -9925,6 +9981,7 @@ fn spawn_sources(epoch: u64, kind: String, id: String, episode: Option<String>, 
                         listing: Box::new(listing),
                         raw,
                         again,
+                        started,
                     },
                     Err(e) => DetailAnswer::NoSources {
                         episode,
