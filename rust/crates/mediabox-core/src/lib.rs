@@ -1711,6 +1711,10 @@ pub enum Request {
     MediaStatus,
     MediaCapabilities,
     MediaHome,
+    /// The home surface's catalogues, without their items, in the order they
+    /// are shown: each is then asked for with `MediaCatalog` and shown as it
+    /// comes, so a slow one does not hold the others.
+    MediaHomeCatalogs,
     MediaCatalog {
         media_type: String,
         id: String,
@@ -1765,6 +1769,11 @@ pub enum Request {
         /// it answers with nothing, or with the wrong thing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_id: Option<String>,
+        /// The source discovery this ask belongs to: the page that opened the
+        /// title names one and sends it with every ask, and within it no
+        /// addon that answered is asked again. None is one per title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
     },
     /// How far a title has been watched, as the account records it: the last
     /// episode played, where in it, and which episodes are watched.
@@ -2371,6 +2380,7 @@ mod tests {
                 media_type: "series".into(),
                 id: "tt0903747".into(),
                 video_id: Some("tt0903747:2:3".into()),
+                query: None,
             }
         );
         let film: Request =
@@ -2382,6 +2392,7 @@ mod tests {
                 media_type: "movie".into(),
                 id: "tt1".into(),
                 video_id: None,
+                query: None,
             }
         );
         assert!(!serde_json::to_string(&film).unwrap().contains("video_id"));

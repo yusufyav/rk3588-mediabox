@@ -412,6 +412,13 @@ struct App {
     /// library screen is built from this, not from the shelves, which carry
     /// only the first few titles of it.
     library_listing: Option<model::LibraryListing>,
+    /// The board's catalogues in the order they are shown, with what each
+    /// last answered, and the load they belong to (`spawn_loader`).
+    board: Vec<model::CatalogRow>,
+    board_load: u64,
+    /// The board's load is under way: catalogues that have not answered
+    /// keep their empty place (`state::shelves_from`).
+    board_pending: bool,
 
     detail_backdrop: Option<String>,
     /// When the line along the bottom stops being true. See `say`.
@@ -2838,11 +2845,18 @@ impl App {
     fn discover_catalogs_arrived(&mut self, answer: Result<Vec<model::DiscoverCatalog>, String>) {
         match answer {
             Ok(catalogs) => {
+                let count = catalogs.len();
                 if let Some(page) = self.discover.take_catalogs(catalogs) {
                     spawn_discover_page(page);
+                } else if self.discover.items.is_empty() {
+                    eprintln!(
+                        "mediabox-tv.discover {count} catalogues and no page asked for (loading={}, error={:?})",
+                        self.discover.loading, self.discover.error
+                    );
                 }
             }
             Err(why) => {
+                eprintln!("mediabox-tv.discover catalogues unavailable: {why}");
                 if self.discover.catalogs.is_empty() {
                     self.discover.error = Some(why);
                 }
@@ -3241,7 +3255,15 @@ impl App {
             }
             if let Some(episode) = detail.choose_episode() {
                 let (kind, id) = (detail.kind.clone(), detail.id.clone());
-                spawn_sources(self.epoch, kind, id, Some(episode), 0);
+                spawn_sources(
+                    self.epoch,
+                    detail.panel,
+                    kind,
+                    id,
+                    Some(episode),
+                    0,
+                    std::time::Instant::now(),
+                );
                 self.paint();
             }
             return;
@@ -3311,27 +3333,40 @@ impl App {
             Ok(DetailAnswer::Meta(meta)) => detail.take_meta(*meta),
             Ok(DetailAnswer::Sources {
                 episode,
+                panel,
                 listing,
                 raw,
                 again,
+                started,
             }) => {
                 // An episode's sources arriving after the viewer went on to
-                // another episode are the wrong episode's.
-                if episode != detail.episode {
+                // another episode, or left this one and opened it again, are
+                // not this column's.
+                if episode != detail.episode || panel != detail.panel {
                     return;
                 }
                 // Addons still loading are asked again, as Stremio waits on
-                // each addon rather than on the slowest.
-                if !listing.loading.is_empty() && again < SOURCE_ASKS_AGAIN {
+                // each addon rather than on the slowest: for as long as any is
+                // loading, within the interface's bound.
+                if sources_owed(&listing.loading, started.elapsed()) {
                     spawn_sources(
                         self.epoch,
+                        panel,
                         detail.kind.clone(),
                         detail.id.clone(),
                         episode.clone(),
                         again + 1,
+                        started,
+                    );
+                } else if !listing.loading.is_empty() {
+                    eprintln!(
+                        "mediabox-tv.detail sources still loading after {} s: {}",
+                        SOURCE_BUDGET.as_secs(),
+                        listing.loading.join(", ")
                     );
                 }
-                if again == 0 {
+                if !detail.sources_answered {
+                    detail.sources_answered = true;
                     detail.take_streams(*listing, raw);
                 } else if !detail.take_late_streams(*listing, raw) {
                     // The source the buttons are about is the same one: its
@@ -3340,17 +3375,41 @@ impl App {
                     return;
                 }
             }
-            Ok(DetailAnswer::NoSources { episode, why, again }) => {
-                if episode != detail.episode {
+            Ok(DetailAnswer::NoSources {
+                episode,
+                panel,
+                why,
+                again,
+                started,
+            }) => {
+                if episode != detail.episode || panel != detail.panel {
                     return;
                 }
-                // A list already shown is not taken down because asking for
-                // the rest of it failed.
-                if again > 0 {
+                // A failed ask -- the control plane restarting, a socket
+                // refused -- is not the end of the discovery: the same one is
+                // asked again for as long as its budget lasts. A list already
+                // shown is not taken down meanwhile.
+                let retry = started.elapsed() + SOURCE_RETRY_AFTER < SOURCE_BUDGET;
+                if retry {
+                    eprintln!("mediabox-tv.detail sources unavailable, asking again: {why}");
+                    spawn_sources_after(
+                        SOURCE_RETRY_AFTER,
+                        self.epoch,
+                        panel,
+                        detail.kind.clone(),
+                        detail.id.clone(),
+                        episode,
+                        again + 1,
+                        started,
+                    );
+                }
+                if retry {
+                    self.paint();
+                    return;
+                }
+                if !detail.sources_failed_for_good(&why) {
                     eprintln!("mediabox-tv.detail later sources unavailable: {why}");
-                    return;
                 }
-                detail.fail(&why);
             }
             Ok(DetailAnswer::Watch(watch)) => detail.take_watch(*watch),
             // The record did not come. The seed stays on the panel, which is
@@ -5749,6 +5808,40 @@ impl App {
         spawn_media_login(email, password);
     }
 
+    /// Everything the interface holds of the account that was signed in.
+    fn forget_account(&mut self) {
+        // Every answer still on its way for the account before is dropped
+        // when it lands: Discover's pages, the library, a title's record and
+        // its sources (`ACCOUNT_ERA`, and the detail's epoch).
+        ACCOUNT_ERA.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.epoch += 1;
+        self.discover.forget();
+        if self.route() == Route::Discover {
+            spawn_discover_catalogs();
+        }
+        if let Some(detail) = self.detail.as_mut() {
+            detail.sources.clear();
+            detail.sources_answered = false;
+            detail.selected = None;
+            detail.source_focus = 0;
+            detail.loading = false;
+            if self.stack.current() == Route::Detail {
+                detail.loading = detail.kind != "series" && detail.kind != "library";
+                spawn_detail_load(self.epoch, detail.kind.clone(), detail.id.clone());
+            }
+        }
+        self.board.clear();
+        self.board_pending = false;
+        self.library_listing = None;
+        self.build_library();
+        self.hero_state.clear();
+        self.shelves = Vec::new();
+        self.media.set_shelves(Vec::new());
+        if let Some(window) = self.window.upgrade() {
+            window.set_media_rails(slint::ModelRc::from(self.media.rails()));
+        }
+    }
+
     /// The answer to a sign-in or a sign-out.
     ///
     /// `status` is a fresh control-plane status rather than the login's own
@@ -5761,7 +5854,11 @@ impl App {
                 self.account.signed_in(self.status.as_ref());
                 self.recompose_settings();
                 // The catalogue is assembled from whatever add-ons the account
-                // brings, so it is stale the moment the account changes.
+                // brings, so it is stale the moment the account changes: the
+                // shelves, the library and the titles' records of the account
+                // before are dropped now, not when (or if) the new account's
+                // answers replace them.
+                self.forget_account();
                 spawn_home_reload();
             }
             Err(why) => self.account.failed(&why),
@@ -7180,65 +7277,118 @@ impl App {
 
     /// Both answers, or whichever of them arrived. False when there was nothing
     /// in either, which is the loader's signal to ask again.
-    fn loaded(
+    /// The board as planned: its catalogues in the order they are shown. A
+    /// catalogue still in the plan keeps what it showed until it answers
+    /// again, so asking the board again never empties it; one no longer in
+    /// it (another account, an addon removed) goes.
+    fn board_planned(
         &mut self,
-        home: Option<model::HomeRows>,
+        load: u64,
+        plan: Option<Vec<model::CatalogRow>>,
         library: Option<model::LibraryListing>,
-    ) -> bool {
-        let rows = home.unwrap_or(model::HomeRows { rows: Vec::new() });
-        let shelves = state::shelves_from(&rows, library.as_ref());
+    ) {
+        if board_superseded(load) {
+            return;
+        }
+        self.board_load = load;
         if library.is_some() {
-            self.library_listing = library.clone();
+            self.library_listing = library;
+            // The library screen is built when the library changes, not
+            // again for every catalogue that answers (`show_board`).
+            self.build_library();
         }
-
-        if shelves.is_empty() {
-            return false;
+        if let Some(plan) = plan {
+            self.board = state::plan_board(std::mem::take(&mut self.board), plan);
+            self.board_pending = true;
         }
+        self.show_board();
+    }
 
-        // Whether the catalogue itself has arrived, as opposed to this board's
-        // own library, which is read from a file and is therefore always
-        // there.
-        //
-        // This is the difference between "there is something to draw" and
-        // "there is nothing more coming", and conflating the two is what made
-        // a cold boot show a television with three local files on it and no
-        // catalogue at all. The loader stops asking when this function says
-        // the answer is final; the library alone made it say so on the very
-        // first attempt, sixteen milliseconds in, while the worker's upstreams
-        // were still unreachable -- and nothing asked again for the rest of
-        // the run. What put it right was starting an application and coming
-        // back, because that restarts this process.
-        //
-        // So the shelves are drawn either way, and only a row from the
-        // catalogue ends the retry.
-        let from_catalogue = rows
-            .rows
-            .iter()
-            .any(|row| row.addon_id != model::LIBRARY_ADDON_ID && !row.items.is_empty());
-
-        self.meter.data_arrived();
-
-        // Whatever the last attempt said, there is a catalogue now.
-        if let Some(window) = self.window.upgrade() {
-            window.set_failed(false);
+    /// One catalogue of the board answered. A catalogue that failed keeps
+    /// what it showed: it costs its own row and nothing else.
+    fn board_row(
+        &mut self,
+        load: u64,
+        index: usize,
+        answer: Result<Vec<model::MetaPreview>, String>,
+    ) {
+        if board_superseded(load) || load != self.board_load {
+            return;
         }
-
-        self.shelves = shelves;
-        self.build_library();
-
-        self.media.set_shelves(self.shelves.clone());
-
-        if let Some(window) = self.window.upgrade() {
-            window.set_media_rails(slint::ModelRc::from(self.media.rails()));
+        let Some(row) = self.board.get_mut(index) else {
+            return;
+        };
+        match answer {
+            Ok(items) => row.items = items,
+            Err(_) => return,
         }
+        self.show_board();
+    }
+
+    /// Every catalogue of this load has answered or failed. True when the
+    /// board has a catalogue on it, which is when the loader stops asking.
+    fn board_done(&mut self, load: u64) -> bool {
+        if board_superseded(load) || load != self.board_load {
+            return true;
+        }
+        let from_catalogue = self.board.iter().any(|row| !row.items.is_empty());
         self.loading = !from_catalogue;
-        self.paint();
+        // The load is over: a catalogue that is still empty leaves the board.
+        if std::mem::take(&mut self.board_pending)
+            && self.board.iter().any(|row| row.items.is_empty())
+        {
+            self.show_board();
+        }
         if !from_catalogue {
             eprintln!(
                 "mediabox-tv.load only this board's own library so far; still asking for the catalogue"
             );
         }
         from_catalogue
+    }
+
+    /// Draws the board from what has come so far: the library's shelf, then
+    /// every catalogue that has answered with something, in the plan's order.
+    /// The remote stays on the shelf and the title it was on (`Shelves::set`).
+    ///
+    /// A catalogue on the board is what makes the board final, not the
+    /// library, which is read from a file and is therefore always there:
+    /// conflating the two made a cold boot show three local files and no
+    /// catalogue at all, with nothing asking again (see `spawn_loader`).
+    fn show_board(&mut self) {
+        let rows = model::HomeRows {
+            rows: self.board.clone(),
+        };
+        let shelves = state::shelves_from(&rows, self.library_listing.as_ref(), self.board_pending);
+        if shelves.is_empty() {
+            // Nothing to show is shown as nothing: an account whose plan is
+            // empty does not keep the shelves of the one before it.
+            if !self.shelves.is_empty() {
+                self.shelves = Vec::new();
+                self.media.set_shelves(Vec::new());
+                if let Some(window) = self.window.upgrade() {
+                    window.set_media_rails(slint::ModelRc::from(self.media.rails()));
+                }
+                self.paint();
+            }
+            return;
+        }
+        if rows.rows.iter().any(|row| !row.items.is_empty()) {
+            self.meter.data_arrived();
+            // Whatever the last attempt said, there is a catalogue now.
+            if let Some(window) = self.window.upgrade() {
+                window.set_failed(false);
+            }
+        }
+
+        self.shelves = shelves;
+
+        self.media.set_shelves(self.shelves.clone());
+
+        if let Some(window) = self.window.upgrade() {
+            window.set_media_rails(slint::ModelRc::from(self.media.rails()));
+        }
+        self.paint();
     }
 
     /// Puts the remote back where it was before the display changed hands.
@@ -9080,6 +9230,7 @@ fn spawn_hero(kind: String, id: String, with_state: bool) {
     if let Ok(mut resting) = RESTING.lock() {
         resting.clone_from(&id);
     }
+    let era = account_era();
     detached("mediabox-tv-hero", async move {
         tokio::time::sleep(HERO_DWELL).await;
         if RESTING.lock().map(|r| *r != id).unwrap_or(true) {
@@ -9096,7 +9247,9 @@ fn spawn_hero(kind: String, id: String, with_state: bool) {
         let (meta, state) = tokio::join!(client.meta(&kind, &id), state);
         if let Ok(envelope) = meta {
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.hero_arrived(envelope.meta, state));
+                if account_era() == era {
+                    with_app(|app| app.hero_arrived(envelope.meta, state));
+                }
             });
         }
     });
@@ -9146,17 +9299,23 @@ enum DetailAnswer {
     /// The sources, for the title or, on a series, for `episode`.
     Sources {
         episode: Option<String>,
+        /// The opening of the source column it was asked for (`Detail::panel`).
+        panel: u64,
         listing: Box<model::StreamListing>,
         raw: Vec<serde_json::Value>,
         /// 0 for the first ask; more for one made because addons were still
         /// loading.
         again: u32,
+        /// When the first ask of this discovery was made.
+        started: std::time::Instant,
     },
     /// The sources could not be had. Everything else on the page stays.
     NoSources {
         episode: Option<String>,
+        panel: u64,
         why: String,
         again: u32,
+        started: std::time::Instant,
     },
     /// How far the title has been watched, from the account.
     Watch(Box<model::TitleState>),
@@ -9280,6 +9439,9 @@ impl App {
             hero_meta: std::collections::HashMap::new(),
             hero_state: std::collections::HashMap::new(),
             library_listing: None,
+            board: Vec::new(),
+            board_load: 0,
+            board_pending: false,
             detail_backdrop: None,
             notice_until: None,
             device_toast_until: None,
@@ -9776,9 +9938,12 @@ fn detached(name: &str, work: impl std::future::Future<Output = ()> + Send + 'st
 }
 
 fn spawn_detail_load(epoch: u64, kind: String, id: String) {
+    let era = account_era();
     let answer = move |answer: Result<DetailAnswer, String>| {
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.detail_loaded(epoch, answer));
+            if account_era() == era {
+                with_app(|app| app.detail_loaded(epoch, answer));
+            }
         });
     };
 
@@ -9815,7 +9980,15 @@ fn spawn_detail_load(epoch: u64, kind: String, id: String) {
     }
     // A series has no sources of its own: they are asked for per episode.
     if kind != "series" {
-        spawn_sources(epoch, kind.clone(), id.clone(), None, 0);
+        spawn_sources(
+            epoch,
+            0,
+            kind.clone(),
+            id.clone(),
+            None,
+            0,
+            std::time::Instant::now(),
+        );
     }
     detached("mediabox-tv-detail-watch", async move {
         let client = rpc::Client::new(socket_path());
@@ -9827,6 +10000,7 @@ fn spawn_detail_load(epoch: u64, kind: String, id: String) {
 
 /// The catalogues Discover can browse.
 fn spawn_discover_catalogs() {
+    let era = account_era();
     detached("mediabox-tv-discover", async move {
         let client = rpc::Client::new(socket_path());
         let answer = client
@@ -9835,13 +10009,16 @@ fn spawn_discover_catalogs() {
             .map(|found| found.catalogs)
             .map_err(|e| e.to_string());
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.discover_catalogs_arrived(answer));
+            if account_era() == era {
+                with_app(|app| app.discover_catalogs_arrived(answer));
+            }
         });
     });
 }
 
 /// One page of the catalogue Discover is showing.
 fn spawn_discover_page(page: screens::discover::Request) {
+    let era = account_era();
     detached("mediabox-tv-discover-page", async move {
         let client = rpc::Client::new(socket_path());
         let answer = client
@@ -9851,7 +10028,9 @@ fn spawn_discover_page(page: screens::discover::Request) {
             .map_err(|e| e.to_string());
         let generation = page.generation;
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.discover_page_arrived(generation, answer));
+            if account_era() == era {
+                with_app(|app| app.discover_page_arrived(generation, answer));
+            }
         });
     });
 }
@@ -9880,11 +10059,14 @@ fn spawn_library_change(action: &'static str, _id: String, change: serde_json::V
 
 /// The account's library, read again.
 fn spawn_library_reload() {
+    let era = account_era();
     detached("mediabox-tv-library", async move {
         let client = rpc::Client::new(socket_path());
         if let Ok(listing) = client.library().await {
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.library_reloaded(listing));
+                if account_era() == era {
+                    with_app(|app| app.library_reloaded(listing));
+                }
             });
         }
     });
@@ -9901,17 +10083,90 @@ fn spawn_account(action: &'static str, id: String, change: serde_json::Value) {
     });
 }
 
-/// How many times a title's sources are asked for again while addons are
-/// still loading. Each ask waits up to the media core's deadline for them.
-const SOURCE_ASKS_AGAIN: u32 = 5;
+/// How long a title's sources are asked for again while addons are still
+/// loading. Each ask waits for the next addon to answer; the media core keeps
+/// every answer of the discovery and reports an addon still loading after 20 s
+/// as timed out, so the discovery ends on its own well inside this. This is the
+/// interface's own bound, not the expected wait.
+const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Whether a discovery is asked again: while any addon is still loading, for
+/// as long as the interface's bound allows -- however many answers came
+/// before. A count of asks is what ran out after five quick partial answers
+/// and left a late addon's sources to the next visit.
+fn sources_owed(loading: &[String], elapsed: std::time::Duration) -> bool {
+    !loading.is_empty() && elapsed < SOURCE_BUDGET
+}
+
+/// The least time between two asks of one discovery, so a media core that
+/// answered at once could not turn the asks into a busy loop.
+const SOURCE_ASK_SPACING: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The ways to watch a title, or one episode of a series, by the episode's
-/// own id. `again` counts the asks made because addons were still loading.
-fn spawn_sources(epoch: u64, kind: String, id: String, episode: Option<String>, again: u32) {
+/// own id. `again` counts the asks made because addons were still loading;
+/// `started` is when the first of them was made.
+///
+/// Every ask of one opening of the page, for one episode, names the same
+/// discovery: the media core asks each addon once in it and keeps what each
+/// answered, so the listing only grows. The process id keeps a discovery of a
+/// previous run of this interface from being taken for this one's.
+fn spawn_sources(
+    epoch: u64,
+    panel: u64,
+    kind: String,
+    id: String,
+    episode: Option<String>,
+    again: u32,
+    started: std::time::Instant,
+) {
+    let wait = if again > 0 {
+        SOURCE_ASK_SPACING
+    } else {
+        Duration::ZERO
+    };
+    spawn_sources_after(wait, epoch, panel, kind, id, episode, again, started);
+}
+
+/// How long after a failed ask the same discovery is asked again.
+const SOURCE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `spawn_sources`, after `wait`. Every ask is bounded by what is left of
+/// the discovery's budget: one begun near its end does not run past it.
+#[allow(clippy::too_many_arguments)]
+fn spawn_sources_after(
+    wait: Duration,
+    epoch: u64,
+    panel: u64,
+    kind: String,
+    id: String,
+    episode: Option<String>,
+    again: u32,
+    started: std::time::Instant,
+) {
+    let era = account_era();
     detached("mediabox-tv-detail-sources", async move {
+        tokio::time::sleep(wait).await;
         let client = rpc::Client::new(socket_path());
-        let answer = match client.streams(&kind, &id, episode.as_deref()).await {
-            Ok(streams) => {
+        let query = format!(
+            "{}.{epoch}.{panel}.{}",
+            std::process::id(),
+            episode.as_deref().unwrap_or("-")
+        );
+        let left = SOURCE_BUDGET.saturating_sub(started.elapsed());
+        let asked = tokio::time::timeout(
+            left,
+            client.streams(&kind, &id, episode.as_deref(), Some(&query)),
+        )
+        .await;
+        let failed = |why: String| DetailAnswer::NoSources {
+            episode: episode.clone(),
+            panel,
+            why,
+            again,
+            started,
+        };
+        let answer = match asked {
+            Ok(Ok(streams)) => {
                 // The parsed listing is what the rows are laid out from; the
                 // raw array is what goes back when one is chosen.
                 let raw = streams
@@ -9921,26 +10176,26 @@ fn spawn_sources(epoch: u64, kind: String, id: String, episode: Option<String>, 
                     .unwrap_or_default();
                 match serde_json::from_value::<model::StreamListing>(streams) {
                     Ok(listing) => DetailAnswer::Sources {
-                        episode,
+                        episode: episode.clone(),
+                        panel,
                         listing: Box::new(listing),
                         raw,
                         again,
+                        started,
                     },
-                    Err(e) => DetailAnswer::NoSources {
-                        episode,
-                        why: format!("kaynak listesi çözülemedi: {e}"),
-                        again,
-                    },
+                    Err(e) => failed(format!("kaynak listesi çözülemedi: {e}")),
                 }
             }
-            Err(e) => DetailAnswer::NoSources {
-                episode,
-                why: e.to_string(),
-                again,
-            },
+            Ok(Err(e)) => failed(e.to_string()),
+            Err(_) => failed(format!(
+                "kaynaklar {} s içinde gelmedi",
+                SOURCE_BUDGET.as_secs()
+            )),
         };
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.detail_loaded(epoch, Ok(answer)));
+            if account_era() == era {
+                with_app(|app| app.detail_loaded(epoch, Ok(answer)));
+            }
         });
     });
 }
@@ -10931,20 +11186,9 @@ fn spawn_media_logout() {
 /// right for a box that has just been turned on and wrong for one whose
 /// add-ons have just been replaced.
 fn spawn_home_reload() {
-    detached("mediabox-tv-reload", async move {
-        let client = rpc::Client::new(socket_path());
-        let (home, library) = tokio::join!(client.home(), client.library());
-        let home = home.ok();
-        let library = library.ok();
-        if home.is_none() && library.is_none() {
-            return;
-        }
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| {
-                app.loaded(home, library);
-            });
-        });
-    });
+    // A new load: rows of the account before this one are not taken for this
+    // one's, and a catalogue the new account does not have leaves the board.
+    spawn_loader();
 }
 
 /// The board's indicator lights.
@@ -11248,10 +11492,11 @@ fn spawn_open(url: String) {
 /// Asks the control plane for the catalogue and the account's library, until
 /// it answers with the catalogue. Sent when "Filmler ve Diziler" is opened.
 ///
-/// The two calls go out together on purpose: the library is this appliance's
-/// own and answers in milliseconds, while the catalogues are a fan-out over
-/// third-party hosts. Waiting for the second before drawing the first is time
-/// the viewer spends looking at a name and a spinner.
+/// The board is asked for as stremio-core's board is: the list of its
+/// catalogues first, with the library, then every catalogue on its own, each
+/// shown in its place the moment it answers. Asked as one answer, the board
+/// was as slow as its slowest third-party host -- up to the media core's six
+/// seconds, measured 5.4 s on the appliance for one slow row among fifteen.
 ///
 /// It asks again if nothing came back, and that is not defensive
 /// programming — it is the difference between a working television and a broken
@@ -11268,10 +11513,55 @@ fn spawn_open(url: String) {
 /// restarted the unit — which, on this box, is what starting a film and coming
 /// back happens to do. Hence the retry, and hence the unit now waiting for the
 /// network as well as for the daemon.
+/// One load of the board: rows answered for an earlier one are not this one's.
+/// Which account the interface is on: moved by every sign-in and sign-out.
+/// An answer asked for under another one is not taken.
+static ACCOUNT_ERA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn account_era() -> u64 {
+    ACCOUNT_ERA.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static BOARD_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Catalogues of the board asked at once: the media core's own home fan-out.
+/// It serves twelve ordinary requests at a time, and the detail page,
+/// Discover and the player share the other four. Measured on the appliance,
+/// six left the last two addons' rows to a second round (all rows at
+/// 1.4-2.6 s against 0.8-1.2 s for the board asked as one answer).
+const BOARD_FAN_OUT: usize = 8;
+
+/// Whether a newer load of the board has begun since `load`.
+fn board_superseded(load: u64) -> bool {
+    BOARD_LOAD.load(std::sync::atomic::Ordering::SeqCst) != load
+}
+
+/// The places for catalogue requests, shared by every load of the board: a
+/// load begun while another is still asking does not double the requests.
+fn board_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(BOARD_FAN_OUT)))
+        .clone()
+}
+
+/// The newest load of the board, told to every load under way: one that is
+/// no longer the newest stops at once, whatever it is waiting for.
+fn board_cancel() -> &'static tokio::sync::watch::Sender<u64> {
+    static CANCEL: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
+        std::sync::OnceLock::new();
+    CANCEL.get_or_init(|| tokio::sync::watch::Sender::new(0))
+}
+
 fn spawn_loader() {
+    // The new load is the board's from now: whatever the one before it still
+    // has under way is not taken, and it stops asking.
+    let load = BOARD_LOAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    board_cancel().send_modify(|newest| *newest = (*newest).max(load));
+    let mut cancelled = board_cancel().subscribe();
     std::thread::Builder::new()
         .name("mediabox-tv-data".into())
-        .spawn(|| {
+        .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -11279,39 +11569,139 @@ fn spawn_loader() {
                 return;
             };
 
-            runtime.block_on(async {
+            // The load runs until it ends or a newer one begins: then the
+            // plan, the library, a place at the gate and every catalogue
+            // still asked are dropped where they are, and with the runtime
+            // their tasks and connections, so the places go to the new load
+            // without waiting for an old answer.
+            let body = async {
                 let client = rpc::Client::new(socket_path());
+                let began = Instant::now();
 
                 for attempt in 1u32.. {
                     let at = Instant::now();
-                    let (home, library) = tokio::join!(client.home(), client.library());
+                    // The library comes on its own: it is the account's, asked
+                    // of Stremio, and measured at 350 ms it held every row back
+                    // by as much when the two were awaited together.
+                    let library = {
+                        let client = client.clone();
+                        tokio::spawn(async move { client.library().await })
+                    };
+                    let plan = client.home_catalogs().await;
                     eprintln!(
-                        "mediabox-tv.load attempt={attempt} media_home+library_ms={}",
+                        "mediabox-tv.load attempt={attempt} catalogs_ms={}",
                         at.elapsed().as_millis()
                     );
 
-                    let home = match home {
-                        Ok(home) => Some(home),
+                    let plan = match plan {
+                        Ok(plan) => Some(plan.catalogs),
                         Err(e) => {
-                            eprintln!("mediabox-tv.load home failed: {e}");
+                            eprintln!("mediabox-tv.load catalogues failed: {e}");
                             None
                         }
                     };
-                    let library = match library {
-                        Ok(library) => Some(library),
-                        Err(e) => {
-                            eprintln!("mediabox-tv.load library failed: {e}");
-                            None
+                    // The board as planned: every catalogue in its place, with
+                    // what it showed before until it answers again.
+                    let asked = plan.clone().unwrap_or_default();
+                    let posted = slint::invoke_from_event_loop(move || {
+                        with_app(|app| app.board_planned(load, plan, None));
+                    });
+                    if posted.is_err() {
+                        return;
+                    }
+                    let library = tokio::spawn(async move {
+                        let library = match library.await {
+                            Ok(Ok(library)) => Some(library),
+                            Ok(Err(e)) => {
+                                eprintln!("mediabox-tv.load library failed: {e}");
+                                None
+                            }
+                            Err(_) => None,
+                        };
+                        if library.is_some() {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_app(|app| app.board_planned(load, None, library));
+                            });
                         }
-                    };
+                    });
 
-                    // Whether this answer is worth drawing is the home model's
-                    // decision, not this thread's, so it is asked.
+                    // Each catalogue on its own, shown as it comes: a slow one
+                    // is late, it does not hold the others.
+                    let gate = board_gate();
+                    let mut rows = tokio::task::JoinSet::new();
+                    for (index, row) in asked.into_iter().enumerate() {
+                        let client = client.clone();
+                        let gate = gate.clone();
+                        rows.spawn(async move {
+                            let _place = gate.acquire_owned().await;
+                            if board_superseded(load) {
+                                return (index, row, Err("superseded".to_string()), Duration::ZERO);
+                            }
+                            let at = Instant::now();
+                            let answer = client
+                                .catalog_row(&row.kind, &row.catalog_id, &row.addon_id, state::RAIL_LIMIT as u32)
+                                .await
+                                .map(|found| found.items)
+                                .map_err(|e| e.to_string());
+                            (index, row, answer, at.elapsed())
+                        });
+                    }
+                    let mut first = true;
+                    while let Some(done) = rows.join_next().await {
+                        if board_superseded(load) {
+                            // A newer load has the board: what this one still
+                            // has under way is dropped, not waited for.
+                            rows.abort_all();
+                            library.abort();
+                            eprintln!("mediabox-tv.load load={load} superseded; stopped");
+                            return;
+                        }
+                        let Ok((index, row, answer, took)) = done else {
+                            continue;
+                        };
+                        match &answer {
+                            Ok(items) => {
+                                eprintln!(
+                                    "mediabox-tv.load row={index} {}/{} items={} ms={} since_open_ms={}",
+                                    row.addon_id,
+                                    row.catalog_id,
+                                    items.len(),
+                                    took.as_millis(),
+                                    began.elapsed().as_millis()
+                                );
+                                if first && !items.is_empty() {
+                                    first = false;
+                                    eprintln!(
+                                        "mediabox-tv.load first_row_ms={}",
+                                        began.elapsed().as_millis()
+                                    );
+                                }
+                            }
+                            Err(e) => eprintln!(
+                                "mediabox-tv.load row={index} {}/{} failed after {} ms: {e}",
+                                row.addon_id,
+                                row.catalog_id,
+                                took.as_millis()
+                            ),
+                        }
+                        let posted = slint::invoke_from_event_loop(move || {
+                            with_app(|app| app.board_row(load, index, answer));
+                        });
+                        if posted.is_err() {
+                            return;
+                        }
+                    }
+                    eprintln!("mediabox-tv.load all_rows_ms={}", began.elapsed().as_millis());
+                    // The library's shelf, if it is later than every row: the
+                    // runtime it runs on ends with this loop.
+                    let _ = library.await;
+
+                    // Whether this answer is worth stopping at is the home
+                    // model's decision, not this thread's, so it is asked.
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     let posted = slint::invoke_from_event_loop(move || {
                         with_app(|app| {
-                            let landed = app.loaded(home, library);
-                            let _ = sender.send(landed);
+                            let _ = sender.send(app.board_done(load));
                         });
                     });
                     if posted.is_err() {
@@ -11333,8 +11723,21 @@ fn spawn_loader() {
                         _ => 15,
                     };
                     tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if board_superseded(load) {
+                        return;
+                    }
+                }
+            };
+            runtime.block_on(async {
+                tokio::select! {
+                    () = body => {}
+                    _ = cancelled.wait_for(|newest| *newest != load) => {
+                        eprintln!("mediabox-tv.load load={load} superseded; stopped");
+                    }
                 }
             });
+            // Dropping the runtime drops the tasks the load still had.
+            drop(runtime);
         })
         .expect("the loader thread could not be started");
 }
@@ -11427,6 +11830,64 @@ fn deliver(line: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_board_load_supersedes_the_one_before_at_once_and_shares_its_gate() {
+        use std::sync::atomic::Ordering;
+        let before = super::BOARD_LOAD.load(Ordering::SeqCst);
+        let older = before;
+        // What spawn_loader does first, on the caller's thread.
+        let newer = super::BOARD_LOAD.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(super::board_superseded(older));
+        assert!(!super::board_superseded(newer));
+        let gate = super::board_gate();
+        assert!(std::sync::Arc::ptr_eq(&gate, &super::board_gate()));
+        assert_eq!(gate.available_permits(), super::BOARD_FAN_OUT);
+    }
+
+    /// CR-09: a load that is no longer the newest is told so at once, while
+    /// it waits on anything, and does not wait for an answer to find out.
+    #[test]
+    fn a_load_under_way_is_told_at_once_that_a_newer_one_began() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let older = super::BOARD_LOAD.load(std::sync::atomic::Ordering::SeqCst);
+        super::board_cancel().send_modify(|newest| *newest = (*newest).max(older));
+        let mut cancelled = super::board_cancel().subscribe();
+        let told = runtime.block_on(async {
+            let waiting = tokio::spawn(async move {
+                // An RPC that never answers, as the review's eight held ones.
+                let held = std::future::pending::<()>();
+                tokio::select! {
+                    () = held => false,
+                    _ = cancelled.wait_for(|newest| *newest != older) => true,
+                }
+            });
+            tokio::task::yield_now().await;
+            let newer = super::BOARD_LOAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            super::board_cancel().send_modify(|newest| *newest = (*newest).max(newer));
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await
+        });
+        assert!(matches!(told, Ok(Ok(true))), "{told:?}");
+    }
+
+    #[test]
+    fn a_discovery_is_asked_again_by_its_state_not_by_a_count_of_answers() {
+        let loading = vec!["torrentio".to_string()];
+        // Five quick partial answers are not the end of it.
+        for asked in 0..50u64 {
+            assert!(super::sources_owed(
+                &loading,
+                std::time::Duration::from_millis(asked * 60)
+            ));
+        }
+        let done = std::time::Duration::from_millis(100);
+        assert!(!super::sources_owed(&[], done), "complete");
+        let late = super::SOURCE_BUDGET;
+        assert!(!super::sources_owed(&loading, late), "bounded");
+    }
+
     use super::{
         OpeningAnswer, Playing, ending_of, next_opening, opening_answer, page_of_film, parse_kodi_return, play_refusal,
     };

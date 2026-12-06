@@ -118,10 +118,51 @@ impl Shelves {
     /// Rebuilds the shelves, keeping the remote on the same title if it is
     /// still there. A catalogue is re-read whenever its screen is opened, and
     /// focus that jumped each time would be unusable.
+    ///
+    /// A shelf is held by what it is, not by where it is: a catalogue that
+    /// answers late is put in its place above the remote, and the remote
+    /// stays on the shelf it was on, at the column it was at, rather than on
+    /// whichever shelf now has that row number.
     pub fn set(&mut self, shelves: Vec<Shelf>) {
+        // The same shelves in the same places -- the board's catalogues
+        // filling in one by one -- change only what changed: a shelf that
+        // answered gets its posters, every other shelf keeps its model and
+        // the artwork already on it. Rebuilding every rail for each answer
+        // is what made the interface redraw the whole board fifteen times.
+        if self.same_places(&shelves) {
+            self.refill(shelves);
+            return;
+        }
+        // Shelves added or taken away -- the board's empty catalogues leaving
+        // when its load is over, the library's shelf arriving -- with the
+        // others in the same order: those others keep their models and
+        // pictures, and only the ones added or taken away change.
+        if self.reshape(&shelves) {
+            self.refill(shelves);
+            return;
+        }
         let holding = self.focused().map(|item| item.id.clone());
+        let holding_shelf = self.shelves.get(self.row).map(shelf_key);
+        let columns: std::collections::HashMap<String, usize> = self
+            .shelves
+            .iter()
+            .zip(&self.columns)
+            .map(|(shelf, column)| (shelf_key(shelf), *column))
+            .collect();
 
         self.shelves = shelves;
+        if let Some(row) = holding_shelf.and_then(|key| {
+            self.shelves
+                .iter()
+                .position(|shelf| shelf_key(shelf) == key)
+        }) {
+            self.row = row;
+        }
+        self.columns = self
+            .shelves
+            .iter()
+            .map(|shelf| columns.get(&shelf_key(shelf)).copied().unwrap_or(0))
+            .collect();
         self.columns.resize(self.len().max(1), 0);
         self.tiles.clear();
 
@@ -151,6 +192,136 @@ impl Shelves {
             {
                 self.columns[self.row] = column;
             }
+        }
+        self.clamp();
+    }
+
+    /// Whether `shelves` are the shelves shown, in the same order.
+    fn same_places(&self, shelves: &[Shelf]) -> bool {
+        !self.shelves.is_empty()
+            && self.shelves.len() == shelves.len()
+            && self.tiles.len() == shelves.len()
+            && self
+                .shelves
+                .iter()
+                .zip(shelves)
+                .all(|(shown, new)| shelf_key(shown) == shelf_key(new))
+    }
+
+    /// Removes the shelves `shelves` no longer has and inserts the ones it
+    /// adds, leaving every other shelf's models as they are, so that the
+    /// shelves line up with `shelves` place for place. False, and nothing
+    /// changed, when the shelves both have are in a different order.
+    fn reshape(&mut self, shelves: &[Shelf]) -> bool {
+        if self.shelves.is_empty() || self.tiles.len() != self.shelves.len() {
+            return false;
+        }
+        let wanted: Vec<String> = shelves.iter().map(shelf_key).collect();
+        let kept: Vec<String> = self
+            .shelves
+            .iter()
+            .map(shelf_key)
+            .filter(|key| wanted.contains(key))
+            .collect();
+        let common: Vec<&String> = wanted.iter().filter(|key| kept.contains(key)).collect();
+        if common.len() != kept.len() || common.iter().zip(&kept).any(|(a, b)| *a != b) {
+            return false;
+        }
+        let holding = self.shelves.get(self.row).map(shelf_key);
+        self.columns.resize(self.shelves.len(), 0);
+        for index in (0..self.shelves.len()).rev() {
+            if !wanted.contains(&shelf_key(&self.shelves[index])) {
+                self.shelves.remove(index);
+                self.tiles.remove(index);
+                self.columns.remove(index);
+                self.rails.remove(index);
+            }
+        }
+        for (index, shelf) in shelves.iter().enumerate() {
+            if self.shelves.get(index).map(shelf_key).as_ref() == Some(&wanted[index]) {
+                continue;
+            }
+            let tiles: Vec<PosterItem> = shelf.items.iter().map(tile).collect();
+            let model = Rc::new(VecModel::from(tiles));
+            self.rails.insert(
+                index,
+                RailModel {
+                    title: shelf.title.clone().into(),
+                    source: shelf.source.clone().into(),
+                    note: shelf.note.clone().into(),
+                    more: if shelf.more.is_some() {
+                        "Tümünü Gör".into()
+                    } else {
+                        Default::default()
+                    },
+                    items: ModelRc::from(model.clone()),
+                },
+            );
+            self.tiles.insert(index, model);
+            self.shelves.insert(index, shelf.clone());
+            self.columns.insert(index, 0);
+        }
+        if let Some(row) = holding.and_then(|key| wanted.iter().position(|held| *held == key)) {
+            self.row = row;
+        }
+        true
+    }
+
+    /// Puts what each shelf now holds into the models already on the panel,
+    /// writing only the tiles and rails that differ. A tile that is still
+    /// the same title keeps its artwork.
+    fn refill(&mut self, shelves: Vec<Shelf>) {
+        let holding = self.focused().map(|item| item.id.clone());
+        for (index, shelf) in shelves.iter().enumerate() {
+            let tiles = &self.tiles[index];
+            let count = shelf.items.len();
+            for (column, item) in shelf.items.iter().enumerate() {
+                let mut fresh = tile(item);
+                match tiles.row_data(column) {
+                    Some(old) => {
+                        if old.id == fresh.id {
+                            fresh.art = old.art.clone();
+                        }
+                        if old != fresh {
+                            tiles.set_row_data(column, fresh);
+                        }
+                    }
+                    None => tiles.push(fresh),
+                }
+            }
+            while tiles.row_count() > count {
+                tiles.remove(tiles.row_count() - 1);
+            }
+            if let Some(mut rail) = self.rails.row_data(index) {
+                let more: slint::SharedString = if shelf.more.is_some() {
+                    "Tümünü Gör".into()
+                } else {
+                    Default::default()
+                };
+                if rail.title != shelf.title.as_str()
+                    || rail.source != shelf.source.as_str()
+                    || rail.note != shelf.note.as_str()
+                    || rail.more != more
+                {
+                    rail.title = shelf.title.clone().into();
+                    rail.source = shelf.source.clone().into();
+                    rail.note = shelf.note.clone().into();
+                    rail.more = more;
+                    self.rails.set_row_data(index, rail);
+                }
+            }
+        }
+        self.shelves = shelves;
+        if self.row_len(self.row) == 0 {
+            self.row = self.first_filled().unwrap_or(0);
+        }
+        if let Some(id) = holding
+            && let Some(column) = self
+                .shelves
+                .get(self.row)
+                .and_then(|shelf| shelf.items.iter().position(|item| item.id == id))
+        {
+            self.columns[self.row] = column;
         }
         self.clamp();
     }
@@ -312,6 +483,18 @@ fn tile(item: &Item) -> PosterItem {
     }
 }
 
+/// What a shelf is, whatever row it is on: its catalogue, "İzlemeye devam
+/// edin", or its title.
+fn shelf_key(shelf: &Shelf) -> String {
+    match &shelf.more {
+        Some(crate::state::More::Catalogue { addon_id, kind, id }) => {
+            format!("catalogue\n{addon_id}\n{kind}\n{id}")
+        }
+        Some(crate::state::More::Continuing) => "continuing".into(),
+        None => format!("title\n{}", shelf.title),
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -326,6 +509,92 @@ pub mod tests {
                 .map(|i| Item::stub(&format!("{name}-{i}")))
                 .collect(),
         }
+    }
+
+    fn picture() -> slint::Image {
+        slint::Image::from_rgba8(slint::SharedPixelBuffer::new(1, 1))
+    }
+
+    #[test]
+    fn a_catalogue_that_answers_fills_its_own_shelf_and_no_other_is_rebuilt() {
+        // The board as it is laid out before its catalogues answer: every
+        // shelf in its place, the second still empty.
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 3), shelf("b", 0), shelf("c", 2)]);
+        let models: Vec<_> = shelves.tiles.iter().map(Rc::clone).collect();
+        // A poster of the first shelf already has its picture.
+        let mut first = shelves.tiles[0].row_data(1).unwrap();
+        first.art = picture();
+        shelves.tiles[0].set_row_data(1, first);
+        shelves.step_column(1);
+
+        shelves.set(vec![shelf("a", 3), shelf("b", 4), shelf("c", 2)]);
+
+        for (index, model) in models.iter().enumerate() {
+            assert!(
+                Rc::ptr_eq(model, &shelves.tiles[index]),
+                "shelf {index} kept its model"
+            );
+        }
+        assert_eq!(shelves.rails.row_count(), 3);
+        assert_eq!(
+            shelves.tiles[1].row_count(),
+            4,
+            "the shelf that answered is filled"
+        );
+        assert!(
+            shelves.tiles[0].row_data(1).unwrap().art.size().width > 0,
+            "a poster already drawn keeps its picture"
+        );
+        assert_eq!(
+            (shelves.row, shelves.column()),
+            (0, 1),
+            "the remote stays where it was"
+        );
+
+        // A different title in a place takes the place's picture away.
+        let mut changed = shelf("a", 3);
+        changed.items[1] = Item::stub("other");
+        shelves.set(vec![changed, shelf("b", 4), shelf("c", 2)]);
+        assert_eq!(shelves.tiles[0].row_data(1).unwrap().art.size().width, 0);
+        assert_eq!(shelves.tiles[0].row_data(1).unwrap().id, "other");
+    }
+
+    #[test]
+    fn a_shelf_taken_away_or_added_leaves_the_others_models_and_pictures() {
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 3), shelf("b", 0), shelf("c", 2)]);
+        let (a, c) = (Rc::clone(&shelves.tiles[0]), Rc::clone(&shelves.tiles[2]));
+        let mut drawn = shelves.tiles[2].row_data(1).unwrap();
+        drawn.art = picture();
+        shelves.tiles[2].set_row_data(1, drawn);
+        assert!(shelves.step_row(1), "onto c, past the empty b");
+        assert_eq!(shelves.row, 2);
+
+        // The load is over and the empty catalogue leaves the board.
+        shelves.set(vec![shelf("a", 3), shelf("c", 2)]);
+        assert_eq!(shelves.rails.row_count(), 2);
+        assert!(Rc::ptr_eq(&a, &shelves.tiles[0]));
+        assert!(Rc::ptr_eq(&c, &shelves.tiles[1]));
+        assert!(shelves.tiles[1].row_data(1).unwrap().art.size().width > 0);
+        assert_eq!(shelves.row, 1, "the remote stays on c");
+
+        // A shelf arriving above keeps them too.
+        shelves.set(vec![shelf("lib", 1), shelf("a", 3), shelf("c", 2)]);
+        assert!(Rc::ptr_eq(&a, &shelves.tiles[1]));
+        assert!(Rc::ptr_eq(&c, &shelves.tiles[2]));
+        assert_eq!(shelves.row, 2, "still on c");
+    }
+
+    #[test]
+    fn shelves_in_another_order_are_laid_out_again() {
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 3), shelf("c", 2)]);
+        let first = Rc::clone(&shelves.tiles[0]);
+        shelves.set(vec![shelf("c", 2), shelf("a", 3)]);
+        assert_eq!(shelves.rails.row_count(), 2);
+        let replaced = !Rc::ptr_eq(&first, &shelves.tiles[0]);
+        assert!(replaced, "a new layout, new models");
     }
 
     #[test]
@@ -348,6 +617,23 @@ pub mod tests {
         assert!(shelves.step_row(1));
         assert_eq!(shelves.row, 2);
         assert!(!shelves.step_row(1), "nothing below the last shelf");
+    }
+
+    #[test]
+    fn a_shelf_answering_above_keeps_the_remote_where_it_was() {
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 9), shelf("c", 9)]);
+        assert!(shelves.step_row(1));
+        shelves.step_column(1);
+        shelves.step_column(1);
+        // "b" answered late and is put in its place, above the remote.
+        shelves.set(vec![shelf("a", 9), shelf("b", 9), shelf("c", 9)]);
+        assert_eq!((shelves.row, shelves.column()), (2, 2));
+        assert_eq!(shelves.focused().map(|item| item.id.as_str()), Some("c-2"));
+        // And when a shelf above goes, the remote follows its own.
+        shelves.set(vec![shelf("b", 9), shelf("c", 9)]);
+        assert_eq!((shelves.row, shelves.column()), (1, 2));
+        assert_eq!(shelves.focused().map(|item| item.id.as_str()), Some("c-2"));
     }
 
     #[test]
@@ -375,3 +661,4 @@ pub mod tests {
         assert!(!shelves.step_column(1), "nothing past it");
     }
 }
+

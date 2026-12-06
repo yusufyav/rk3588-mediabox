@@ -135,6 +135,15 @@ pub struct Detail {
     pub on_mark: bool,
     /// The episode the source column is about, for a series.
     pub episode: Option<String>,
+    /// Which opening of the source column this is: a new number every time
+    /// an episode's sources are opened or left, so the answers of an
+    /// opening that was left -- the same episode opened again included --
+    /// never reach the one that replaced it.
+    pub panel: u64,
+    /// Whether this opening of the source column has had a listing yet: until
+    /// it has, an ask that fails for good is an error on the page; after, the
+    /// list shown stays and the column stops loading.
+    pub sources_answered: bool,
     /// Whether the viewer has moved in the episode list yet. Until they have,
     /// the focus follows the account's last-played episode as it arrives.
     episodes_touched: bool,
@@ -174,6 +183,7 @@ impl Detail {
                 videos: Vec::new(),
             },
             sources: Vec::new(),
+            sources_answered: false,
             plan: None,
             pane: Pane::Record,
             action: 0,
@@ -197,6 +207,7 @@ impl Detail {
             on_seasons: false,
             on_mark: false,
             episode: None,
+            panel: 0,
             episodes_touched: false,
         }
     }
@@ -686,6 +697,20 @@ impl Detail {
         );
     }
 
+    /// The source column's discovery ended without another answer: its
+    /// budget is spent and the last ask failed. Nothing came at all, and the
+    /// page says why; a list that did come stays as it is and stops loading.
+    /// Whether it was the page's failure.
+    pub fn sources_failed_for_good(&mut self, why: &str) -> bool {
+        if !self.sources_answered || self.sources.is_empty() {
+            self.fail(why);
+            true
+        } else {
+            self.loading = false;
+            false
+        }
+    }
+
     pub fn fail(&mut self, why: &str) {
         self.loading = false;
         self.sources.clear();
@@ -847,6 +872,8 @@ impl Detail {
     /// for by the episode's own id. Returns that id.
     pub fn choose_episode(&mut self) -> Option<String> {
         let id = self.focused_episode()?.id.clone();
+        self.panel += 1;
+        self.sources_answered = false;
         self.episode = Some(id.clone());
         self.sources.clear();
         self.selected = None;
@@ -870,6 +897,9 @@ impl Detail {
         self.pane = Pane::Episodes;
         self.on_seasons = false;
         self.filter_open = false;
+        // What was asked for the episode left is no longer this column's.
+        self.panel += 1;
+        self.sources_answered = false;
         true
     }
 
@@ -1530,6 +1560,30 @@ mod filter_tests {
         json!({"identity": identity, "addonName": addon, "addonOrder": order, "name": identity, "playable": playable})
     }
 
+    /// CR-04: every ask of an opening failed and its budget is spent -- the
+    /// column stops loading and says why; a list that did come stays.
+    #[test]
+    fn a_discovery_that_failed_for_good_stops_loading_and_keeps_what_came() {
+        let mut nothing = Detail::seeded(&crate::state::Item::stub("tt1"));
+        assert!(nothing.loading);
+        assert!(nothing.sources_failed_for_good("fixture RPC failure"));
+        assert!(!nothing.loading && nothing.note == "fixture RPC failure");
+
+        let mut partial = Detail::seeded(&crate::state::Item::stub("tt1"));
+        partial.sources_answered = true;
+        let raws = vec![release("fast-1", "Fast", 0, true)];
+        partial.take_streams(listed(&raws, &["late"]), raws.clone());
+        let shown = partial.sources.len();
+        assert!(shown > 0);
+        assert!(!partial.sources_failed_for_good("fixture RPC failure"));
+        assert!(!partial.loading);
+        assert_eq!(
+            partial.sources.len(),
+            shown,
+            "the list that came was taken down"
+        );
+    }
+
     #[test]
     fn a_title_whose_addons_are_still_loading_is_not_said_to_have_no_sources() {
         let mut film = Detail::seeded(&crate::state::Item::stub("tt1"));
@@ -1935,6 +1989,22 @@ mod series_tests {
         assert!(detail.back_to_episodes());
         assert_eq!(detail.pane, Pane::Episodes);
         assert_eq!(detail.focused_episode().unwrap().id, opened);
+    }
+
+    #[test]
+    fn the_same_episode_opened_again_is_a_new_opening_of_its_sources() {
+        let mut detail = breaking_bad();
+        detail.chosen_season = Some(2);
+        detail.pane = Pane::Episodes;
+        detail.step(0, 1);
+        let opened = detail.choose_episode().unwrap();
+        let first = detail.panel;
+        assert!(detail.back_to_episodes());
+        let left = detail.panel;
+        assert_ne!(left, first, "answers for the opening left are not taken");
+        let again = detail.choose_episode().unwrap();
+        assert_eq!(again, opened);
+        assert!(detail.panel != first && detail.panel != left);
     }
 
     #[test]

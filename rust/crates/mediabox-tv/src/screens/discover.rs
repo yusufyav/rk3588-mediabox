@@ -334,6 +334,22 @@ impl Discover {
         Some(request)
     }
 
+    /// The account changed: its catalogues and pages are dropped, and a page
+    /// or list still on its way for it is dropped when it lands.
+    pub fn forget(&mut self) {
+        self.generation += 1;
+        self.catalogs.clear();
+        self.catalog = 0;
+        self.extra.clear();
+        self.items.clear();
+        self.loaded = 0;
+        self.loading = false;
+        self.ended = false;
+        self.error = None;
+        self.index = 0;
+        self.wanted = None;
+    }
+
     /// A page, if it is still a page of what is shown.
     pub fn take_page(&mut self, generation: u64, items: Vec<Item>) {
         if generation != self.generation {
@@ -763,6 +779,25 @@ mod tests {
     /// nothing moves.
     /// A dropdown, its options while it is down, and the buttons under the
     /// record while there is a title.
+    /// CR-01: what was asked under the account before is not drawn under the
+    /// new one, and its catalogues go with it.
+    #[test]
+    fn forgetting_the_account_drops_the_page_on_its_way_and_the_catalogues() {
+        let mut discover = Discover::new();
+        discover.catalogs = vec![catalog("cinemeta", "movie", "top", &[], false)];
+        let page = discover.reload().expect("a page is asked");
+        assert!(discover.loading);
+        discover.forget();
+        assert!(!discover.loading && discover.catalogs.is_empty());
+        discover.take_page(page.generation, items("tt888888", 1));
+        assert!(
+            discover.items.is_empty(),
+            "the old account's page was drawn"
+        );
+        discover.fail(page.generation, "late");
+        assert!(discover.error.is_none());
+    }
+
     #[test]
     fn discover_s_dropdowns_and_buttons_take_the_pointer_in_turn() {
         use crate::pointer::Aim;

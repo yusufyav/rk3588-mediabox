@@ -818,6 +818,7 @@ fn to_request(command: &Command) -> Request {
                 media_type: media_type.clone(),
                 id: id.clone(),
                 video_id: video_id.clone(),
+                query: None,
             },
             MediaCommand::Policy { url } => Request::MediaPolicy { url: url.clone() },
             MediaCommand::Sessions => Request::MediaSessions,

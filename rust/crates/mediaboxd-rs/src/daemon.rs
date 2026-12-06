@@ -274,6 +274,7 @@ impl AppState {
             Request::MediaStatus => media_result(self.media.status().await),
             Request::MediaCapabilities => media_result(self.media.capabilities().await),
             Request::MediaHome => media_result(self.media.home().await),
+            Request::MediaHomeCatalogs => media_result(self.media.home_catalogs().await),
             Request::MediaCatalog {
                 media_type,
                 id,
@@ -514,9 +515,10 @@ impl AppState {
                 media_type,
                 id,
                 video_id,
+                query,
             } => media_result(
                 self.media
-                    .streams(&media_type, &id, video_id.as_deref())
+                    .streams(&media_type, &id, video_id.as_deref(), query.as_deref())
                     .await,
             ),
             Request::MediaWatchState { media_type, id } => {

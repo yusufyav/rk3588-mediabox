@@ -97,6 +97,10 @@ impl MediaClient {
         self.get(&["media", "home"], &[]).await
     }
 
+    pub async fn home_catalogs(&self) -> Result<Value, MediaError> {
+        self.get(&["media", "home", "catalogs"], &[]).await
+    }
+
     pub async fn catalog(
         &self,
         media_type: &str,
@@ -253,8 +257,13 @@ impl MediaClient {
         media_type: &str,
         id: &str,
         video_id: Option<&str>,
+        discovery: Option<&str>,
     ) -> Result<Value, MediaError> {
-        let query: Vec<(&str, &str)> = video_id.map(|v| ("videoId", v)).into_iter().collect();
+        let query: Vec<(&str, &str)> = video_id
+            .map(|v| ("videoId", v))
+            .into_iter()
+            .chain(discovery.map(|q| ("query", q)))
+            .collect();
         self.get(&["media", "streams", media_type, id], &query).await
     }
 
