@@ -162,6 +162,7 @@ pub fn parse_manifest(transport_url: &str, manifest: &Map<String, Value>) -> Add
         name: text(manifest.get("name")).unwrap_or_else(|| "addon".to_string()),
         version: text(manifest.get("version")),
         description: text(manifest.get("description")),
+        logo: text(manifest.get("logo")),
         resources: dedup(resources),
         types: strings(manifest.get("types")),
         id_prefixes: strings(manifest.get("idPrefixes")),

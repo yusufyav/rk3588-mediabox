@@ -348,20 +348,20 @@ export component Fallback inherits Rectangle {
     }
 }
 
-// The artwork of one title, with its focus ring. Shared by the shelves and by
-// both grids, so a poster is the same object everywhere in the product.
+// The artwork of one title, with its focus ring: stremio-web's
+// `.poster-container` (components/MetaItem/styles.less), shared by the rows
+// and both grids, so a poster is the same object everywhere in the product.
 //
-// Focus is the reference's, measured off it rather than remembered: the frame
-// does not grow. A white ring appears around the outside of it, touching it,
-// and the picture inside zooms by 5% behind the same rounded edge. The
-// progress bar and the badges stay where they are. An earlier version grew the
-// whole card by 7.5%, which the reference does not do and which pushed the
-// ring into whatever clipped the shelf.
+// Rounded by `--border-radius` (0.75rem) on the surface colour, the picture
+// covering it at 0.9; focused, a 0.2rem ring of the foreground outside it
+// (`box-shadow: 0 0 0 0.2rem`) and the picture 1.05 behind the same edge.
+// The frame itself never grows.
 export component Art inherits Rectangle {
     in property <PosterItem> item;
     in property <bool> focused;
+    in property <length> rem: Metrics.rem;
     in property <length> art-w: Metrics.card-w;
-    in property <length> art-h: Metrics.card-h;
+    in property <length> art-h: art-w * 1.464;
 
     width: art-w;
     height: art-h;
@@ -369,14 +369,12 @@ export component Art inherits Rectangle {
     picture := Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: art-w * 0.055;
+        border-radius: root.rem * 0.75;
+        background: #ffffff0d;
         clip: true;
 
-        // The picture and the name painted under it, as one layer: that is
-        // what zooms -- one scale about its centre, as the reference's
-        // `transform: scale(1.05)`. Growing its size and moving it to stay
-        // centred, as this first did, animated the two apart and the picture
-        // slid while it grew.
+        // The picture and its stand-in, as one layer: that is what zooms --
+        // one scale about its centre, as `transform: scale(1.05)`.
         Rectangle {
             width: 100%;
             height: 100%;
@@ -385,7 +383,7 @@ export component Art inherits Rectangle {
 
             animate transform-scale { duration: Theme.poster-zoom; easing: ease-out; }
 
-            Fallback {
+            if item.art.width == 0: Fallback {
                 width: 100%;
                 height: 100%;
                 title: item.title;
@@ -398,124 +396,123 @@ export component Art inherits Rectangle {
                 height: 100%;
                 source: item.art;
                 image-fit: cover;
+                opacity: 0.9;
             }
         }
 
-        // The reference's watched mark: a 1.5rem circle in its accent, 0.5rem
-        // in from the corner, a 0.75rem check in it.
+        // `.watched-icon-layer` (`WatchedBadge`): 0.5rem in from the corner,
+        // a 1.5rem circle of `--notice-color` with its 0.75rem check in
+        // `--notice-foreground-color`.
         if item.watched: Rectangle {
-            property <length> rem: Metrics.vw / 146.6;
-            x: rem * 0.5;
-            y: rem * 0.5;
-            width: rem * 1.5;
+            x: root.rem * 0.5;
+            y: root.rem * 0.5;
+            width: root.rem * 1.5;
             height: self.width;
             border-radius: self.width / 2;
-            background: #7b5bf5;
+            background: #f6c700;
             ReferenceIcon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 name: "checkmark";
-                size: parent.width * 0.5;
-                ink: #ffffff;
+                size: root.rem * 0.75;
+                ink: #0c0b11;
             }
         }
 
         // The appliance's own copy, which is certain to play.
         if item.local: Rectangle {
-            x: parent.width * 0.045;
-            y: parent.width * 0.045;
-            width: Metrics.text-chip * 2.6;
-            height: Metrics.text-chip * 1.5;
+            x: root.rem * 0.5;
+            y: root.rem * 0.5;
+            width: root.rem * 3.2;
+            height: root.rem * 1.5;
             border-radius: self.height / 3;
             background: Theme.accent;
             Text {
                 text: "YEREL";
                 color: Theme.accent-ink;
-                font-size: Metrics.text-chip * 0.72;
+                font-size: root.rem * 0.75;
                 font-weight: 750;
-                letter-spacing: 0.12 * Metrics.text-chip * 0.72;
+                letter-spacing: root.rem * 0.09;
             }
         }
 
-        // The reference's bar, measured off its board: inside the poster, in
-        // from both sides by 7.4% of the width and up from the bottom by 8%,
-        // 3% thick, white on a faint white track, ends rounded.
+        // `.progress-bar-layer`: 1rem in from the sides and the foot,
+        // 0.45rem high and rounded, the foreground on itself at 30 %.
         if item.progress > 0.0: Rectangle {
-            x: parent.width * 0.074;
-            y: parent.height - parent.width * 0.08 - self.height;
-            width: parent.width * 0.852;
-            height: max(3px, parent.width * 0.03);
-            border-radius: self.height / 2;
+            x: root.rem;
+            y: parent.height - root.rem - self.height;
+            width: parent.width - root.rem * 2;
+            height: root.rem * 0.45;
+            border-radius: self.height;
             background: #ffffff45;
+            clip: true;
             Rectangle {
                 x: 0;
-                width: max(parent.height, parent.width * item.progress);
+                width: parent.width * min(1, item.progress);
                 height: 100%;
-                border-radius: parent.border-radius;
-                background: #ffffff;
+                background: #ffffffe6;
             }
-        }
-
-        // The edge an unfocused poster keeps, so a dark poster on the dark
-        // ground still has one.
-        Rectangle {
-            width: 100%;
-            height: 100%;
-            border-radius: parent.border-radius;
-            border-width: 1px;
-            border-color: #ffffff14;
-            background: transparent;
         }
     }
 
-    // The ring, outside the frame and touching it. Drawn rather than shadowed:
-    // one rectangle is cheaper than a blur this board would pay for on every
-    // frame.
+    // The ring, outside the frame and touching it. Drawn rather than
+    // shadowed: one rectangle is cheaper than a blur on every poster.
     if focused: Rectangle {
-        x: -Metrics.ring-w;
-        y: -Metrics.ring-w;
-        width: parent.width + Metrics.ring-w * 2;
-        height: parent.height + Metrics.ring-w * 2;
-        border-radius: art-w * 0.055 + Metrics.ring-w;
-        border-width: Metrics.ring-w;
-        border-color: Theme.focus-ring;
+        x: -root.rem * 0.2;
+        y: -root.rem * 0.2;
+        width: parent.width + root.rem * 0.4;
+        height: parent.height + root.rem * 0.4;
+        border-radius: root.rem * 0.95;
+        border-width: root.rem * 0.2;
+        border-color: #ffffffe6;
         background: transparent;
     }
 }
 
+// One title of a row (`.meta-item-container` in a `.meta-items-container`):
+// a box of the row's width over its count, its poster 1rem in from every
+// side, the name in the 4rem bar under it -- 1rem at 600, centred, two lines
+// at most. The row's continuing titles take a dismiss cross 0.5rem into the
+// poster and the menu's dots at the box's foot while they are focused.
 export component Poster inherits Rectangle {
     in property <PosterItem> item;
     in property <bool> focused;
+    in property <length> rem: Metrics.rem;
+    // The box: the row's width over the posters it shows.
+    in property <length> box-w: Metrics.card-w;
     // Pointed at, where the screen gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
 
-    width: Metrics.card-w;
-    // The artwork plus the room the name appears in when focused. Reserved
-    // whether or not it is used, so nothing below moves as the remote travels.
-    height: Metrics.card-h + Metrics.text-card * 2.6;
+    property <length> art-w: box-w - rem * 2;
+    property <length> art-h: art-w * 1.464;
+    width: box-w;
+    height: art-h + rem * 6;
 
     Art {
-        x: 0;
-        y: 0;
+        x: root.rem;
+        y: root.rem;
+        rem: root.rem;
+        art-w: root.art-w;
+        art-h: root.art-h;
         item: item;
         focused: focused;
     }
 
-    // Every title is named, on two lines. The first version named only the
-    // focused one, which reads well on a screen somebody is walking along and
-    // badly on a catalogue somebody is scanning — and the catalogue is what
-    // this is. The reference names them all.
-    Text {
-        x: Metrics.card-w * 0.04;
-        y: Metrics.card-h + Metrics.vh * 0.016;
-        width: Metrics.card-w * 0.92;
-        height: Metrics.text-card * 2.6;
-        // White, every one, as the reference names them.
+    // `.title-label`: `padding: 0 0.5rem` as the bar's only child; with the
+    // menu beside it, 1.5rem either side.
+    name := Text {
+        property <length> pad: root.marked ? root.rem * 1.5 : root.rem * 0.5;
+        x: root.rem + pad;
+        width: root.art-w - pad * 2;
+        // Two lines at most (`-webkit-line-clamp: 2`), centred in the bar.
+        height: min(self.preferred-height, root.rem * 1.26 * 2);
+        y: root.rem + root.art-h + (root.rem * 4 - self.height) / 2;
         text: item.title;
-        color: Theme.text;
-        font-size: Metrics.text-card;
-        font-weight: focused ? 600 : 500;
+        color: #ffffffe6;
+        font-family: "Plus Jakarta Sans";
+        font-size: root.rem;
+        font-weight: 600;
         horizontal-alignment: center;
         wrap: word-wrap;
         overflow: elide;
@@ -523,51 +520,59 @@ export component Poster inherits Rectangle {
 
     // The arrow over the poster: a light veil on its artwork, never the
     // remote's ring.
-    // Placed, not left to Slint, which centres an element given only a
-    // size: the poster is taller than its artwork by its name.
     Rectangle {
-        x: 0;
-        y: 0;
-        width: Metrics.card-w;
-        height: Metrics.card-h;
-        border-radius: Metrics.poster-radius;
+        x: root.rem;
+        y: root.rem;
+        width: root.art-w;
+        height: root.art-h;
+        border-radius: root.rem * 0.75;
         background: main.lit && !focused ? Theme.hover-veil : transparent;
         animate background { duration: Theme.focus-in; easing: Theme.ease; }
     }
 
-    // On "İzlemeye devam edin", as the reference's focused poster: a cross in
-    // its top-left corner and the menu's mark just right of the name, both
-    // measured off its board. A pointer finds them on the poster it is over
-    // as well, without moving the remote's focus there.
+    // `.dismiss-icon-layer` (0.5rem in, 1.5rem, its 1.25rem cross at 0.8)
+    // and `.menu-label-container` (1rem from the box's right and foot moved
+    // 1rem right, 1.5rem by 4rem, its dots 1rem down and up at 0.6) on the
+    // continuing titles, the focused one or the one pointed at.
     property <bool> pointed: main.lit || dismiss.lit || menu-mark.lit;
     property <bool> marked: item.dismissable && (focused || (pointer-zone != "" && pointed));
-    if marked: Path {
-        x: Metrics.card-w * 0.085;
-        y: Metrics.card-w * 0.085;
-        width: Metrics.card-w * 0.058;
+    if marked: Rectangle {
+        x: root.rem * 1.5;
+        y: root.rem * 1.5;
+        width: root.rem * 1.5;
         height: self.width;
-        viewbox-width: 10;
-        viewbox-height: 10;
-        commands: "M1 1L9 9M9 1L1 9";
-        stroke: dismiss.lit ? #ffffff : #ffffffd0;
-        stroke-width: max(1.5px, Metrics.card-w * 0.009);
-        stroke-line-cap: round;
+        ReferenceIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: "close";
+            size: root.rem * 1.25;
+            ink: dismiss.lit ? #ffffff : #ffffffcc;
+        }
     }
     if marked: VerticalLayout {
-        x: Metrics.card-w * 1.0;
-        y: Metrics.card-h + Metrics.vh * 0.016 + (Metrics.text-card * 1.3 - self.height) / 2;
-        width: Metrics.card-w * 0.03;
-        height: Metrics.card-w * 0.1;
+        x: root.box-w - root.rem * 1.5;
+        y: root.height - root.rem * 4;
+        width: root.rem * 1.5;
+        height: root.rem * 4;
+        padding-top: root.rem;
+        padding-bottom: root.rem;
         alignment: space-between;
-        for dot in [0, 1, 2]: Rectangle {
-            height: self.width;
-            width: Metrics.card-w * 0.022;
-            border-radius: self.width / 2;
-            background: menu-mark.lit ? #ffffff : #9291a0;
+        for dot in [0, 1, 2]: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.rem * 0.28;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: menu-mark.lit ? #ffffffe6 : #ffffff8a;
+            }
         }
     }
 
     main := PointerTarget {
+        x: root.rem;
+        y: root.rem;
+        width: root.art-w;
+        height: root.art-h + root.rem * 4;
         enabled: pointer-zone != "";
         zone: root.pointer-zone;
         index: root.pointer-index;
@@ -579,9 +584,9 @@ export component Poster inherits Rectangle {
     // opening.
     dismiss := PointerTarget {
         enabled: pointer-zone != "" && marked;
-        x: Metrics.card-w * 0.04;
-        y: Metrics.card-w * 0.04;
-        width: Metrics.card-w * 0.15;
+        x: root.rem * 1.5;
+        y: root.rem * 1.5;
+        width: root.rem * 1.5;
         height: self.width;
         zone: "poster-dismiss";
         index: root.pointer-index;
@@ -589,208 +594,222 @@ export component Poster inherits Rectangle {
     }
     menu-mark := PointerTarget {
         enabled: pointer-zone != "" && marked;
-        x: Metrics.card-w * 0.94;
-        y: Metrics.card-h + Metrics.vh * 0.016 - Metrics.card-w * 0.03;
-        width: Metrics.card-w * 0.14;
-        height: Metrics.card-w * 0.16;
+        x: root.box-w - root.rem * 1.5;
+        y: root.height - root.rem * 4;
+        width: root.rem * 1.5;
+        height: root.rem * 4;
         zone: "poster-menu";
         index: root.pointer-index;
         radius: self.width / 2;
     }
 }
 
-// The same artwork in a grid, where every title is named: a grid is scanned
-// rather than walked, and a page of unlabelled pictures cannot be scanned.
+// A title of a grid (Discover's and the library's `.meta-item-container`):
+// the row's poster box -- the cell's width, the poster 1rem in from every
+// side, the name in the 4rem bar under it -- and, where the screen has a
+// menu for it, `.menu-label-container`'s dots at the box's foot on the
+// focused poster while a pointer is in use.
 export component GridPoster inherits Rectangle {
     in property <PosterItem> item;
     in property <bool> focused;
+    in property <length> rem: Metrics.rem;
+    in property <length> box-w: Metrics.card-w;
     // Pointed at, where the screen gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
-    // The poster's width: the shelves' by default, the grid's own where it
-    // has one (the reference's Discover is seven to a row).
-    in property <length> art-w: Metrics.card-w;
-    in property <length> name-size: Metrics.text-card;
-    // The poster's menu mark, where the screen has a menu for it: the
-    // remote reaches the menu with a held Ok, a pointer with this -- three
-    // dots in the poster's corner, on the focused poster while a pointer is
-    // in use.
     in property <string> menu-zone;
 
-    width: art-w;
-    height: art-w * 1.461 + name-size * 3.4;
+    property <length> art-w: box-w - rem * 2;
+    property <length> art-h: art-w * 1.464;
+    width: box-w;
+    height: art-h + rem * 6;
 
     Art {
-        x: 0;
-        y: 0;
+        x: root.rem;
+        y: root.rem;
+        rem: root.rem;
         art-w: root.art-w;
-        art-h: root.art-w * 1.461;
+        art-h: root.art-h;
         item: item;
         focused: focused;
     }
 
-    // The name, on up to two lines, as the reference names a grid's posters.
     Text {
-        x: 0;
-        y: art-w * 1.461 + Metrics.vh * 0.012;
-        width: 100%;
-        height: name-size * 2.7;
+        property <length> pad: root.marked ? root.rem * 1.5 : root.rem * 0.5;
+        x: root.rem + pad;
+        width: root.art-w - pad * 2;
+        height: min(self.preferred-height, root.rem * 1.26 * 2);
+        y: root.rem + root.art-h + (root.rem * 4 - self.height) / 2;
         text: item.title;
-        color: Theme.text;
-        font-size: name-size;
-        font-weight: focused ? 600 : 500;
+        color: #ffffffe6;
+        font-family: "Plus Jakarta Sans";
+        font-size: root.rem;
+        font-weight: 600;
         horizontal-alignment: center;
         wrap: word-wrap;
         overflow: elide;
     }
 
     Rectangle {
-        x: 0;
-        y: 0;
-        width: art-w;
-        height: art-w * 1.461;
-        border-radius: art-w * 0.055;
+        x: root.rem;
+        y: root.rem;
+        width: root.art-w;
+        height: root.art-h;
+        border-radius: root.rem * 0.75;
         background: main.lit && !focused ? Theme.hover-veil : transparent;
         animate background { duration: Theme.focus-in; easing: Theme.ease; }
     }
 
     main := PointerTarget {
+        x: root.rem;
+        y: root.rem;
+        width: root.art-w;
+        height: root.art-h + root.rem * 4;
         enabled: pointer-zone != "";
         zone: root.pointer-zone;
         index: root.pointer-index;
         veil: false;
     }
 
-    // Over the poster's own target, so a click on it is the mark's: on the
-    // focused poster, or the one the arrow is over.
     property <bool> pointed: main.lit || mark.lit;
     property <bool> marked: menu-zone != "" && PointerHub.shown && (focused || pointed);
-    Rectangle {
-        x: art-w - self.width - art-w * 0.05;
-        y: art-w * 0.05;
-        width: art-w * 0.2;
-        height: self.width;
-        visible: marked;
-        border-radius: self.width / 2;
-        background: mark.lit ? #000000d9 : #000000a6;
-        border-width: 1px;
-        border-color: mark.lit ? #ffffff73 : transparent;
-        animate background, border-color { duration: Theme.focus-in; easing: Theme.ease; }
-        HorizontalLayout {
+    if marked: VerticalLayout {
+        x: root.box-w - root.rem * 1.5;
+        y: root.height - root.rem * 4;
+        width: root.rem * 1.5;
+        height: root.rem * 4;
+        padding-top: root.rem;
+        padding-bottom: root.rem;
+        alignment: space-between;
+        for dot in [0, 1, 2]: HorizontalLayout {
             alignment: center;
-            VerticalLayout {
-                alignment: center;
-                spacing: parent.height * 0.08;
-                for dot in [0, 1, 2]: Rectangle {
-                    width: root.art-w * 0.022;
-                    height: self.width;
-                    border-radius: self.width / 2;
-                    background: #ffffff;
-                }
+            Rectangle {
+                width: root.rem * 0.28;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: mark.lit ? #ffffffe6 : #ffffff8a;
             }
         }
     }
     mark := PointerTarget {
         enabled: marked;
-        x: art-w - self.width - art-w * 0.05;
-        y: art-w * 0.05;
-        width: art-w * 0.2;
-        height: self.width;
+        x: root.box-w - root.rem * 1.5;
+        y: root.height - root.rem * 4;
+        width: root.rem * 1.5;
+        height: root.rem * 4;
         zone: root.menu-zone;
         index: root.pointer-index;
         veil: false;
     }
 }
 
+// A board row (`MetaRow`, components/MetaRow/styles.less): its heading --
+// the title 1.6rem at 500, 1rem in, in a 2.5rem band 0.25rem over the
+// posters -- with "Tümünü Gör" at its right end, and its posters, as many
+// across as the viewport's width gives (`.visible-items`), each the row's
+// width over that count. The remote walks past the last one shown; the
+// strip slides so the focused poster stands first.
 export component Rail inherits Rectangle {
     in property <RailModel> rail;
     in property <int> focus-col;
     in property <bool> active;
+    in property <length> rem: Metrics.rem;
+    // How many posters it shows across.
+    in property <int> count: Metrics.row-items;
     // Its posters' zone, where the screen makes them pointer-ready, and
-    // which shelf this is: a poster is row * 100 + column, "Tümünü Gör" one
-    // past the last.
+    // which row this is: a poster is row * 10000 + column, "Tümünü Gör" one
+    // past the last (pointer.rs `SHELF_STRIDE`: a shelf holds more than a
+    // hundred posters).
     in property <string> pointer-zone;
     in property <int> pointer-row;
-    // Where the first poster starts and how far in from the right the heading's
-    // "Tümünü Gör" ends: the screen's gutter, unless the screen says otherwise.
-    in property <length> inset: Metrics.gutter;
-    in property <length> right-inset: Metrics.gutter;
-    // The band the heading sits in, above the posters.
-    in property <length> head: Metrics.title-rail * 2.0;
 
-    // Head plus artwork plus the room a focused poster grows into. Fixed, so
-    // the vertical arithmetic above has nothing to measure.
-    height: Metrics.card-h + Metrics.text-card * 2.6 + Metrics.title-rail * 2.6;
+    out property <length> box-w: root.width / count;
+    out property <length> item-h: (box-w - rem * 2) * 1.464 + rem * 6;
+    height: rem * 2.75 + item-h;
 
     property <bool> on-more: active && rail.more != "" && focus-col == rail.items.length;
 
+    // `.title`: 1.6rem at 500, one line (`max-height: 2.4em` of a wrap the
+    // band never shows).
     Text {
-        x: inset;
+        x: root.rem;
         y: 0;
-        height: head;
+        width: (more.visible ? more.x : root.width) - root.rem * 2.5;
+        height: root.rem * 2.5;
         text: rail.title;
-        color: Theme.text;
-        font-size: Metrics.title-rail;
+        color: #ffffffe6;
+        font-family: "Plus Jakarta Sans";
+        font-size: root.rem * 1.6;
         font-weight: 500;
-        vertical-alignment: top;
+        vertical-alignment: center;
+        overflow: elide;
     }
 
-    // The reference's "Tümünü Gör ›" at the right end of the heading. Right
-    // past the last poster reaches it.
-    if rail.more != "": Rectangle {
-        x: parent.width - right-inset - self.width;
-        y: -Metrics.title-rail * 0.2;
-        width: see-all.preferred-width + Metrics.title-rail * 1.2;
-        height: Metrics.title-rail * 1.6;
+    // `.see-all-container`: 2.5rem high, 1rem in and 0.5rem out, its label
+    // at 500 and the 1.5rem chevron 0.5rem after it, at 0.6; focused, the
+    // surface behind it and whole.
+    more := Rectangle {
+        visible: rail.more != "";
+        width: see-all.preferred-width + root.rem * (1 + 0.5 + 1.5 + 0.5);
+        x: root.width - root.rem - self.width;
+        y: 0;
+        height: root.rem * 2.5;
         border-radius: self.height / 2;
-        background: on-more ? Theme.focus-fill : transparent;
+        background: on-more ? #ffffff0d : transparent;
+        opacity: on-more ? 1 : 0.6;
 
         see-all := Text {
-            x: (parent.width - self.width) / 2;
+            x: root.rem;
             y: (parent.height - self.height) / 2;
-            text: rail.more + "  ›";
-            color: on-more ? #0a0c10 : #9997a7;
-            font-size: Metrics.title-rail * 0.72;
+            text: rail.more;
+            color: #ffffffe6;
+            font-family: "Plus Jakarta Sans";
+            font-size: root.rem;
             font-weight: 500;
         }
+        ReferenceIcon {
+            x: see-all.x + see-all.width + root.rem * 0.5;
+            y: (parent.height - self.height) / 2;
+            name: "chevron-forward";
+            size: root.rem * 1.5;
+            ink: #ffffffe6;
+        }
 
-        if root.pointer-zone != "": PointerTarget {
+        if root.pointer-zone != "" && rail.more != "": PointerTarget {
             zone: root.pointer-zone;
-            index: root.pointer-row * 100 + rail.items.length;
+            index: root.pointer-row * 10000 + rail.items.length;
         }
     }
 
+    // `.message-container`: 1.3rem at 0.6, 0.5rem in.
     if rail.items.length == 0 && rail.note != "": Text {
-        x: inset;
-        y: head;
+        x: root.rem * 0.5;
+        y: root.rem * 2.75;
         text: rail.note;
-        color: Theme.dim;
-        font-size: Metrics.text-meta;
-        font-weight: 620;
+        color: #ffffffe6;
+        opacity: 0.6;
+        font-family: "Plus Jakarta Sans";
+        font-size: root.rem * 1.3;
     }
 
     // The window the strip moves behind. It never moves itself.
     track := Rectangle {
-        y: head;
+        y: root.rem * 2.75;
         width: 100%;
-        height: parent.height - self.y;
+        height: root.item-h;
         clip: true;
-        background: transparent;
 
-        // Where the strip is: the remote's focus parks the focused poster at
-        // the left and the shelf slides under it, which is what makes a long
-        // shelf feel like one row rather than a page. A shelf the remote has
-        // left stays where it was, as the reference's rows do: rolled back
-        // to its start it showed posters whose pictures were not loaded --
-        // they are loaded around where the shelf was left. A pointer's hand
-        // slides it along instead, and the focus stays.
+        // Where the strip is: the remote's focus parks the focused poster
+        // first and the row slides under it. A row the remote has left stays
+        // where it was. A pointer's hand slides it along instead, and the
+        // focus stays.
         pan := PanState {
             surface: root.pointer-zone;
             lane: root.pointer-row;
             horizontal: true;
-            item: strip.step;
-            remote: clamp(focus-col * strip.step, 0px, self.limit);
-            limit: max(0px, strip.span - track.width + inset + right-inset);
+            item: root.box-w;
+            remote: clamp(focus-col * root.box-w, 0px, self.limit);
+            limit: max(0px, root.box-w * rail.items.length - track.width);
             remote-duration: Theme.glide;
         }
 
@@ -799,25 +818,22 @@ export component Rail inherits Rectangle {
             lane: root.pointer-row;
         }
 
-        strip := Rectangle {
-            property <length> step: Metrics.card-w + Metrics.rail-gap;
-            property <length> span: step * rail.items.length;
-
-            x: inset - pan.value;
-            y: 0;
-            width: span;
+        Rectangle {
+            x: -pan.value;
+            width: root.box-w * rail.items.length;
             height: 100%;
-            background: transparent;
 
             animate x { duration: pan.duration; easing: Theme.ease; }
 
             for item[i] in rail.items: Poster {
-                x: i * parent.step;
-                y: Metrics.focus-room;
+                x: i * root.box-w;
+                y: 0;
+                rem: root.rem;
+                box-w: root.box-w;
                 item: item;
                 focused: active && i == focus-col;
                 pointer-zone: root.pointer-zone;
-                pointer-index: root.pointer-row * 100 + i;
+                pointer-index: root.pointer-row * 10000 + i;
             }
         }
     }

@@ -264,6 +264,34 @@ impl StremioApi {
         })
     }
 
+    /// `premiumPrefs/saveCatalogWeights` and `premiumPrefs/saveStreamPresets`
+    /// (stremio-core's `SaveCatalogWeights`, `SaveStreamPresets`): the
+    /// account's content settings, or its stream presets, replaced whole.
+    /// Made as the account `auth_key` names, which the caller took with the
+    /// state it sends: never as whoever is signed in by the time it is sent.
+    pub fn save_premium_prefs(
+        &self,
+        auth_key: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<(), MediaError> {
+        if auth_key.is_empty() {
+            return Err(MediaError::upstream("nobody is signed in"));
+        }
+        let auth_key = auth_key.to_string();
+        let (method, kind) = match field {
+            "catalogWeights" => ("premiumPrefs/saveCatalogWeights", "SaveCatalogWeights"),
+            "streamPresets" => ("premiumPrefs/saveStreamPresets", "SaveStreamPresets"),
+            _ => return Err(MediaError::internal()),
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("type".into(), Value::String(kind.into()));
+        payload.insert("authKey".into(), Value::String(auth_key));
+        payload.insert(field.into(), value);
+        self.call(method, Value::Object(payload))?;
+        Ok(())
+    }
+
     /// The installed addons, or Stremio's defaults when nobody is signed in.
     pub fn addon_collection(&self) -> Result<Vec<Map<String, Value>>, MediaError> {
         let session = self.store.get();

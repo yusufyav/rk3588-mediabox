@@ -6,6 +6,8 @@ pub mod adapter;
 pub mod addons;
 pub mod api;
 pub mod clock;
+pub mod content;
+pub mod last_used;
 pub mod library_state;
 pub mod local_search;
 pub mod models;

@@ -96,15 +96,6 @@ pub enum CaptionSize {
 impl CaptionSize {
     pub const ALL: [CaptionSize; 4] = [CaptionSize::Small, CaptionSize::Normal, CaptionSize::Large, CaptionSize::Larger];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptionSize::Small => "Küçük",
-            CaptionSize::Normal => "Normal",
-            CaptionSize::Large => "Büyük",
-            CaptionSize::Larger => "Çok büyük",
-        }
-    }
-
     pub fn scale(self) -> f32 {
         match self {
             CaptionSize::Small => 0.8,
@@ -229,14 +220,6 @@ pub enum CaptionPosition {
 impl CaptionPosition {
     pub const ALL: [CaptionPosition; 3] = [CaptionPosition::Bottom, CaptionPosition::Raised, CaptionPosition::High];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptionPosition::Bottom => "Alt kenar",
-            CaptionPosition::Raised => "Biraz yukarı",
-            CaptionPosition::High => "Yukarı",
-        }
-    }
-
     pub fn lift(self) -> f32 {
         match self {
             CaptionPosition::Bottom => 0.05,
@@ -268,6 +251,121 @@ pub struct MediaPreferences {
     pub resume: ResumeChoice,
     #[serde(default, deserialize_with = "or_default")]
     pub caption: CaptionStyle,
+}
+
+/// The catalogue's "Arayüz" page: what stremio-core keeps in its device's
+/// `Settings` for it -- `interface_language`, `interface_scale`,
+/// `hide_spoilers`, `gamepad_support` and `board_spotlight` -- kept on this
+/// box the way the reference keeps them on its own ("Bu cihazda
+/// kaydedildi"), with the reference's defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfacePreferences {
+    /// The interface's language, as a locale: only "tr" for now.
+    #[serde(default = "default_language", deserialize_with = "or_language")]
+    pub language: String,
+    /// One of [`INTERFACE_SCALES`], in percent.
+    #[serde(default = "default_scale", deserialize_with = "or_scale")]
+    pub scale: u8,
+    #[serde(default, deserialize_with = "or_default")]
+    pub hide_spoilers: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub gamepad: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub spotlight: Spotlight,
+}
+
+impl Default for InterfacePreferences {
+    fn default() -> Self {
+        Self {
+            language: default_language(),
+            scale: default_scale(),
+            hide_spoilers: false,
+            gamepad: false,
+            spotlight: Spotlight::default(),
+        }
+    }
+}
+
+/// stremio-core's `BoardSpotlight`: off, no catalogue of its own (the
+/// default ones), and the chosen catalogues' rows still on the board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spotlight {
+    #[serde(default)]
+    pub enabled: bool,
+    /// At most [`SPOTLIGHT_MAX`], in the order they were chosen; empty for
+    /// the default ones.
+    #[serde(default)]
+    pub catalogs: Vec<CatalogKey>,
+    #[serde(default = "yes")]
+    pub show_rows: bool,
+}
+
+impl Default for Spotlight {
+    fn default() -> Self {
+        Self { enabled: false, catalogs: Vec::new(), show_rows: true }
+    }
+}
+
+/// A board catalogue, as the media core names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CatalogKey {
+    pub addon: String,
+    pub kind: String,
+    pub id: String,
+}
+
+/// stremio-web's `INTERFACE_SCALES`.
+pub const INTERFACE_SCALES: [u8; 5] = [75, 100, 125, 150, 175];
+
+/// stremio-web's `MAX_CATALOGS` for the spotlight.
+pub const SPOTLIGHT_MAX: usize = 3;
+
+/// The languages the interface can be in: (locale, name in itself). The
+/// strings are Turkish; another language is another job.
+pub const LANGUAGES: [(&str, &str); 1] = [("tr", "Türkçe")];
+
+fn default_language() -> String {
+    LANGUAGES[0].0.to_string()
+}
+
+fn default_scale() -> u8 {
+    100
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn or_language<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer).unwrap_or_default();
+    Ok(if LANGUAGES.iter().any(|(code, _)| *code == value) { value } else { default_language() })
+}
+
+/// `normalizeInterfaceScale`: anything not on the scale is 100.
+fn or_scale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_u64().and_then(|v| u8::try_from(v).ok()).filter(|v| INTERFACE_SCALES.contains(v)).unwrap_or(100))
+}
+
+/// What the interface scale does to the catalogue, as stremio-web's does to
+/// its page (`common/interfaceScale.ts`): a CSS zoom of the whole page by
+/// the scale, with every media query's width scaled by it as well -- so the
+/// page is laid out as if the screen were `1920 / zoom` wide and then drawn
+/// `zoom` times larger. The zoom; the narrower viewport's root font size and
+/// breakpoints are the interface's (`Metrics.rem`, `Metrics.row-items`).
+pub fn zoom(scale: u8) -> f32 {
+    f32::from(scale) / 100.0
+}
+
+pub fn read_interface(path: impl AsRef<Path>) -> InterfacePreferences {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_interface(path: PathBuf, prefs: InterfacePreferences) {
+    write_in_background(path, prefs);
 }
 
 /// A value this build does not know is the default, not a reason to drop the

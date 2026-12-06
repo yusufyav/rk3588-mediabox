@@ -1790,6 +1790,37 @@ pub enum Request {
         action: AccountAction,
         change: Value,
     },
+    /// The account's content settings and stream presets ("Ayarlar >
+    /// İçerik"): each group's catalogues -- or, for streams, addons -- in
+    /// order, hidden or not, renamed or not; the presets, and which one this
+    /// device has on.
+    MediaContent,
+    /// One change to the content settings, kept on the account: `change` is
+    /// `{key, position}`, `{key, visible}` or `{key, title}` (a null title
+    /// takes the catalogue's own name back), with `uid`, the account it was
+    /// made in: refused if another is signed in by then.
+    MediaContentChange {
+        change: Value,
+    },
+    /// A stream preset made (`{name, include, exclude, uid}`), kept on the
+    /// account.
+    MediaPresetCreate {
+        change: Value,
+    },
+    /// A stream preset turned on, or off if it was on: this device's only.
+    /// `uid`: the account it was done in.
+    MediaPresetSelect {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<String>,
+    },
+    /// A stream preset removed from the account. `uid`: the account it was
+    /// done in.
+    MediaPresetDelete {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<String>,
+    },
     MediaPolicy {
         url: String,
     },

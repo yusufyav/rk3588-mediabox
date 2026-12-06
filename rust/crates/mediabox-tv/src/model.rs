@@ -103,12 +103,21 @@ pub struct CatalogRow {
     pub addon_id: String,
     #[serde(rename = "addonName", default)]
     pub addon_name: String,
+    /// The addon's installation, whatever else is installed (`addonId` is
+    /// its id alone where it is installed once): a choice kept of the
+    /// catalogue names it by this.
+    #[serde(rename = "addonMark", default, skip_serializing_if = "Option::is_none")]
+    pub addon_mark: Option<String>,
     #[serde(rename = "catalogId", default)]
     pub catalog_id: String,
     #[serde(rename = "type", default = "default_movie")]
     pub kind: String,
     #[serde(default)]
     pub name: String,
+    /// The title the account gave the catalogue in its content settings
+    /// ("Ayarlar > İçerik"), drawn instead of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub items: Vec<MetaPreview>,
     /// Why the catalogue has nothing to show, when it failed rather than
@@ -349,6 +358,10 @@ pub struct Stream {
     /// reference shows them in.
     #[serde(rename = "addonOrder", default)]
     pub addon_order: Option<u32>,
+    /// Which installation of the addon sent it, the same whatever the
+    /// collection's order or the name it is given.
+    #[serde(rename = "addonKey", default)]
+    pub addon_key: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -363,6 +376,14 @@ pub struct Stream {
     pub external_url: Option<String>,
     #[serde(default)]
     pub playable: bool,
+    /// The stream last played of this video, of all the column
+    /// (stremio-core-web's `lastUsed`): "Son kullanılan".
+    #[serde(rename = "lastUsed", default)]
+    pub last_used: bool,
+    /// The videos of the title this stream was last played for: the one
+    /// the account's record is at shows how far it got (`progress`).
+    #[serde(rename = "usedFor", default)]
+    pub used_for: Vec<String>,
 }
 
 impl Stream {
@@ -382,27 +403,36 @@ impl Stream {
             .to_string()
     }
 
-    /// What the addon said about the file, in the two parts the row draws it
-    /// in: the release on the first line, and everything the addon wrote under
-    /// it — the pictogram line, the languages — as the rest.
-    ///
-    /// The variation selectors go. They belong to the pictograms in front of
-    /// them and the appliance's font has no glyph for them on their own, so
-    /// left in they draw as a box beside every fact on the row.
-    pub fn file_lines(&self) -> (String, String) {
-        let text = self
-            .title
+    /// The stream's name as stremio-web's row heads it: what the addon
+    /// wrote, its line breaks run together into one line of words
+    /// ("[RD+] Torrentio 4320p HDR").
+    pub fn row_name(&self) -> String {
+        self.addon_label()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// What stremio-web's row says under the name: the addon's description
+    /// (its title where it wrote no description), each of its lines kept
+    /// and the spaces inside a line run together (`white-space: pre-line`).
+    /// The variation selectors go: the appliance's font has no glyph for
+    /// them on their own, so left in they draw as a box beside every
+    /// pictogram.
+    pub fn row_description(&self) -> String {
+        self.description
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .or(self.description.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .or(self.title.as_deref().map(str::trim))
             .unwrap_or_default()
-            .replace('\u{fe0f}', "");
-        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let release = lines.next().unwrap_or_default().to_string();
-        (release, lines.collect::<Vec<_>>().join("\n"))
+            .replace('\u{fe0f}', "")
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
     }
 }
 

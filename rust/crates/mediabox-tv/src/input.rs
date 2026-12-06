@@ -51,6 +51,8 @@ pub enum Origin {
     Bus,
     /// From the board's own infrared receiver, through rc-core.
     Infrared,
+    /// From a game controller (`gamepad`).
+    Gamepad,
 }
 
 impl Origin {
@@ -59,6 +61,7 @@ impl Origin {
             Origin::Keyboard => "wl",
             Origin::Bus => "sse",
             Origin::Infrared => "ir",
+            Origin::Gamepad => "pad",
         }
     }
 }

@@ -116,7 +116,12 @@ pub struct Request {
 }
 
 pub struct Discover {
+    /// Posters across a row of the grid: the viewport's (`Metrics`),
+    /// `COLUMNS` until it has said.
+    pub columns: usize,
     pub catalogs: Vec<DiscoverCatalog>,
+    /// The media core has said which catalogues there are (none, maybe).
+    pub catalogs_known: bool,
     pub kind: String,
     /// The catalogue shown, as an index into `catalogs`.
     pub catalog: usize,
@@ -151,7 +156,9 @@ pub struct Discover {
 impl Discover {
     pub fn new() -> Self {
         Self {
+            columns: COLUMNS,
             catalogs: Vec::new(),
+            catalogs_known: false,
             kind: String::new(),
             catalog: 0,
             extra: BTreeMap::new(),
@@ -204,10 +211,7 @@ impl Discover {
     pub fn show(&mut self, addon_id: &str, kind: &str, id: &str) -> Option<Request> {
         self.zone = Zone::Grid;
         self.picker = None;
-        let found = self
-            .catalogs
-            .iter()
-            .position(|c| c.addon_id == addon_id && c.kind == kind && c.id == id);
+        let found = self.find(addon_id, kind, id);
         match found {
             Some(index) => {
                 self.wanted = None;
@@ -250,27 +254,60 @@ impl Discover {
     /// there; otherwise opens the first type's first catalogue. Returns the
     /// first page to ask for, when one is owed.
     pub fn take_catalogs(&mut self, catalogs: Vec<DiscoverCatalog>) -> Option<Request> {
+        self.catalogs_known = true;
         let shown = self
             .current()
             .map(|c| (c.addon_id.clone(), c.kind.clone(), c.id.clone()));
         self.catalogs = catalogs;
+        // What is shown, where that catalogue is in the new list, or
+        // nowhere: nothing in the new list is taken for what is shown for
+        // being in the same place, and the titles on the grid stay only
+        // under their own catalogue.
+        self.catalog = shown
+            .as_ref()
+            .and_then(|(addon, kind, id)| self.find(addon, kind, id))
+            .unwrap_or(usize::MAX);
         if let Some((addon, kind, id)) = self.wanted.take() {
-            if self.catalogs.iter().any(|c| c.addon_id == addon && c.kind == kind && c.id == id) {
+            if self.find(&addon, &kind, &id).is_some() {
                 return self.show(&addon, &kind, &id);
             }
         }
-        if let Some((addon, kind, id)) = shown {
-            if let Some(index) = self
-                .catalogs
-                .iter()
-                .position(|c| c.addon_id == addon && c.kind == kind && c.id == id)
-            {
-                self.catalog = index;
-                return None;
+        if self.catalog != usize::MAX {
+            return None;
+        }
+        match self.types().into_iter().next() {
+            Some(kind) => self.open_kind(kind),
+            None => {
+                // No catalogue left: nothing on the grid, and a page still
+                // on its way for what was shown is dropped when it lands.
+                self.reload();
+                None
             }
         }
-        let kind = self.types().into_iter().next()?;
-        self.open_kind(kind)
+    }
+
+    /// A catalogue by its addon, type and id. The media core names an
+    /// addon's installation (`id#mark`); a name kept from before it did (the
+    /// id alone) still finds the catalogue where one installation has it.
+    fn find(&self, addon: &str, kind: &str, id: &str) -> Option<usize> {
+        let matches = |c: &&DiscoverCatalog| c.kind == kind && c.id == id;
+        if let Some(index) = self.catalogs.iter().position(|c| matches(&c) && c.addon_id == addon) {
+            return Some(index);
+        }
+        if addon.contains('#') {
+            return None;
+        }
+        let alike: Vec<usize> = self
+            .catalogs
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches(c) && crate::state::addon_base(&c.addon_id) == addon)
+            .map(|(index, _)| index)
+            .collect();
+        match alike.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
     }
 
     fn open_kind(&mut self, kind: String) -> Option<Request> {
@@ -303,7 +340,7 @@ impl Discover {
     /// of what is loaded: a pointer moved the grid there, and the focus
     /// stayed behind.
     pub fn more_near(&mut self, shown: usize, rows: usize) -> Option<Request> {
-        if shown + COLUMNS * rows >= self.items.len() {
+        if shown + self.columns * rows >= self.items.len() {
             self.page()
         } else {
             None
@@ -339,6 +376,7 @@ impl Discover {
     pub fn forget(&mut self) {
         self.generation += 1;
         self.catalogs.clear();
+        self.catalogs_known = false;
         self.catalog = 0;
         self.extra.clear();
         self.items.clear();
@@ -655,8 +693,8 @@ impl Discover {
                     self.zone = Zone::Filters;
                     return (true, None);
                 }
-                let column = self.index % COLUMNS;
-                let row_end = (self.index - column + COLUMNS).min(len) - 1;
+                let column = self.index % self.columns;
+                let row_end = (self.index - column + self.columns).min(len) - 1;
                 if dx < 0 && column == 0 {
                     return (self.to_places(), None);
                 }
@@ -667,21 +705,21 @@ impl Discover {
                     self.button = BUTTONS.len() - 1;
                     return (true, None);
                 }
-                let moved = if dy < 0 && self.index < COLUMNS {
+                let moved = if dy < 0 && self.index < self.columns {
                     self.zone = Zone::Filters;
                     true
                 } else if dx != 0 {
                     // Left and right stay on their row.
                     let row_start = self.index - column;
-                    let width = COLUMNS.min(len - row_start);
+                    let width = self.columns.min(len - row_start);
                     let next = (column as i32 + dx).clamp(0, width as i32 - 1) as usize;
                     let moved = row_start + next != self.index;
                     self.index = row_start + next;
                     moved
                 } else if dy > 0 {
                     // Down into a shorter last row lands on its last title.
-                    let next = self.index + COLUMNS;
-                    let last_row_start = (len - 1) / COLUMNS * COLUMNS;
+                    let next = self.index + self.columns;
+                    let last_row_start = (len - 1) / self.columns * self.columns;
                     if next < len {
                         self.index = next;
                         true
@@ -692,14 +730,14 @@ impl Discover {
                         false
                     }
                 } else if dy < 0 {
-                    self.index -= COLUMNS;
+                    self.index -= self.columns;
                     true
                 } else {
                     false
                 };
                 // Within a row of the end, the next page: it is on the panel
                 // by the time the remote gets there.
-                let near_end = self.index + COLUMNS * 2 >= len;
+                let near_end = self.index + self.columns * 2 >= len;
                 let request = if near_end { self.page() } else { None };
                 (moved, request)
             }

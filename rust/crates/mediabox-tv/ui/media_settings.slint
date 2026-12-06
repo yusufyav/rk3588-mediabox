@@ -3,829 +3,1358 @@ import { Theme, Metrics } from "theme.slint";
 import { Icon } from "kit.slint";
 import { Chrome, AccountChip } from "chrome.slint";
 import { CaptionBlock, CaptionLine, CaptionStyle } from "player.slint";
+import { ReferenceIcon } from "reference-icons.slint";
+import { Web } from "detail.slint";
+import { ContentPage, CtPage, CtItem } from "content_settings.slint";
 
-// "Filmler ve Diziler > Ayarlar": the catalogue's own settings, and the
-// player's -- not the box's settings screen, and not the reference's.
+// "Filmler ve Diziler > Ayarlar", as stremio-web's settings route draws it
+// (routes/Settings: its menu, `Page`, `Group`, `Row` and their controls),
+// measured on web.stremio.com with the developer tools: every size below is
+// its stylesheet's, in its rem (1/128 of the panel's width: 15px on the
+// 1920 design), and every colour one of its custom properties.
 //
-// The catalogue's frame stays round it (its places down the left, its violet
-// ground), and inside it the screen is a path rather than a list of
-// sections: the categories are the stops a film makes -- opened, drawn,
-// heard, read -- with a port each on one line, and each stop says where it
-// stands now. Beside the path is the stop the remote is on, and every stop
-// draws itself the way its subject is best read: the picture as the film's
-// frame rate against the modes this display offers, the sound as what
-// becomes of each format on its way to the receiver, the subtitle as the
-// subtitle itself, live, drawn by the film's own renderer.
-//
-// Sizes are fractions of the panel, as the catalogue's board measures them,
-// and type is the settings scale with its floors, so 720p, 1080p and a 4K
-// panel at its integer scale are one layout.
+// The catalogue's frame stays round it (its places down the left).
 
 export struct MsCategory {
     icon: string,
     label: string,
-    summary: string,
+    // The menu group this page opens, upper-cased; empty when it continues
+    // one, or for the account row.
+    group: string,
+    // The item's top, in rem from the menu's top; its group's label is
+    // 2.15rem over it.
+    top: float,
+}
+
+// One mark of a shortcut: a key (`kbd`), the "+" between keys pressed
+// together, or the "veya" between two ways of doing it.
+export struct MsKey {
+    text: string,
+    // 0 a key, 1 "+", 2 "veya".
+    kind: int,
 }
 
 export struct MsRow {
-    // The heading of the group this row opens, if it opens one, and how
-    // many headings there are down to and including it.
+    // The heading of the card this row opens; empty when it continues one.
     group: string,
-    heads: int,
+    // Where the row is on its page, in rem from the page's top, and on a
+    // row that opens a card the card's height (from the preview's top on
+    // the player page's first card).
+    y: float,
+    h: float,
+    card: float,
     label: string,
+    // The description line under the label; empty for none.
     hint: string,
-    // "toggle", "choice" or "action".
+    // "toggle", "choice", "swatch" or "action".
     kind: string,
     value: string,
     on: bool,
-    choices: [string],
-    selected: int,
+    swatch: color,
     enabled: bool,
+    // A shortcut's keys, in the order they are read; a scale's stops.
+    keys: [MsKey],
+    // The scale's stop in force.
+    stop: int,
+    // The 1px line over the row.
+    rule: bool,
 }
 
-// One stop on a chain: the film, the player, the screen, the receiver.
-export struct MsNode {
-    eyebrow: string,
-    title: string,
-    lines: [string],
-    tone: string,
+// What the spotlight's preview card shows (`PreviewCard`): the first
+// title's backdrop and logo (or its name), how many titles, the chosen
+// catalogues' names and, for one, its addon's.
+export struct MsPreview {
+    art: image,
+    logo: image,
+    name: string,
+    count: int,
+    titles: string,
+    addon: string,
+    // No catalogue to take titles from (SETTINGS_SPOTLIGHT_NOTHING_TO_SHOW).
+    empty: bool,
+    // Every chosen catalogue has answered.
+    loaded: bool,
 }
 
-export struct MsRate {
-    film: string,
-    mode: string,
-    fit: string,
-    tone: string,
-}
-
-export struct MsRoute {
-    codec: string,
-    route: string,
-    tone: string,
-}
-
-global Look {
-    // Ink on a focused (white) surface.
-    out property <color> ink: #0d0b18;
-    out property <color> ink-soft: #4a4660;
-    // A label over a value: the catalogue's violet, lifted to be read.
-    out property <color> violet: #b2a6ff;
-    out property <color> soft: #b3aecb;
-    out property <color> dim: #7f7a98;
-    out property <color> card: #ffffff0d;
-    out property <color> card-line: #ffffff17;
-    out property <color> rail: #7b5bf55c;
-
-    public pure function tone(name: string) -> color {
-        return name == "good" ? #6ee7a0 : name == "warn" ? #f6c46a : #d9d5ea;
-    }
-}
-
-// A category on the path: its port on the line, its name and where it
-// stands. White when the remote is on it; marked in the film's accent while
-// the remote is in its controls.
-component Stop inherits Rectangle {
-    in property <MsCategory> item;
+// A menu item (`.menu .group .item`): 3.1rem round, 1.25rem in, the mark
+// 1.35rem, 1rem to the label in 1.05rem; 0.4 opaque unless it is the page
+// shown, which is on the surface at full opacity and 600.
+component MenuItem inherits Rectangle {
+    in property <length> rem;
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> selected;
     in property <bool> focused;
-    in property <bool> current;
-    in property <length> port;
-    // Pointed at, where the screen gives it a zone (ui/pointer.slint).
-    in property <string> pointer-zone;
     in property <int> pointer-index;
-
+    height: rem * 3.1;
+    border-radius: self.height / 2;
+    background: selected ? Web.surface : transparent;
+    // `.button-container:focus-visible`: the outline, 2px, drawn inside.
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
     Rectangle {
-        x: 0;
-        y: (parent.height - self.height) / 2;
-        width: root.port;
-        height: root.port;
-        border-radius: self.width / 2;
-        background: root.focused ? #ffffff : root.current ? Theme.film : #1d1a31;
-        border-width: root.focused || root.current ? 0px : 1px;
-        border-color: #ffffff30;
-        animate background { duration: Theme.focus-in; easing: Theme.ease; }
-        Icon {
-            x: (parent.width - self.width) / 2;
+        opacity: root.selected ? 1 : 0.4;
+        ReferenceIcon {
+            x: root.rem * 1.25;
             y: (parent.height - self.height) / 2;
-            name: root.item.icon;
-            size: root.port * 0.5;
-            ink: root.focused ? Look.ink : root.current ? #ffffff : #c9c3e6;
+            name: root.icon;
+            size: root.rem * 1.35;
+            ink: Web.fg;
+        }
+        Text {
+            x: root.rem * 3.6;
+            width: parent.width - self.x - root.rem * 1.25;
+            height: 100%;
+            text: root.label;
+            font-family: Web.face;
+            font-size: root.rem * 1.05;
+            font-weight: root.selected ? 600 : 500;
+            color: Web.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
         }
     }
-
-    Rectangle {
-        x: root.port * 1.3;
-        width: parent.width - self.x;
-        height: 100%;
-        border-radius: self.height * 0.16;
-        background: root.focused ? #ffffff : root.current ? #ffffff12 : transparent;
-        animate background { duration: Theme.focus-in; easing: Theme.ease; }
-
-        VerticalLayout {
-            padding-left: root.port * 0.45;
-            padding-right: root.port * 0.45;
-            alignment: center;
-            spacing: parent.height * 0.05;
-            Text {
-                text: root.item.label;
-                font-size: Metrics.t-primary;
-                font-weight: 650;
-                color: root.focused ? Look.ink : Theme.text;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-            Text {
-                text: root.item.summary;
-                font-size: Metrics.t-meta;
-                color: root.focused ? Look.ink-soft : Look.soft;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-        }
-    }
-
-    if pointer-zone != "": PointerTarget {
-        zone: root.pointer-zone;
+    PointerTarget {
+        zone: "ms-categories";
         index: root.pointer-index;
     }
 }
 
-component Switch inherits Rectangle {
+// The account's picture (`Avatar`): its own, or the placeholder's person
+// mark at 0.6 and 70 % of the circle. The ring is the accent, 2px.
+component Avatar inherits Rectangle {
+    in property <length> rem;
+    border-radius: self.width / 2;
+    border-width: 2px;
+    border-color: Web.accent;
+    clip: true;
+    if AccountChip.avatar.width > 0: Image {
+        width: 100%;
+        height: 100%;
+        source: AccountChip.avatar;
+        image-fit: cover;
+    }
+    if AccountChip.avatar.width == 0: ReferenceIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "person-outline";
+        size: parent.width * 0.7;
+        ink: Web.fg;
+        opacity: 0.6;
+    }
+}
+
+// The account row at the menu's head (`AccountRow`): 3.5rem round, the
+// picture 2.5rem, 0.75rem to the title (1rem, 600) over its caption
+// (0.8rem at 0.6), both at 1.3, and the forward chevron at 0.6.
+component AccountRow inherits Rectangle {
+    in property <length> rem;
+    in property <bool> selected;
+    in property <bool> focused;
+    height: rem * 3.5;
+    border-radius: self.height / 2;
+    background: selected ? Web.surface : transparent;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
+    Avatar {
+        x: root.rem * 0.5;
+        y: (parent.height - self.height) / 2;
+        width: root.rem * 2.5;
+        height: self.width;
+        rem: root.rem;
+    }
+    // SETTINGS_ACCOUNT_GUEST and SETTINGS_ACCOUNT_LOG_IN_SIGN_UP for a
+    // guest; ACCOUNT over the e-mail once signed in.
+    Text {
+        x: root.rem * 3.75;
+        y: (parent.height - root.rem * (1.3 + 0.8 * 1.3)) / 2;
+        width: parent.width - self.x - root.rem * 2.75;
+        height: root.rem * 1.3;
+        text: AccountChip.signed ? "Hesap" : "Misafir";
+        font-family: Web.face;
+        font-size: root.rem;
+        font-weight: 600;
+        color: Web.fg;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    Text {
+        x: root.rem * 3.75;
+        y: (parent.height - root.rem * (1.3 + 0.8 * 1.3)) / 2 + root.rem * 1.3;
+        width: parent.width - self.x - root.rem * 2.75;
+        height: root.rem * 0.8 * 1.3;
+        text: AccountChip.signed ? AccountChip.email : "Oturum açın veya kaydolun";
+        font-family: Web.face;
+        font-size: root.rem * 0.8;
+        color: Web.fg;
+        opacity: 0.6;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    ReferenceIcon {
+        x: parent.width - root.rem * 2;
+        y: (parent.height - self.height) / 2;
+        name: "chevron-forward";
+        size: root.rem;
+        ink: Web.fg;
+        opacity: 0.6;
+    }
+    PointerTarget {
+        zone: "ms-categories";
+        index: 0;
+    }
+}
+
+// `.toggle-container`: a 3.2 by 1.7rem track, the surface off and the
+// action colour on, its 1.2rem knob 0.25rem in and 1.5rem over when on;
+// 0.1s ease-in-out.
+component Toggle inherits Rectangle {
+    in property <length> rem;
     in property <bool> on;
     in property <bool> focused;
-    width: self.height * 1.8;
+    width: rem * 3.2;
+    height: rem * 1.7;
     border-radius: self.height / 2;
-    background: root.on ? Theme.film : root.focused ? #0d0b1838 : #ffffff2e;
-    animate background { duration: Theme.focus-in; easing: Theme.ease; }
+    background: on ? Web.action : Web.surface;
+    animate background { duration: 100ms; easing: ease-in-out; }
     Rectangle {
-        width: parent.height * 0.72;
+        x: root.rem * 0.25 + (root.on ? root.rem * 1.5 : 0px);
+        y: root.rem * 0.25;
+        width: root.rem * 1.2;
         height: self.width;
         border-radius: self.width / 2;
-        y: (parent.height - self.height) / 2;
-        x: root.on ? parent.width - self.width - parent.height * 0.14 : parent.height * 0.14;
-        background: #ffffff;
-        animate x { duration: Theme.focus-in; easing: Theme.ease; }
+        background: Web.fg;
+        animate x { duration: 100ms; easing: ease-in-out; }
+    }
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: root.focused ? Web.outline : 0px;
+        border-color: Web.fg;
     }
 }
 
-// One control. A row says what it is on the left and what it is set to on
-// the right. Moving never changes it: Ok turns a switch over, or opens the
-// list of a choice's options.
-component Control inherits Rectangle {
-    in property <MsRow> line;
+// `.multiselect` in a row (`.control.wide`): 15rem, 3rem high, round, on
+// the surface; the value 1.5rem in, the caret 1rem at 0.6, turned over
+// while its list is open.
+component Select inherits Rectangle {
+    in property <length> rem;
+    in property <string> value;
+    in property <bool> open;
     in property <bool> focused;
-    // Pointed at, where the screen gives it a zone (ui/pointer.slint).
-    in property <string> pointer-zone;
-    in property <int> pointer-index;
-    property <color> ink: root.focused ? Look.ink : root.line.enabled ? Theme.text : Look.dim;
-    property <color> soft: root.focused ? Look.ink-soft : Look.dim;
-    property <length> pad: self.height * 0.3;
-    property <length> chip-h: self.height * 0.5;
-
-    border-radius: self.height * 0.16;
-    background: root.focused ? #ffffff : #ffffff0a;
-    animate background { duration: Theme.focus-in; easing: Theme.ease; }
-
-    HorizontalLayout {
-        padding-left: root.pad;
-        padding-right: root.pad;
-        spacing: root.pad;
-
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            Text {
-                text: root.line.label;
-                font-size: Metrics.t-primary;
-                font-weight: 600;
-                color: root.ink;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-            // A name, and a reason only when the row cannot be changed.
-            if !root.line.enabled && root.line.hint != "": Text {
-                text: root.line.hint;
-                font-size: Metrics.t-meta;
-                color: root.soft;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-        }
-
-        // The value, and the mark that Ok opens every option.
-        if root.line.kind == "choice": HorizontalLayout {
-            horizontal-stretch: 0;
-            alignment: end;
-            spacing: root.pad * 0.5;
-            Text {
-                text: root.line.value;
-                font-size: Metrics.t-secondary;
-                color: root.focused ? Look.ink : root.line.enabled ? Look.violet : Look.dim;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-            if root.line.enabled: VerticalLayout {
-                alignment: center;
-                Icon {
-                    name: "chevron";
-                    size: root.chip-h * 0.7;
-                    ink: root.focused ? Look.ink : Look.soft;
-                }
-            }
-        }
-
-        if root.line.kind == "toggle": HorizontalLayout {
-            horizontal-stretch: 0;
-            spacing: root.pad * 0.6;
-            VerticalLayout {
-                alignment: center;
-                Switch {
-                    height: root.chip-h * 0.85;
-                    on: root.line.on;
-                    focused: root.focused;
-                    opacity: root.line.enabled ? 1.0 : 0.4;
-                }
-            }
-        }
-
-        if root.line.kind == "action": VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            Icon {
-                name: "chevron";
-                size: root.chip-h * 0.7;
-                ink: root.focused ? Look.ink : Look.soft;
-            }
-        }
+    width: rem * 15;
+    height: rem * 3;
+    border-radius: self.height / 2;
+    background: Web.surface;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
+    Text {
+        x: root.rem * 1.5;
+        width: parent.width - self.x - root.rem * 3;
+        height: 100%;
+        text: root.value;
+        font-family: Web.face;
+        font-size: root.rem;
+        color: Web.fg;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
     }
-
-    if pointer-zone != "": PointerTarget {
-        radius: root.border-radius;
-        zone: root.pointer-zone;
-        index: root.pointer-index;
+    ReferenceIcon {
+        x: parent.width - root.rem * 2.5;
+        y: (parent.height - self.height) / 2;
+        name: "caret-down";
+        size: root.rem;
+        ink: Web.fg;
+        opacity: 0.6;
+        transform-rotation: root.open ? 180deg : 0deg;
     }
 }
 
-// A stop on a chain, as a card: what it is, its name, what else is known.
-component NodeCard inherits Rectangle {
-    in property <MsNode> node;
-    in property <length> unit;
-    border-radius: root.unit * 0.7;
-    background: Look.card;
-    border-width: 1px;
-    border-color: root.node.tone == "good" ? #6ee7a05c : root.node.tone == "warn" ? #f6c46a5c : Look.card-line;
-
-    VerticalLayout {
-        padding: root.unit * 0.95;
-        spacing: root.unit * 0.25;
-        Text {
-            text: root.node.eyebrow;
-            font-size: Metrics.t-meta;
-            color: Look.violet;
-            wrap: no-wrap;
-            overflow: elide;
-        }
-        Text {
-            text: root.node.title;
-            font-size: Metrics.t-primary;
-            font-weight: 650;
-            color: Theme.text;
-            wrap: no-wrap;
-            overflow: elide;
-        }
-        for line in root.node.lines: Text {
-            text: line;
-            font-size: Metrics.t-meta;
-            color: Look.soft;
-            wrap: word-wrap;
-        }
+// `.color-input` in a row: 15rem, 1.3rem above and below inside a 2px
+// border, round, filled with the colour; a transparent one says so.
+component Swatch inherits Rectangle {
+    in property <length> rem;
+    in property <color> fill;
+    in property <bool> focused;
+    width: rem * 15;
+    height: rem * 2.6 + 4px;
+    border-radius: self.height / 2;
+    background: fill;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
+    if root.fill.alpha == 0: Text {
+        width: 100%;
+        height: 100%;
+        text: "Şeffaf";
+        font-family: Web.face;
+        font-size: root.rem;
+        color: Web.fg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
-// The way down a chain: a short line and a chevron, with what passes along
-// it when there is something to say.
-component Down inherits HorizontalLayout {
-    in property <length> unit;
+// `RowButton`: 2.75rem round on the surface, 1.25rem in, 500; its mark
+// 1.15rem, 0.5rem from the label. Focused it leaves the surface for the
+// outline.
+component RowButton inherits Rectangle {
+    in property <length> rem;
+    in property <string> icon;
     in property <string> label;
-    height: root.unit * 2.0;
-    spacing: root.unit * 0.6;
-    padding-left: root.unit * 1.4;
-    VerticalLayout {
-        alignment: center;
-        Path {
-            width: root.unit * 1.0;
-            height: root.unit * 0.6;
-            viewbox-width: 10;
-            viewbox-height: 6;
-            commands: "M1 1L5 5L9 1";
-            fill: transparent;
-            stroke: Theme.film;
-            stroke-width: max(1.5px, root.unit * 0.14);
-        }
+    in property <bool> focused;
+    height: rem * 2.75;
+    width: rem * 2.5 + (icon != "" ? rem * 1.65 : 0px) + caption.preferred-width;
+    border-radius: self.height / 2;
+    background: focused ? transparent : Web.surface;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
+    if root.icon != "": Icon {
+        x: root.rem * 1.25;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: root.rem * 1.15;
+        ink: Web.fg;
     }
-    if root.label != "": Text {
+    caption := Text {
+        x: root.rem * 1.25 + (root.icon != "" ? root.rem * 1.65 : 0px);
+        height: 100%;
         text: root.label;
-        font-size: Metrics.t-meta;
-        color: Look.dim;
+        font-family: Web.face;
+        font-size: root.rem;
+        font-weight: 500;
+        color: Web.fg;
         vertical-alignment: center;
         wrap: no-wrap;
     }
 }
 
-component Fit inherits Rectangle {
+// One `Row` in a card: 1.25rem in from either side, the label (1rem at
+// 1.4) and its description (0.875rem at 1.45, 0.15rem under it, 0.6) on
+// the left, the control on the right; a 1px line of the surface over every
+// row but a card's first. A row that cannot be changed is at half opacity.
+// `kbd` (App/styles.less): 2.5rem high and at least as wide, 1rem in on
+// each side, 1rem at 500, 0.25em round on the surface, and under it the
+// overlay's ledge -- 4px down and 1px out all round (`box-shadow: 0 4px 0
+// 1px`), which Slint's shadow cannot spread, so it is a shape of its own.
+component Key inherits Rectangle {
+    in property <length> rem;
     in property <string> text;
-    in property <string> tone;
-    in property <length> unit;
-    height: root.unit * 1.7;
-    width: fit-text.preferred-width + root.unit * 1.2;
-    border-radius: self.height / 2;
-    background: root.tone == "good" ? #6ee7a01f : root.tone == "warn" ? #f6c46a1f : #ffffff0f;
-    fit-text := Text {
+    width: max(rem * 2.5, rem * 2 + cap.preferred-width);
+    height: rem * 2.5;
+    Rectangle {
+        x: -1px;
+        y: 4px - 1px;
+        width: parent.width + 2px;
+        height: parent.height + 2px;
+        border-radius: root.rem * 0.25 + 1px;
+        background: Web.overlay;
+    }
+    Rectangle {
+        border-radius: root.rem * 0.25;
+        background: Web.surface;
+    }
+    cap := Text {
         text: root.text;
-        font-size: Metrics.t-meta;
-        color: Look.tone(root.tone);
+        font-family: Web.face;
+        font-size: root.rem;
+        font-weight: 500;
+        color: Web.fg;
         horizontal-alignment: center;
         vertical-alignment: center;
         wrap: no-wrap;
     }
 }
 
+// `Scale` in a `.control.scale` (19rem): a stop per option, its label
+// (0.8rem, 500, 0.5; the one in force 600 at 1) over the track -- 1.7rem,
+// round, on the surface, from the first stop's middle to the last's less
+// half a track each end -- with the accent filled up to the thumb (1.2rem,
+// the foreground, 0.25rem in), a 0.3rem dot at 0.2 at each stop; 0.1s.
+// Focused, the thumb wears the outline 2px off it.
+component Scale inherits Rectangle {
+    in property <length> rem;
+    in property <[MsKey]> stops;
+    in property <int> stop;
+    in property <bool> focused;
+    property <length> cell: self.width / max(1, stops.length);
+    property <length> track: rem * 1.7;
+    property <length> track-x: cell / 2 - track / 2;
+    property <length> track-w: self.width - cell + track;
+    property <length> step: stops.length > 1 ? (track-w - track) / (stops.length - 1) : 0px;
+    width: rem * 19;
+    height: rem * (1 + 0.5 + 1.7);
+    for s[k] in root.stops: Text {
+        x: k * root.cell;
+        y: 0;
+        width: root.cell;
+        height: root.rem;
+        text: s.text;
+        font-family: Web.face;
+        font-size: root.rem * 0.8;
+        font-weight: k == root.stop ? 600 : 500;
+        color: Web.fg;
+        opacity: k == root.stop ? 1 : 0.5;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    Rectangle {
+        x: root.track-x;
+        y: parent.height - root.track;
+        width: root.track-w;
+        height: root.track;
+        border-radius: root.track / 2;
+        background: Web.surface;
+        clip: true;
+        Rectangle {
+            x: 0;
+            width: root.step * root.stop + root.track;
+            height: 100%;
+            border-radius: root.track / 2;
+            background: Web.accent;
+            animate width { duration: 100ms; easing: ease-in-out; }
+        }
+        for s[k] in root.stops: Rectangle {
+            x: root.track / 2 - root.rem * 0.15 + k * root.step;
+            y: (parent.height - self.height) / 2;
+            width: root.rem * 0.3;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Web.fg;
+            opacity: 0.2;
+        }
+        thumb := Rectangle {
+            x: (root.track - root.rem * 1.2) / 2 + root.step * root.stop;
+            y: (root.track - root.rem * 1.2) / 2;
+            width: root.rem * 1.2;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Web.fg;
+            animate x { duration: 100ms; easing: ease-in-out; }
+        }
+    }
+    // The outline round the thumb, 2px off it, outside the track's clip.
+    if root.focused: Rectangle {
+        x: root.track-x + (root.track - root.rem * 1.2) / 2 + root.step * root.stop - 2px - Web.outline;
+        y: parent.height - root.track + (root.track - root.rem * 1.2) / 2 - 2px - Web.outline;
+        width: root.rem * 1.2 + 4px + Web.outline * 2;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: Web.outline;
+        border-color: Web.fg;
+        animate x { duration: 100ms; easing: ease-in-out; }
+    }
+}
+
+// The spotlight's catalogues (`SpotlightSettings .value`): 3rem, round,
+// on the surface, 1.5rem in, the value and the forward chevron (1rem at
+// 0.6); focused, the outline and no surface.
+component LinkValue inherits Rectangle {
+    in property <length> rem;
+    in property <string> value;
+    in property <bool> focused;
+    width: rem * 15;
+    height: rem * 3;
+    border-radius: self.height / 2;
+    background: focused ? transparent : Web.surface;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
+    Text {
+        x: root.rem * 1.5;
+        width: parent.width - self.x - root.rem * 3;
+        height: 100%;
+        text: root.value;
+        font-family: Web.face;
+        font-size: root.rem;
+        color: Web.fg;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    ReferenceIcon {
+        x: parent.width - root.rem * 2.5;
+        y: (parent.height - self.height) / 2;
+        name: "chevron-forward";
+        size: root.rem;
+        ink: Web.fg;
+        opacity: 0.6;
+    }
+}
+
+// `PreviewCard`: 1rem round on the surface, the backdrop covering it (its
+// top quarter kept), the scrim -- left to right 82 %, 40 % at 45 % and
+// nothing from 75 % of the scrim colour (--background-color-primary,
+// rgb(12, 11, 17)), and bottom up 70 % to nothing at
+// 60 % -- the count's pill top right (1.7rem, 0.75rem at 600 on the
+// overlay), and at its foot the logo (at most 11 by 3rem) over the names
+// (0.95rem, 600; the addon's 500 at 0.8 after a 1px bar) and the pager: a
+// 1.1 by 0.25rem dash a title, the first 2.2rem and solid. Focused, the
+// outline 0.25rem inside it and brighter (`brightness(1.08)`).
+component PreviewCard inherits Rectangle {
+    in property <length> rem;
+    in property <MsPreview> data;
+    in property <bool> focused;
+    border-radius: rem;
+    background: Web.surface;
+    clip: true;
+    if root.data.empty: VerticalLayout {
+        alignment: center;
+        spacing: root.rem * 0.35;
+        padding-left: root.rem * 1.5;
+        padding-right: root.rem * 1.5;
+        Text {
+            text: "Henüz gösterilecek bir şey yok";
+            font-family: Web.face;
+            font-size: root.rem * 0.95;
+            font-weight: 600;
+            color: Web.fg;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: "Bir katalog mevcut olduktan sonra Günün Seçimi görünür.";
+            font-family: Web.face;
+            font-size: root.rem * 0.95;
+            color: Web.fg64;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if !root.data.empty: Rectangle {
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.data.art;
+            image-fit: cover;
+            vertical-alignment: top;
+        }
+        Rectangle {
+            background: @linear-gradient(90deg, #0c0b11d1 0%, #0c0b1166 45%, #0c0b1100 75%);
+        }
+        Rectangle {
+            background: @linear-gradient(0deg, #0c0b11b3 0%, #0c0b1100 60%);
+        }
+        if root.data.loaded: Rectangle {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: root.rem;
+            width: pill.preferred-width + root.rem * 1.4;
+            height: root.rem * 1.7;
+            border-radius: self.height / 2;
+            background: Web.overlay;
+            pill := Text {
+                text: root.data.count > 0 ? root.data.count + " başlık" : "Resim yok";
+                font-family: Web.face;
+                font-size: root.rem * 0.75;
+                font-weight: 600;
+                color: Web.fg;
+            }
+        }
+        if root.data.logo.width > 0: Image {
+            x: root.rem * 1.5;
+            y: parent.height - root.rem * 1.1 - root.rem * 0.95 * 1.26 - root.rem * 0.6 - self.height;
+            width: min(root.rem * 11, root.rem * 3 * root.data.logo.width / max(1, root.data.logo.height));
+            height: min(root.rem * 3, root.rem * 11 * root.data.logo.height / max(1, root.data.logo.width));
+            source: root.data.logo;
+            image-fit: contain;
+            horizontal-alignment: left;
+            vertical-alignment: bottom;
+        }
+        if root.data.logo.width == 0 && root.data.name != "": Text {
+            x: root.rem * 1.5;
+            y: parent.height - root.rem * 1.1 - root.rem * 0.95 * 1.26 - root.rem * 0.6 - self.height;
+            width: root.rem * 11;
+            height: root.rem * 1.1 * 1.2;
+            text: root.data.name;
+            font-family: Web.face;
+            font-size: root.rem * 1.1;
+            font-weight: 600;
+            color: Web.fg;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        HorizontalLayout {
+            x: root.rem * 1.5;
+            y: parent.height - root.rem * 1.1 - self.height;
+            width: parent.width - root.rem * 2.75 - dots.width - root.rem;
+            height: root.rem * 0.95 * 1.26;
+            spacing: root.rem * 0.6;
+            alignment: start;
+            Text {
+                text: root.data.titles;
+                font-family: Web.face;
+                font-size: root.rem * 0.95;
+                font-weight: 600;
+                color: Web.fg;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+            if root.data.addon != "": Rectangle {
+                width: 1px;
+                height: root.rem * 0.95 * 0.9;
+                y: (parent.height - self.height) / 2;
+                background: Web.fg;
+                opacity: 0.4 * 0.8;
+            }
+            if root.data.addon != "": Text {
+                text: root.data.addon;
+                font-family: Web.face;
+                font-size: root.rem * 0.95;
+                font-weight: 500;
+                color: #ffffffb8;
+                vertical-alignment: center;
+                wrap: no-wrap;
+            }
+        }
+        dots := HorizontalLayout {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: parent.height - root.rem * 1.1 - root.rem * 0.95 * 1.26 / 2 - root.rem * 0.125;
+            width: self.preferred-width;
+            height: root.rem * 0.25;
+            spacing: root.rem * 0.3;
+            for d[k] in root.data.count: Rectangle {
+                width: k == 0 ? root.rem * 2.2 : root.rem * 1.1;
+                border-radius: root.rem * 0.25;
+                background: k == 0 ? Web.fg : #ffffff45;
+            }
+        }
+    }
+    if root.focused: Rectangle {
+        x: root.rem * 0.25;
+        y: root.rem * 0.25;
+        width: parent.width - root.rem * 0.5;
+        height: parent.height - root.rem * 0.5;
+        border-radius: root.rem * 0.75;
+        border-width: Web.outline;
+        border-color: Web.fg;
+    }
+}
+
+// A heading or a card of the spotlight's picker (`CatalogGroups`,
+// `CatalogCard`), where `spot_picker::place` put it.
+export struct PkItem {
+    heading: bool,
+    // The heading's.
+    addon: string,
+    count: string,
+    // The card's.
+    x: float,
+    y: float,
+    title: string,
+    meta: string,
+    art: image,
+    logo: image,
+    name: string,
+    default: bool,
+    // Its place among the chosen, from 1; 0 when it is not.
+    check: int,
+    // Which catalogue it is, for a pointer.
+    entry: int,
+    dimmed: bool,
+    focused: bool,
+}
+
+// `CatalogCard`: its 16:9 picture (0.75rem round, on the surface, the
+// backdrop's top quarter kept, a scrim up from the foot -- 75 % to 10 % at
+// 55 % to nothing), "VARSAYILAN" top left (1.5rem, 0.65rem at 700, 0.06em,
+// on the overlay), its place top right (1.6rem, the accent, 0.8rem at
+// 700), the logo (at most 62 % by 2.1rem) or the title's name at its foot,
+// and under it the name (1rem, 600) and how many titles (0.8rem, 500, 46 %).
+// Chosen, 0.2rem of the accent inside its edge; the remote on it, 0.15rem
+// of the foreground; with three chosen, the others at 0.35 (0.55 under).
+component PickCard inherits Rectangle {
+    in property <length> rem;
+    in property <PkItem> item;
+    property <length> art-h: self.width * 9 / 16;
+    Rectangle {
+        y: 0;
+        height: root.art-h;
+        border-radius: root.rem * 0.75;
+        background: Web.surface;
+        clip: true;
+        opacity: root.item.dimmed ? 0.35 : 1;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.item.art;
+            image-fit: cover;
+            vertical-alignment: top;
+        }
+        Rectangle {
+            background: @linear-gradient(0deg, #0c0b11bf 0%, #0c0b111a 55%, #0c0b1100 100%);
+        }
+        if root.item.default: Rectangle {
+            x: root.rem * 0.6;
+            y: root.rem * 0.6;
+            width: tag.preferred-width + root.rem * 1.1;
+            height: root.rem * 1.5;
+            border-radius: self.height / 2;
+            background: Web.overlay;
+            tag := Text {
+                text: "VARSAYILAN";
+                font-family: Web.face;
+                font-size: root.rem * 0.65;
+                font-weight: 700;
+                letter-spacing: root.rem * 0.65 * 0.06;
+                color: Web.fg;
+            }
+        }
+        if root.item.logo.width > 0: Image {
+            x: root.rem * 0.9;
+            y: parent.height - root.rem * 0.8 - self.height;
+            width: min(parent.width * 0.62, root.rem * 2.1 * root.item.logo.width / max(1, root.item.logo.height));
+            height: min(root.rem * 2.1, parent.width * 0.62 * root.item.logo.height / max(1, root.item.logo.width));
+            source: root.item.logo;
+            image-fit: contain;
+        }
+        if root.item.logo.width == 0 && root.item.name != "": Text {
+            x: root.rem * 0.9;
+            y: parent.height - root.rem * 0.8 - self.height;
+            width: parent.width - root.rem * 1.8;
+            text: root.item.name;
+            font-family: Web.face;
+            font-size: root.rem * 0.95;
+            font-weight: 600;
+            color: Web.fg;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        if root.item.check > 0: Rectangle {
+            x: parent.width - root.rem * 0.6 - self.width;
+            y: root.rem * 0.6;
+            width: root.rem * 1.6;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Web.accent;
+            Text {
+                text: root.item.check;
+                font-family: "Plus Jakarta Sans Tnum";
+                font-size: root.rem * 0.8;
+                font-weight: 700;
+                color: Web.fg;
+            }
+        }
+        Rectangle {
+            border-radius: parent.border-radius;
+            border-width: root.item.check > 0 ? root.rem * 0.2 : root.item.focused && !root.item.dimmed ? root.rem * 0.15 : 0px;
+            border-color: root.item.check > 0 ? Web.accent : Web.fg;
+        }
+    }
+    // The remote on a chosen card: the foreground over the accent.
+    if root.item.focused && root.item.check > 0: Rectangle {
+        y: 0;
+        height: root.art-h;
+        border-radius: root.rem * 0.75;
+        border-width: root.rem * 0.15;
+        border-color: Web.fg;
+    }
+    HorizontalLayout {
+        y: root.art-h + root.rem * 0.7;
+        height: root.rem * 19 / 15;
+        padding-left: root.rem * 0.25;
+        padding-right: root.rem * 0.25;
+        spacing: root.rem * 0.75;
+        opacity: root.item.dimmed ? 0.55 : 1;
+        Text {
+            text: root.item.title;
+            font-family: Web.face;
+            font-size: root.rem;
+            font-weight: 600;
+            color: Web.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+            horizontal-stretch: 1;
+        }
+        if root.item.meta != "": Text {
+            text: root.item.meta;
+            font-family: Web.face;
+            font-size: root.rem * 0.8;
+            font-weight: 500;
+            color: Web.fg46;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+}
+
+component Line inherits Rectangle {
+    in property <length> rem;
+    in property <MsRow> entry;
+    in property <bool> first;
+    // The card's last row.
+    in property <bool> last;
+    in property <bool> focused;
+    in property <bool> open;
+    in property <int> pointer-index;
+    in property <MsPreview> preview;
+    property <length> text-h: rem * (entry.hint != "" ? 1.4 + 0.15 + 0.875 * 1.45 : 1.4);
+    // The scale's row stacked (`ms::scale_stacked`): its label over it, the
+    // scale the row's width less its sides, 0.75rem under the label.
+    property <bool> stacked: entry.kind == "scale" && self.width - rem * (2.5 + 1.5 + 19) < rem * 8;
+    property <length> scale-w: stacked ? self.width - rem * 2.5 : rem * 19;
+    // What the control takes on the right, 1.5rem from the label (nothing
+    // beside the label where the row is stacked).
+    property <length> control-w: entry.kind == "toggle" ? rem * 3.2
+        : entry.kind == "scale" ? (stacked ? 0px : rem * 19)
+        : entry.kind == "keys" ? keys.preferred-width
+        : entry.kind == "info" ? (entry.value == "" ? 0px : min(rem * 15, value.preferred-width))
+        : rem * 15;
+    // `.row.keys` sets its keys 0.6rem from the top and 0.9rem from the
+    // bottom; every other row centres its parts.
+    property <length> mid: entry.kind == "keys" ? rem * (0.6 + 1.25) : self.height / 2;
+
+    if root.entry.rule: Rectangle {
+        x: root.rem * 1.25;
+        y: 0;
+        width: parent.width - root.rem * 2.5;
+        height: 1px;
+        background: Web.surface;
+    }
+    // `.off` and a row that cannot be changed: 0.4.
+    Rectangle {
+        opacity: root.entry.enabled ? 1 : 0.4;
+        Text {
+            x: root.rem * 1.25;
+            y: root.stacked ? root.rem * 0.75 : root.mid - root.text-h / 2;
+            // `.label`: what the control leaves (`flex: 1; min-width: 0`).
+            width: max(0px, parent.width - self.x - root.rem * 1.25 - (root.control-w > 0 ? root.control-w + root.rem * 1.5 : 0px));
+            height: root.rem * 1.4;
+            text: root.entry.label;
+            font-family: Web.face;
+            font-size: root.rem;
+            color: Web.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        if root.entry.hint != "": Text {
+            x: root.rem * 1.25;
+            y: (parent.height - root.text-h) / 2 + root.rem * (1.4 + 0.15);
+            // `.label`: what the control leaves (`flex: 1; min-width: 0`).
+            width: max(0px, parent.width - self.x - root.rem * 1.25 - (root.control-w > 0 ? root.control-w + root.rem * 1.5 : 0px));
+            height: root.rem * 0.875 * 1.45;
+            text: root.entry.hint;
+            font-family: Web.face;
+            font-size: root.rem * 0.875;
+            color: Web.fg;
+            opacity: 0.6;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        if root.entry.kind == "choice": Select {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: (parent.height - self.height) / 2;
+            rem: root.rem;
+            value: root.entry.value;
+            open: root.open;
+            focused: root.focused;
+        }
+        if root.entry.kind == "swatch": Swatch {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: (parent.height - self.height) / 2;
+            rem: root.rem;
+            fill: root.entry.swatch;
+            focused: root.focused;
+        }
+        if root.entry.kind == "toggle": Toggle {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: (parent.height - self.height) / 2;
+            rem: root.rem;
+            on: root.entry.on;
+            focused: root.focused;
+        }
+        // `Combos`: each combination's keys with "+" (2.5rem) between
+        // them, and "veya" (3.5rem, 0.6) between combinations.
+        keys := HorizontalLayout {
+            x: parent.width - root.rem * 1.25 - self.preferred-width;
+            y: root.mid - root.rem * 1.25;
+            width: self.preferred-width;
+            height: root.rem * 2.5;
+            visible: root.entry.kind == "keys";
+            for mark in root.entry.keys: Rectangle {
+                width: mark.kind == 0 ? key.width : mark.kind == 1 ? root.rem * 2.5 : root.rem * 3.5;
+                key := Key {
+                    x: 0;
+                    y: 0;
+                    rem: root.rem;
+                    text: mark.text;
+                    visible: mark.kind == 0;
+                }
+                if mark.kind != 0: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: mark.kind == 1 ? "+" : "veya";
+                    font-family: Web.face;
+                    font-size: root.rem;
+                    color: Web.fg;
+                    opacity: mark.kind == 1 ? 1 : 0.6;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+            }
+        }
+        // Help's `.value`: 0.95rem, at most 15rem, 0.6, figures of one
+        // width.
+        value := Text {
+            x: parent.width - root.rem * 1.25 - self.width;
+            width: min(root.rem * 15, self.preferred-width);
+            height: parent.height;
+            visible: root.entry.kind == "info" && root.entry.value != "";
+            text: root.entry.value;
+            font-family: Web.face;
+            font-size: root.rem * 0.95;
+            color: Web.fg;
+            opacity: 0.6;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        scale := Rectangle {
+            visible: false;
+            x: parent.width - root.rem * 1.25 - root.scale-w;
+            y: root.stacked ? root.rem * (0.75 + 1.4 + 0.75) : (parent.height - root.rem * (1 + 0.5 + 1.7)) / 2;
+            width: root.scale-w;
+            height: root.rem * (1 + 0.5 + 1.7);
+        }
+        if root.entry.kind == "scale": Scale {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: root.stacked ? root.rem * (0.75 + 1.4 + 0.75) : (parent.height - self.height) / 2;
+            width: root.scale-w;
+            rem: root.rem;
+            stops: root.entry.keys;
+            stop: root.entry.stop;
+            focused: root.focused;
+        }
+        if root.entry.kind == "link": LinkValue {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: (parent.height - self.height) / 2;
+            rem: root.rem;
+            value: root.entry.value;
+            focused: root.focused;
+        }
+        if root.entry.kind == "preview": PreviewCard {
+            x: root.rem * 1.25;
+            y: 0;
+            width: parent.width - root.rem * 2.5;
+            height: parent.height - root.rem * 0.75;
+            rem: root.rem;
+            data: root.preview;
+            focused: root.focused;
+        }
+        if root.entry.kind == "action": RowButton {
+            x: parent.width - root.rem * 1.25 - self.width;
+            y: (parent.height - self.height) / 2;
+            rem: root.rem;
+            label: root.entry.label;
+            focused: root.focused;
+        }
+    }
+    // A row with nothing to change is the focus itself (`.row:focus`):
+    // the outline, 2px, drawn inside it, round where the card is (the
+    // corners `.row.hit` takes at a card's ends).
+    if root.focused && (root.entry.kind == "keys" || root.entry.kind == "info"): Rectangle {
+        border-width: Web.outline;
+        border-color: Web.fg;
+        border-top-left-radius: root.first ? root.rem * 1.25 : 0px;
+        border-top-right-radius: root.first ? root.rem * 1.25 : 0px;
+        border-bottom-left-radius: root.last ? root.rem * 1.25 : 0px;
+        border-bottom-right-radius: root.last ? root.rem * 1.25 : 0px;
+    }
+    PointerTarget {
+        zone: root.entry.enabled ? "ms-controls" : "";
+        index: root.pointer-index;
+    }
+    // A scale's stops, over the row: a click takes the stop under it, each
+    // the scale's width over their number (`getPointerIndex`).
+    if root.entry.kind == "scale" && root.entry.enabled: Rectangle {
+        x: scale.x;
+        y: scale.y;
+        width: scale.width;
+        height: scale.height;
+        for s[k] in root.entry.keys: PointerTarget {
+            x: k * parent.width / max(1, root.entry.keys.length);
+            y: 0;
+            width: parent.width / max(1, root.entry.keys.length);
+            height: parent.height;
+            zone: "ms-stops";
+            index: root.pointer-index * 10 + k;
+            // The reference's scale lights nothing under the arrow.
+            veil: false;
+        }
+    }
+}
+
 export component MediaSettings inherits Rectangle {
-    // 0 the path, 1 a category's controls, 2 the places.
+    // 0 the menu, 1 a page's controls, 2 the places.
     in property <int> zone;
     in property <int> place;
     in property <[string]> places;
     in property <[MsCategory]> categories;
     in property <int> category;
-    // "player", "video", "audio", "subtitles" or "account".
-    in property <string> surface;
     in property <string> title;
-    in property <string> blurb;
+    in property <string> scope;
     in property <[MsRow]> rows;
+    // The page's height, in rem.
+    in property <float> page-h;
     in property <int> focus-row;
-    // The player's flow, or what the account brings.
-    in property <[MsNode]> flow;
-    in property <MsNode> film;
-    in property <MsNode> screen;
-    in property <[MsRate]> rates;
-    in property <MsNode> stream;
-    in property <[MsRoute]> routes;
-    in property <MsNode> device;
-    in property <string> note;
-    in property <int> addons;
-    // A control's options, open over it: the ones in view, the one the
-    // remote is on and the one in force (both counted from the first in
-    // view; -1 when it is not), and whether more are above or below.
+    // The page has the subtitle preview over its first card.
+    in property <bool> preview;
+    // The spotlight's preview card, on the interface page.
+    in property <MsPreview> spotlight;
+    // The spotlight's catalogue picker, open over the page: whether
+    // "Varsayılanı kullan" can be pressed, what the remote is on ("reset",
+    // "close", "search", "remove" or "card", and which), the search and
+    // whether it is being typed into, the tray's chosen ones and its status
+    // (`nudge`: said louder), the headings and cards, the body's height and
+    // the top and foot of what the remote is on in it (rem; -1 for none).
+    in property <bool> pk-open;
+    in property <bool> pk-reset;
+    in property <string> pk-at;
+    in property <int> pk-at-index;
+    in property <string> pk-query;
+    in property <bool> pk-editing;
+    in property <[string]> pk-tray;
+    in property <string> pk-status;
+    in property <bool> pk-nudge;
+    in property <[PkItem]> pk-items;
+    in property <float> pk-body-h;
+    in property <float> pk-focus-y: -1;
+    // A control's options, open under it (or over it, where there is no
+    // room under): the ones in view, the one the remote is on and the one
+    // in force (both counted from the first in view; -1 when it is not).
     in property <bool> picker-open;
-    in property <string> picker-title;
     in property <[string]> picker-options;
     in property <int> picker-focus;
     in property <int> picker-selected: -1;
-    in property <bool> picker-above;
-    in property <bool> picker-below;
+    // The whole list's length, for its scrollbar, and the first in view.
+    in property <int> picker-total;
+    in property <int> picker-first;
+    // "İçerik", laid out by the application instead of rows.
+    in property <CtPage> ct;
+    in property <[CtItem]> ct-items;
 
-    property <length> unit: root.width / 128;
-    property <length> x0: root.width * 0.0547;
-    property <length> top: root.height * 0.17;
-    property <length> path-w: root.width * 0.235;
-    property <length> x1: x0 + path-w + root.width * 0.032;
-    property <length> surface-w: root.width - x1 - root.width * 0.035;
-    property <length> body-y: top + root.height * 0.105;
-    property <length> body-h: root.height * 0.945 - body-y;
-    property <length> gap: root.width * 0.022;
-    // The controls' column, and the column beside it.
-    property <length> left-w: surface-w * (surface == "subtitles" ? 0.56 : 0.6);
-    property <length> right-x: x1 + left-w + gap;
-    property <length> right-w: surface-w - left-w - gap;
+    property <length> rem: Metrics.rem;
+    // `--horizontal-nav-bar-size` 5.5rem and `--vertical-nav-bar-size` 6rem.
+    property <length> top: rem * 5.5;
+    // `.menu`: 19rem, padded 1rem 1rem 2rem 1.5rem.
+    property <length> menu-x: rem * 7.5;
+    property <length> menu-w: rem * 16.5;
+    // `.pane`: the width the menu leaves (`flex: 1`), padded 1rem 3rem 5rem;
+    // `.page-container` all of it up to 46rem (`ms::page_width`).
+    property <length> page-x: rem * 28;
+    property <length> page-w: clamp(root.width - page-x - rem * 3, 1px, rem * 46);
+    property <length> pane-y: top + rem;
+    property <length> view-h: root.height - pane-y;
 
-    property <length> row-h: root.height * 0.062;
-    property <length> row-step: row-h + root.height * 0.0075;
-    property <length> head-h: root.height * 0.038;
-    property <int> heads: rows.length > 0 ? rows[rows.length - 1].heads : 0;
-    property <length> rows-h: rows.length * row-step + heads * head-h;
-    // The account's card comes before its controls.
-    property <length> card-h: surface == "account" ? root.height * 0.2 : 0px;
-    property <length> rows-y: body-y + (card-h > 0 ? card-h + root.height * 0.025 : 0px);
-    property <length> rows-view: body-y + body-h - rows-y;
-    property <length> focus-bottom: focus-row < rows.length ? focus-row * row-step + rows[focus-row].heads * head-h + row-h : 0px;
-    // The remote's focus scrolls the controls while it is on them; a
-    // pointer's hand and wheel move them on their own.
+    property <MsRow> focused-row: focus-row >= 0 && focus-row < rows.length ? rows[focus-row] : rows[0];
+    property <length> focus-bottom: ct.on ? rem * ct.focus-bottom : rows.length > 0 ? rem * (focused-row.y + focused-row.h) : 0px;
     pan := PanState {
         surface: "ms-controls";
-        remote: zone == 1 ? clamp(focus-bottom - rows-view, 0px, self.limit) : 0px;
-        limit: max(0px, rows-h - rows-view);
+        remote: zone == 1 ? clamp(focus-bottom - view-h + rem, 0px, self.limit) : 0px;
+        limit: max(0px, rem * (ct.on ? ct.page-h : page-h) - view-h);
         remote-duration: Theme.glide;
     }
     property <length> scroll: pan.value;
 
-    property <length> node-h: root.height * 0.104;
-    property <length> node-gap: root.height * 0.03;
-    property <length> port: root.height * 0.052;
-
     property <[CaptionLine]> sample: [
-        { runs: [{ text: "Altyazı filmde tam olarak böyle görünür.", italic: false, bold: false }] },
-        { runs: [
-            { text: "Bu satır ", italic: false, bold: false },
-            { text: "italik", italic: true, bold: false },
-            { text: " bir sözle biter.", italic: false, bold: false },
-        ] },
+        // SETTINGS_SUBTITLES_PREVIEW_TEXT
+        { runs: [{ text: "Bir dakika sonra orada olacağım.", italic: false, bold: false }] },
     ];
+
+    // `.animation-fade-in` on `.settings-content` when the route mounts:
+    // 350ms ease-in-out over keyframes at 40 % (still hidden, 4px down),
+    // 70 % (0.6, 2px) and 100 %. Each stretch between two keyframes eases
+    // on its own, as CSS times them: two properties, one per stretch.
+    property <bool> mounted;
+    property <float> rise-a: 0;
+    property <float> rise-b: 0;
+    states [
+        shown when root.mounted: {
+            rise-a: 0.6;
+            rise-b: 0.4;
+            in {
+                animate rise-a { delay: 140ms; duration: 105ms; easing: ease-in-out; }
+                animate rise-b { delay: 245ms; duration: 105ms; easing: ease-in-out; }
+            }
+        }
+    ]
+    Timer {
+        interval: 1ms;
+        running: !root.mounted;
+        triggered => { root.mounted = true; }
+    }
 
     background: Theme.catalog-bg;
     clip: true;
 
-    // ------------------------------------------------------------ the heading
-    Text {
-        x: root.x0;
-        y: root.height * 0.05;
-        text: "FİLMLER VE DİZİLER";
-        font-size: Metrics.t-meta;
-        font-weight: 600;
-        letter-spacing: Metrics.t-meta * 0.12;
-        color: Look.violet;
-    }
-    Text {
-        x: root.x0;
-        y: root.height * 0.05 + Metrics.t-meta * 1.6;
-        text: "Ayarlar";
-        font-size: Metrics.t-page;
-        font-weight: 750;
-        color: Theme.text;
-    }
+    content := Rectangle {
+        opacity: root.rise-a + root.rise-b;
+        y: 4px - 2px * root.rise-a / 0.6 - 2px * root.rise-b / 0.4;
 
-    // --------------------------------------------------------------- the path
-    //
-    // One line through every port, as a film goes through every stop.
-    Rectangle {
-        x: root.x0 + root.port / 2 - self.width / 2;
-        y: root.top + root.node-h / 2;
-        width: max(2px, root.unit * 0.14);
-        height: (root.categories.length - 1) * (root.node-h + root.node-gap);
-        background: Look.rail;
-    }
-    for item[i] in root.categories: Stop {
-        x: root.x0;
-        y: root.top + i * (root.node-h + root.node-gap);
-        width: root.path-w;
-        height: root.node-h;
-        port: root.port;
-        item: item;
-        focused: root.zone == 0 && i == root.category;
-        current: root.zone != 0 && i == root.category;
-        pointer-zone: "ms-categories";
-        pointer-index: i;
-    }
+        // ------------------------------------------------------------ the menu
+        for item[i] in root.categories: Rectangle {
+            // The account row (3.5rem), then each group, 1.5rem under what
+            // is above it: its label (2rem) and its item 0.15rem under it.
+            x: root.menu-x;
+            width: root.menu-w;
+            y: root.pane-y + (i == 0 ? 0px : root.rem * (item.top - (item.group != "" ? 2.15 : 0)));
+            height: i == 0 ? root.rem * 3.5 : root.rem * ((item.group != "" ? 2.15 : 0) + 3.1);
 
-    // ------------------------------------------------------- the stop's page
-    Text {
-        x: root.x1;
-        y: root.top;
-        width: root.surface-w;
-        text: root.title;
-        font-size: Metrics.t-section;
-        font-weight: 700;
-        color: Theme.text;
-        wrap: no-wrap;
-    }
-    Text {
-        x: root.x1;
-        y: root.top + Metrics.t-section * 1.45;
-        width: root.surface-w;
-        text: root.blurb;
-        font-size: Metrics.t-secondary;
-        color: Look.soft;
-        overflow: elide;
-        wrap: no-wrap;
-    }
-
-    // The account, before its controls.
-    if root.surface == "account": Rectangle {
-        x: root.x1;
-        y: root.body-y;
-        width: root.left-w;
-        height: root.card-h;
-        border-radius: root.unit * 0.8;
-        background: Look.card;
-        border-width: 1px;
-        border-color: Look.card-line;
-
-        HorizontalLayout {
-            padding: parent.height * 0.16;
-            spacing: parent.height * 0.14;
-            alignment: start;
-            Rectangle {
-                width: self.height;
-                border-radius: self.height / 2;
-                background: AccountChip.signed ? Theme.film : #ffffff24;
-                clip: true;
-                if AccountChip.avatar.width > 0: Image {
-                    width: 100%;
-                    height: 100%;
-                    source: AccountChip.avatar;
-                    image-fit: cover;
-                }
-                if AccountChip.avatar.width == 0: Icon {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    name: "user";
-                    size: parent.height * 0.5;
-                    ink: #ffffff;
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                spacing: root.unit * 0.3;
-                Text {
-                    text: AccountChip.signed ? "Stremio hesabı" : "Oturum açılmadı";
-                    font-size: Metrics.t-meta;
-                    color: Look.violet;
-                }
-                Text {
-                    text: AccountChip.signed ? AccountChip.email : "İsimsiz kullanıcı";
-                    font-size: Metrics.t-primary;
-                    font-weight: 650;
-                    color: Theme.text;
-                    overflow: elide;
-                    wrap: no-wrap;
-                }
-                if AccountChip.signed: Text {
-                    text: root.addons + " eklenti";
-                    font-size: Metrics.t-meta;
-                    color: Look.soft;
-                }
-            }
-        }
-    }
-
-    // The controls, in their groups, scrolled only when they do not fit.
-    Rectangle {
-        x: root.x1;
-        y: root.rows-y;
-        width: root.left-w;
-        height: min(root.rows-view, root.rows-h + 2px);
-        clip: true;
-
-        PointerPanArea { surface: "ms-controls"; }
-
-        Rectangle {
-            y: -root.scroll;
-            width: 100%;
-            height: root.rows-h;
-            animate y { duration: pan.duration; easing: Theme.ease; }
-
-            for item[i] in root.rows: Rectangle {
-                y: i * root.row-step + item.heads * root.head-h - (item.group != "" ? root.head-h : 0px);
+            if i == 0: AccountRow {
                 width: 100%;
-                height: root.row-h + (item.group != "" ? root.head-h : 0px);
-
-                if item.group != "": Text {
-                    x: 0;
-                    y: 0;
-                    width: 100%;
-                    height: root.head-h;
-                    text: item.group;
-                    font-size: Metrics.t-meta;
-                    font-weight: 600;
-                    color: Look.violet;
-                    vertical-alignment: center;
-                }
-                Control {
-                    y: item.group != "" ? root.head-h : 0px;
-                    width: 100%;
-                    height: root.row-h;
-                    line: item;
-                    focused: root.zone == 1 && i == root.focus-row;
-                    pointer-zone: item.enabled ? "ms-controls" : "";
-                    pointer-index: i;
-                }
+                rem: root.rem;
+                selected: root.category == 0;
+                focused: root.zone == 0 && root.category == 0;
             }
-        }
-    }
-
-    // ---------------------------------------------------- beside the controls
-
-    // The player: what a chosen source will do. The account: what it brings.
-    if root.surface == "player" || root.surface == "account": VerticalLayout {
-        x: root.right-x;
-        y: root.body-y;
-        width: root.right-w;
-        height: self.preferred-height;
-        for node[i] in root.flow: VerticalLayout {
-            if i > 0: Down {
-                unit: root.unit;
-            }
-            NodeCard {
-                node: node;
-                unit: root.unit;
-            }
-        }
-    }
-
-    // The picture: what is playing now, the player, the screen -- and below
-    // the toggle, every common frame rate against this display's modes.
-    if root.surface == "video": VerticalLayout {
-        x: root.right-x;
-        y: root.body-y;
-        width: root.right-w;
-        height: self.preferred-height;
-        NodeCard {
-            node: root.film;
-            unit: root.unit;
-        }
-        Down {
-            unit: root.unit;
-            label: "MediaBox Player";
-        }
-        NodeCard {
-            node: root.screen;
-            unit: root.unit;
-        }
-    }
-    if root.surface == "video": VerticalLayout {
-        x: root.x1;
-        y: root.rows-y + root.rows-h + root.height * 0.03;
-        width: root.left-w;
-        height: self.preferred-height;
-        spacing: root.height * 0.006;
-        if root.rates.length > 0: Text {
-            text: "Bu ekranda kare hızları";
-            font-size: Metrics.t-meta;
-            font-weight: 600;
-            color: Look.violet;
-            height: root.head-h;
-            vertical-alignment: center;
-        }
-        for rate in root.rates: HorizontalLayout {
-            height: root.height * 0.04;
-            spacing: root.unit * 0.8;
-            Text {
-                width: root.left-w * 0.24;
-                text: rate.film;
-                font-size: Metrics.t-secondary;
+            if i > 0 && item.group != "": Text {
+                x: root.rem * 1.25;
+                y: 0;
+                width: parent.width - root.rem * 2.5;
+                height: root.rem * 2;
+                text: item.group;
+                font-family: Web.face;
+                font-size: root.rem * 0.8125;
                 font-weight: 600;
-                color: Theme.text;
+                letter-spacing: root.rem * 0.8125 * 0.06;
+                color: Web.fg;
+                opacity: 0.6;
                 vertical-alignment: center;
                 wrap: no-wrap;
             }
-            Text {
-                horizontal-stretch: 1;
-                text: rate.mode;
-                font-size: Metrics.t-meta;
-                color: Look.soft;
-                vertical-alignment: center;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-            VerticalLayout {
-                alignment: center;
-                Fit {
-                    text: rate.fit;
-                    tone: rate.tone;
-                    unit: root.unit;
-                }
+            if i > 0: MenuItem {
+                y: item.group != "" ? root.rem * 2.15 : 0px;
+                width: 100%;
+                rem: root.rem;
+                icon: item.icon;
+                label: item.label;
+                selected: root.category == i;
+                focused: root.zone == 0 && root.category == i;
+                pointer-index: i;
             }
         }
-        if root.note != "": Text {
-            text: root.note;
-            font-size: Metrics.t-meta;
-            color: Look.dim;
-            wrap: word-wrap;
-        }
-    }
 
-    // The sound: what leaves the player, what becomes of each format, and
-    // the receiver at the end.
-    if root.surface == "audio": VerticalLayout {
-        x: root.right-x;
-        y: root.body-y;
-        width: root.right-w;
-        height: self.preferred-height;
-        NodeCard {
-            node: root.stream;
-            unit: root.unit;
-        }
-        Down {
-            unit: root.unit;
-        }
+        // ------------------------------------------------------------ the pane
         Rectangle {
-            border-radius: root.unit * 0.7;
-            background: Look.card;
-            border-width: 1px;
-            border-color: Look.card-line;
-            height: routes-list.preferred-height;
-            routes-list := VerticalLayout {
-                padding: root.unit * 0.8;
-                spacing: root.unit * 0.25;
-                for route in root.routes: HorizontalLayout {
-                    spacing: root.unit * 0.8;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: route.codec;
-                        font-size: Metrics.t-meta;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        wrap: no-wrap;
-                    }
-                    Fit {
-                        text: route.route;
-                        tone: route.tone;
-                        unit: root.unit;
-                    }
-                }
-            }
-        }
-        Down {
-            unit: root.unit;
-        }
-        NodeCard {
-            node: root.device;
-            unit: root.unit;
-        }
-        if root.note != "": Text {
-            text: root.note;
-            font-size: Metrics.t-meta;
-            color: Look.dim;
-            wrap: word-wrap;
-        }
-    }
-
-    // The subtitle: itself, drawn by the film's own renderer over a frame
-    // the shape of the panel, at the panel's proportions.
-    if root.surface == "subtitles": VerticalLayout {
-        x: root.right-x;
-        y: root.body-y;
-        width: root.right-w;
-        height: self.preferred-height;
-        spacing: root.unit * 0.6;
-        Rectangle {
-            height: root.right-w * root.height / root.width;
-            border-radius: root.unit * 0.6;
+            x: root.page-x;
+            y: root.pane-y;
+            width: root.width - self.x;
+            height: root.view-h;
             clip: true;
-            background: @linear-gradient(165deg, #3a4f6e 0%, #26344c 38%, #141a26 70%, #07080c 100%);
-            border-width: 1px;
-            border-color: Look.card-line;
-            // A horizon and a shape on it, so the outline and the band have
-            // something to stand out against, light and dark.
+
+            PointerPanArea { surface: "ms-controls"; }
+
             Rectangle {
                 x: 0;
-                y: parent.height * 0.52;
-                width: 100%;
-                height: parent.height * 0.48;
-                background: @linear-gradient(180deg, #d9a35a 0%, #6b4a2f 30%, #1b140f 100%);
-            }
-            Rectangle {
-                x: parent.width * 0.62;
-                y: parent.height * 0.3;
-                width: parent.width * 0.12;
-                height: self.width;
-                border-radius: self.width / 2;
-                background: #ffe7b8;
-            }
-            CaptionBlock {
-                x: parent.width * 0.05;
-                width: parent.width * 0.9;
-                height: self.preferred-height;
-                y: parent.height * (1 - CaptionStyle.lift) - self.height;
-                frame-w: parent.width;
-                frame-h: parent.height;
-                lines: root.sample;
+                y: -root.scroll;
+                width: root.page-w;
+                height: root.rem * (root.ct.on ? root.ct.page-h : root.page-h);
+                animate y { duration: pan.duration; easing: Theme.ease; }
+
+                if root.ct.on: ContentPage {
+                    width: 100%;
+                    height: 100%;
+                    rem: root.rem;
+                    page: root.ct;
+                    items: root.ct-items;
+                }
+
+                // `.head`: the title (1.8rem, 500, at 1.3) and the scope
+                // line (0.95rem at 1.4, 0.6) 0.35rem under it.
+                Text {
+                    y: 0;
+                    width: 100%;
+                    height: root.rem * 1.8 * 1.3;
+                    text: root.title;
+                    font-family: Web.face;
+                    font-size: root.rem * 1.8;
+                    font-weight: 500;
+                    color: Web.fg;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                if root.scope != "": Text {
+                    y: root.rem * (1.8 * 1.3 + 0.35);
+                    width: 100%;
+                    height: root.rem * 0.95 * 1.4;
+                    text: root.scope;
+                    font-family: Web.face;
+                    font-size: root.rem * 0.95;
+                    color: Web.fg;
+                    opacity: 0.6;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+
+                // Each card, under its heading (1.05rem, 600, centred in
+                // 2rem, 0.65rem over the card): the surface, 1.25rem round.
+                for row[i] in root.rows: Rectangle {
+                    property <bool> preview: root.preview && i == 0;
+                    property <length> card-y: root.rem * row.y - (preview ? root.page-w * 9 / 16 : 0px);
+                    if row.group != "": Text {
+                        y: parent.card-y - root.rem * 2.65;
+                        width: 100%;
+                        height: root.rem * 2;
+                        text: row.group;
+                        font-family: Web.face;
+                        font-size: root.rem * 1.05;
+                        font-weight: 600;
+                        color: Web.fg;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+                    if row.group != "" || i == 0: Rectangle {
+                        y: parent.card-y;
+                        width: 100%;
+                        height: root.rem * row.card;
+                        border-radius: root.rem * 1.25;
+                        background: Web.surface;
+                        clip: preview;
+                        // `.subtitles-preview`: 16:9 of the card, its picture
+                        // covering it, and the subtitle as the film draws it
+                        // -- at the panel's own size, as the reference's is at
+                        // the viewport's -- with its foot `bottom` up.
+                        if preview: Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            height: root.page-w * 9 / 16;
+                            background: #000000;
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: @image-url("images/subtitles-preview.jpg");
+                                image-fit: cover;
+                            }
+                            CaptionBlock {
+                                x: 0;
+                                width: parent.width;
+                                height: self.preferred-height;
+                                y: parent.height * (1 - CaptionStyle.lift) - self.height;
+                                frame-w: root.width;
+                                frame-h: root.height;
+                                lines: root.sample;
+                            }
+                        }
+                    }
+                }
+
+                // The account: `.identity`, 1.25rem round a 5rem picture,
+                // the name (1.15rem, 600) and its button; a guest's says
+                // what signing in is for (SETTINGS_ACCOUNT_GUEST_HINT).
+                if root.category == 0 && root.rows.length > 0: Rectangle {
+                    y: root.rem * root.rows[0].y;
+                    width: 100%;
+                    height: root.rem * root.rows[0].h;
+                    Avatar {
+                        x: root.rem * 1.25;
+                        y: root.rem * 1.25;
+                        width: root.rem * 5;
+                        height: self.width;
+                        rem: root.rem;
+                    }
+                    VerticalLayout {
+                        x: root.rem * 7.5;
+                        width: parent.width - self.x - root.rem * 1.25 - button.width - root.rem * 1.25;
+                        alignment: center;
+                        spacing: root.rem * 0.35;
+                        Text {
+                            height: root.rem * 1.15 * 1.3;
+                            text: AccountChip.signed ? AccountChip.email : "Misafir";
+                            font-family: Web.face;
+                            font-size: root.rem * 1.15;
+                            font-weight: 600;
+                            color: Web.fg;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        if !AccountChip.signed: Text {
+                            text: "Kitaplığınızı ve eklentilerinizi eşitlemek için oturum açın.";
+                            font-family: Web.face;
+                            font-size: root.rem * 0.9;
+                            color: Web.fg;
+                            opacity: 0.6;
+                            wrap: word-wrap;
+                        }
+                    }
+                    button := RowButton {
+                        x: parent.width - root.rem * 1.25 - self.width;
+                        y: (parent.height - self.height) / 2;
+                        rem: root.rem;
+                        icon: AccountChip.signed ? "signout" : "signin";
+                        label: root.rows[0].label;
+                        focused: root.zone == 1;
+                    }
+                    PointerTarget {
+                        x: button.x;
+                        y: button.y;
+                        width: button.width;
+                        height: button.height;
+                        zone: "ms-controls";
+                        index: 0;
+                    }
+                }
+
+                if root.category != 0: Rectangle {
+                    for row[i] in root.rows: Line {
+                        y: root.rem * row.y;
+                        width: root.page-w;
+                        height: root.rem * row.h;
+                        rem: root.rem;
+                        entry: row;
+                        first: row.group != "" || i == 0;
+                        last: i == root.rows.length - 1 || root.rows[min(i + 1, root.rows.length - 1)].group != "";
+                        focused: root.zone == 1 && i == root.focus-row && !root.picker-open;
+                        open: root.picker-open && i == root.focus-row;
+                        pointer-index: i;
+                        preview: root.spotlight;
+                    }
+                }
             }
         }
-        Text {
-            text: "Canlı önizleme · filmde altyazıyı çizen bileşenin aynısı";
-            font-size: Metrics.t-meta;
-            color: Look.dim;
-            wrap: word-wrap;
+
+        // `::-webkit-scrollbar-thumb` of the pane: 6px of the surface,
+        // round, at the panel's edge.
+        if root.rem * root.page-h > root.view-h: Rectangle {
+            x: root.width - 8px;
+            y: root.pane-y + root.view-h * root.scroll / (root.rem * root.page-h);
+            width: 6px;
+            height: root.view-h * root.view-h / (root.rem * root.page-h);
+            border-radius: 3px;
+            background: Web.surface;
         }
     }
 
     // ------------------------------------------------------ a control's options
     //
-    // Over the control it belongs to, at its right where its value is, kept
-    // on the panel when the control is low. The option in force carries a
-    // tick; the remote's is white.
-    // While a list is open over a control, nothing else is pointed at; a
-    // click off it is Back, which closes it unchanged.
+    // `.dropdown` of the select (a `.portal-menu`): as wide as it, under it,
+    // or over it where the panel has no room; --modal-background-color,
+    // 0.75rem round, the outer glow; options 3rem high, 1rem in, the one in
+    // force with the action colour's 0.5rem dot, the remote's on the
+    // surface; seven in view (21rem) and a scrollbar past them. While it is
+    // open nothing else is pointed at; a click off it is Back.
     if root.picker-open: PointerShield {
         width: root.width;
         height: root.height;
     }
     if root.picker-open: Rectangle {
-        property <length> opt-h: root.row-h * 0.82;
-        property <length> pad: root.row-h * 0.22;
-        property <length> head: root.head-h;
-        property <length> arrow: root.row-h * 0.32;
-        property <length> want-y: root.rows-y - root.scroll + root.focus-row * root.row-step
-            + (root.focus-row < root.rows.length ? root.rows[root.focus-row].heads : 0) * root.head-h;
-        width: root.left-w * 0.62;
-        height: pad * 2 + head + arrow * 2 + root.picker-options.length * opt-h;
-        x: root.x1 + root.left-w - self.width;
-        y: max(root.body-y, min(want-y, root.height * 0.97 - self.height));
-        border-radius: root.unit * 0.7;
-        background: #1b1830;
+        property <length> anchor-y: root.pane-y - root.scroll + root.rem * root.focused-row.y
+            + (root.rem * root.focused-row.h - root.rem * 3) / 2 + content.y;
+        property <length> opt-h: root.rem * 3;
+        x: root.page-x + root.page-w - root.rem * 1.25 - self.width;
+        width: root.rem * 15;
+        height: root.picker-options.length * opt-h;
+        y: anchor-y + root.rem * 3 + self.height <= root.height ? anchor-y + root.rem * 3 : anchor-y - self.height;
+        border-radius: root.rem * 0.75;
+        background: #0f0d20;
+        drop-shadow-blur: 15px;
+        drop-shadow-color: #7b5bf55e;
+        clip: true;
         PointerSwallow { }
         // A window of the options Rust keeps: the hand moves it a row at
         // a time (`PointerHub.step`).
@@ -834,68 +1363,31 @@ export component MediaSettings inherits Rectangle {
             pitch: parent.opt-h;
         }
         PointerPanArea { surface: "ms-options"; }
-        border-width: max(1px, root.unit * 0.08);
-        border-color: #7b5bf580;
-        drop-shadow-blur: root.unit * 1.2;
-        drop-shadow-color: #000000a0;
 
-        Text {
-            x: parent.pad;
-            y: parent.pad;
-            width: parent.width - parent.pad * 2;
-            height: parent.head;
-            text: root.picker-title;
-            font-size: Metrics.t-meta;
-            font-weight: 600;
-            color: Look.violet;
-            vertical-alignment: center;
-            overflow: elide;
-            wrap: no-wrap;
-        }
-        if root.picker-above: Path {
-            x: (parent.width - self.width) / 2;
-            y: parent.pad + parent.head + (parent.arrow - self.height) / 2;
-            width: parent.arrow * 0.9;
-            height: parent.arrow * 0.5;
-            viewbox-width: 10;
-            viewbox-height: 6;
-            commands: "M1 5L5 1L9 5";
-            fill: transparent;
-            stroke: Look.soft;
-            stroke-width: max(1.5px, root.unit * 0.12);
-        }
         for option[k] in root.picker-options: Rectangle {
-            property <bool> focused: k == root.picker-focus;
-            property <bool> current: k == root.picker-selected;
-            x: parent.pad;
-            y: parent.pad + parent.head + parent.arrow + k * parent.opt-h;
-            width: parent.width - parent.pad * 2;
+            y: k * parent.opt-h;
+            width: 100%;
             height: parent.opt-h;
-            border-radius: self.height * 0.18;
-            background: focused ? #ffffff : transparent;
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
-            HorizontalLayout {
-                padding-left: parent.height * 0.3;
-                padding-right: parent.height * 0.3;
-                spacing: parent.height * 0.25;
-                Text {
-                    horizontal-stretch: 1;
-                    text: option;
-                    font-size: Metrics.t-secondary;
-                    font-weight: current ? 700 : 500;
-                    color: focused ? Look.ink : current ? Theme.text : Look.soft;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    wrap: no-wrap;
-                }
-                if current: VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        name: "check";
-                        size: root.row-h * 0.36;
-                        ink: focused ? Theme.film : Look.violet;
-                    }
-                }
+            background: k == root.picker-focus ? Web.surface : transparent;
+            Text {
+                x: root.rem;
+                width: parent.width - root.rem * (k == root.picker-selected ? 3.5 : 2);
+                height: 100%;
+                text: option;
+                font-family: Web.face;
+                font-size: root.rem;
+                color: Web.fg;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+            if k == root.picker-selected: Rectangle {
+                x: parent.width - root.rem * 1.5;
+                y: (parent.height - self.height) / 2;
+                width: root.rem * 0.5;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: Web.action;
             }
             // The option's place in the window drawn; Rust adds where the
             // window starts.
@@ -904,17 +1396,294 @@ export component MediaSettings inherits Rectangle {
                 index: k;
             }
         }
-        if root.picker-below: Path {
+        if root.picker-total > root.picker-options.length: Rectangle {
+            x: parent.width - 8px;
+            y: parent.height * root.picker-first / root.picker-total;
+            width: 6px;
+            height: parent.height * root.picker-options.length / root.picker-total;
+            border-radius: 3px;
+            background: Web.surface;
+        }
+    }
+
+    // ------------------------------------------- the spotlight's catalogues
+    //
+    // `CatalogPicker` in its `ModalDialog`: the page under a 0.4 black, the
+    // dialog (60 by 57.6rem, 2rem in, #0f0d20, 0.75rem round, the outer
+    // glow) centred; its close mark (2rem at 0.4 in 3rem) at the corner;
+    // the header -- the title (1.2rem, 500) and "Varsayılanı kullan"
+    // (2.5rem, 0.9rem at 500, on the surface, 0.5 while the defaults are in
+    // force); the description (0.95rem, 64 %) beside the search (16 by
+    // 3rem); the tray -- a chip (2.75rem, 0.95rem at 500) a chosen
+    // catalogue, its place on the accent (1.9rem) and its remove mark
+    // (2rem), the status (0.85rem, 46 %) at the right -- and the groups,
+    // scrolled.
+    if root.pk-open: PointerShield {
+        width: root.width;
+        height: root.height;
+    }
+    if root.pk-open: Rectangle {
+        background: #00000066;
+        dialog := Rectangle {
+            property <length> body-y: root.rem * (2 + 4.5 + 4 + 3.75);
+            property <length> body-h: self.height - self.body-y - root.rem * 2;
+            property <length> focus-top: root.rem * root.pk-focus-y;
+            property <length> scrolled: root.pk-focus-y < 0 ? 0px
+                : clamp(self.focus-top + root.rem * ((830 / 15 - 2.5) / 3 * 9 / 16 + 0.7 + 19 / 15) - self.body-h, 0px, max(0px, root.rem * root.pk-body-h - self.body-h));
             x: (parent.width - self.width) / 2;
-            y: parent.height - parent.pad - parent.arrow + (parent.arrow - self.height) / 2;
-            width: parent.arrow * 0.9;
-            height: parent.arrow * 0.5;
-            viewbox-width: 10;
-            viewbox-height: 6;
-            commands: "M1 1L5 5L9 1";
-            fill: transparent;
-            stroke: Look.soft;
-            stroke-width: max(1.5px, root.unit * 0.12);
+            y: (parent.height - self.height) / 2;
+            width: root.rem * 60;
+            height: root.rem * 57.6;
+            border-radius: root.rem * 0.75;
+            background: #0f0d20;
+            drop-shadow-blur: 15px;
+            drop-shadow-color: #7b5bf55e;
+            PointerSwallow { }
+
+            // The close mark.
+            Rectangle {
+                x: parent.width - root.rem * 0.5 - self.width;
+                y: root.rem * 0.5;
+                width: root.rem * 3;
+                height: self.width;
+                border-radius: root.rem * 0.75;
+                border-width: root.pk-at == "close" ? Web.outline : 0px;
+                border-color: Web.fg;
+                ReferenceIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "close";
+                    size: root.rem * 2;
+                    ink: Web.fg;
+                    opacity: root.pk-at == "close" ? 1 : 0.4;
+                }
+                PointerTarget {
+                    zone: "spot-picker";
+                    index: 1;
+                    radius: root.rem * 0.75;
+                }
+            }
+            // The header.
+            Text {
+                x: root.rem * 2;
+                y: root.rem * 2;
+                height: root.rem * 3.5;
+                text: "Günün Seçimi katalogları";
+                font-family: Web.face;
+                font-size: root.rem * 1.2;
+                font-weight: 500;
+                color: Web.fg;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                x: parent.width - root.rem * 4 - self.width;
+                y: root.rem * 2 + (root.rem * 3.5 - self.height) / 2;
+                width: reset.preferred-width + root.rem * 2;
+                height: root.rem * 2.5;
+                border-radius: self.height / 2;
+                background: root.pk-at == "reset" ? transparent : Web.surface;
+                border-width: root.pk-at == "reset" ? Web.outline : 0px;
+                border-color: Web.fg;
+                opacity: root.pk-reset ? 1 : 0.5;
+                PointerTarget {
+                    zone: "spot-picker";
+                    index: 0;
+                    radius: parent.border-radius;
+                }
+                reset := Text {
+                    text: "Varsayılanı kullan";
+                    font-family: Web.face;
+                    font-size: root.rem * 0.9;
+                    font-weight: 500;
+                    color: Web.fg;
+                }
+            }
+            // The description and the search.
+            Text {
+                x: root.rem * 2;
+                y: root.rem * (2 + 4.5 + 0.25);
+                width: parent.width - root.rem * (4 + 16 + 1.5);
+                text: "Panonuzun üst kısmı için en fazla 3 katalog seçin. Sırayla en fazla 6 postere sahip başlığı alırlar.";
+                font-family: Web.face;
+                font-size: root.rem * 0.95;
+                color: Web.fg64;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                x: parent.width - root.rem * 2 - self.width;
+                y: root.rem * (2 + 4.5 + 0.25);
+                width: root.rem * 16;
+                height: root.rem * 3;
+                border-radius: self.height / 2;
+                background: Web.surface;
+                border-width: root.pk-at == "search" || root.pk-editing ? Web.outline : 0px;
+                border-color: Web.fg;
+                Text {
+                    x: root.rem * 1.6;
+                    width: parent.width - root.rem * 4.5;
+                    height: 100%;
+                    text: root.pk-query != "" ? root.pk-query + (root.pk-editing ? "|" : "") : root.pk-editing ? "|" : "Katalogları ara";
+                    font-family: Web.face;
+                    font-size: root.rem;
+                    color: Web.fg;
+                    opacity: root.pk-query != "" || root.pk-editing ? 1 : 0.6;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
+                }
+                ReferenceIcon {
+                    x: parent.width - root.rem * 1.5 - self.width;
+                    y: (parent.height - self.height) / 2;
+                    name: "search";
+                    size: root.rem * 1.5;
+                    ink: Web.fg;
+                    opacity: 0.6;
+                }
+                PointerTarget {
+                    zone: "spot-picker";
+                    index: 2;
+                    radius: parent.border-radius;
+                }
+            }
+            // The tray.
+            HorizontalLayout {
+                x: root.rem * 2;
+                y: root.rem * (2 + 4.5 + 4 + 0.25);
+                height: root.rem * 2.75;
+                spacing: root.rem * 0.6;
+                alignment: start;
+                for title[k] in root.pk-tray: Rectangle {
+                    width: chip.preferred-width + root.rem * (0.4 + 1.9 + 0.55 + 0.55) + (root.pk-tray.length > 1 ? root.rem * 2.35 : root.rem * 0.6);
+                    border-radius: self.height / 2;
+                    background: Web.surface;
+                    Rectangle {
+                        x: root.rem * 0.4;
+                        y: (parent.height - self.height) / 2;
+                        width: root.rem * 1.9;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: Web.accent;
+                        Text {
+                            text: k + 1;
+                            font-family: "Plus Jakarta Sans Tnum";
+                            font-size: root.rem * 0.85;
+                            font-weight: 700;
+                            color: Web.fg;
+                        }
+                    }
+                    chip := Text {
+                        x: root.rem * (0.4 + 1.9 + 0.55);
+                        height: 100%;
+                        text: title;
+                        font-family: Web.face;
+                        font-size: root.rem;
+                        font-weight: 500;
+                        color: Web.fg;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+                    if root.pk-tray.length > 1: Rectangle {
+                        x: parent.width - root.rem * 0.35 - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: root.rem * 2;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        border-width: root.pk-at == "remove" && root.pk-at-index == k ? Web.outline : 0px;
+                        border-color: Web.fg;
+                        ReferenceIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "close";
+                            size: root.rem * 0.85;
+                            ink: Web.fg;
+                            opacity: root.pk-at == "remove" && root.pk-at-index == k ? 1 : 0.6;
+                        }
+                        PointerTarget {
+                            zone: "spot-picker";
+                            index: 100 + k;
+                            radius: parent.border-radius;
+                        }
+                    }
+                }
+            }
+            Text {
+                x: parent.width - root.rem * 2 - self.width;
+                y: root.rem * (2 + 4.5 + 4 + 0.25);
+                height: root.rem * 2.75;
+                text: root.pk-status;
+                font-family: Web.face;
+                font-size: root.rem * 0.85;
+                font-weight: 500;
+                color: root.pk-nudge ? Web.fg : Web.fg46;
+                vertical-alignment: center;
+                wrap: no-wrap;
+            }
+            // The groups.
+            Rectangle {
+                x: root.rem * 2;
+                y: parent.body-y;
+                width: parent.width - root.rem * 4;
+                height: parent.body-h;
+                clip: true;
+                Rectangle {
+                    y: -dialog.scrolled;
+                    height: root.rem * root.pk-body-h;
+                    animate y { duration: Theme.glide; easing: Theme.ease; }
+                    for item in root.pk-items: Rectangle {
+                        x: root.rem * item.x;
+                        y: root.rem * item.y;
+                        width: item.heading ? root.rem * 830 / 15 : root.rem * (830 / 15 - 2.5) / 3;
+                        height: item.heading ? root.rem * (1.25 + 19 / 15 + 0.9) : root.rem * ((830 / 15 - 2.5) / 3 * 9 / 16 + 0.7 + 19 / 15);
+                        if item.heading: HorizontalLayout {
+                            y: root.rem * 1.25;
+                            height: root.rem * 19 / 15;
+                            spacing: root.rem * 0.75;
+                            alignment: start;
+                            ReferenceIcon {
+                                y: (parent.height - self.height) / 2;
+                                name: "addons";
+                                size: root.rem * 1.25;
+                                ink: Web.fg46;
+                            }
+                            Text {
+                                text: item.addon;
+                                font-family: Web.face;
+                                font-size: root.rem * 0.95;
+                                font-weight: 600;
+                                color: Web.fg;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: item.count;
+                                font-family: Web.face;
+                                font-size: root.rem * 0.95;
+                                font-weight: 500;
+                                color: Web.fg46;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if !item.heading: PickCard {
+                            width: parent.width;
+                            height: parent.height;
+                            rem: root.rem;
+                            item: item;
+                        }
+                        if !item.heading: PointerTarget {
+                            zone: "spot-picker";
+                            index: 1000 + item.entry;
+                            radius: root.rem * 0.75;
+                        }
+                    }
+                }
+            }
+            if root.rem * root.pk-body-h > self.body-h: Rectangle {
+                x: parent.width - root.rem * 2 + 2px;
+                y: parent.body-y + parent.body-h * dialog.scrolled / (root.rem * root.pk-body-h);
+                width: 6px;
+                height: parent.body-h * parent.body-h / (root.rem * root.pk-body-h);
+                border-radius: 3px;
+                background: Web.surface;
+            }
         }
     }
 

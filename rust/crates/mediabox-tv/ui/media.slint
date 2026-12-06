@@ -2,6 +2,69 @@ import { PointerTarget, PointerShield, PointerSwallow, PointerPanArea, PanState 
 import { Theme, Metrics } from "theme.slint";
 import { Rail, RailModel } from "components.slint";
 import { Chrome } from "chrome.slint";
+import { Web, ImdbMark, GroupStop } from "detail.slint";
+import { ReferenceIcon } from "reference-icons.slint";
+import "fonts/PlusJakartaSansLh175-Regular.ttf";
+
+// One title of "Günün Seçimi" (Board/Spotlight `Slide`): its backdrop as
+// `.art` shows it (already covered, under its scrim and through its mask:
+// `images::spotlight_art`), its logo cut to its ink, its facts and words,
+// and what its buttons are.
+export struct SpotSlide {
+    art: image,
+    logo: image,
+    // The logo's `drop-shadow`, and how far it reaches past the logo on
+    // every side, over the logo's height.
+    shadow: image,
+    shadow-pad: float,
+    name: string,
+    year: string,
+    runtime: string,
+    rating: string,
+    genres: string,
+    description: string,
+    // "add-to-library" or "remove-from-library"; empty until the account
+    // has said.
+    library: string,
+}
+
+// The pager's fill: 8s a slide (`@fill-duration`), running while it turns.
+global SpotClock {
+    in-out property <float> fill;
+}
+
+// The spotlight's round buttons (`.round`, `.pager .control`): on the
+// media surface (the foreground at 10 %, 24 % focused), the mark centred.
+component SpotRound inherits Rectangle {
+    in property <length> rem;
+    in property <string> icon;
+    in property <length> icon-size;
+    in property <bool> focused;
+    in property <float> rest: 1;
+    // The pointer's target, where the board's pager has one (-1: none).
+    in property <int> target: -1;
+    border-radius: self.width / 2;
+    background: focused ? #ffffff3d : #ffffff17;
+    opacity: focused ? 1 : rest;
+    animate opacity, background { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+    ReferenceIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: root.icon-size;
+        ink: Web.fg;
+    }
+    if root.focused: Rectangle {
+        border-radius: parent.border-radius;
+        border-width: Web.outline;
+        border-color: Web.fg;
+    }
+    if root.target >= 0: PointerTarget {
+        zone: "spot-buttons";
+        index: root.target;
+        veil: false;
+    }
+}
 
 // The catalogue: what is behind the "Filmler ve Diziler" tile, laid out as
 // the reference's board and measured off a 4K screenshot of it:
@@ -29,22 +92,52 @@ export component Media inherits Rectangle {
     // (-1 while it is shut).
     in property <[string]> menu;
     in property <int> menu-line: -1;
+    // "Günün Seçimi": its titles, the one on, whether it has stopped
+    // turning, its buttons (watch, library, trailer, previous, next, pause)
+    // and the one the remote is on (zone 3).
+    in property <[SpotSlide]> spot-slides;
+    in property <int> spot-index;
+    in property <bool> spot-stopped;
+    in property <[string]> spot-buttons;
+    // The button the remote is on, by its name.
+    in property <string> spot-at;
+    // The pager filled: the next slide.
+    callback spot-cycle();
+    // Drawn once since it came up: the spotlight's backdrop zooms in from
+    // here (`@starting-style`).
+    in property <bool> entered;
 
-    property <length> content-x: root.width * 0.0547;
-    property <length> right-x: root.width * 0.0185;
-    property <length> rails-top: root.height * 0.0875;
-    property <length> rail-h: root.height * 0.3662;
-    // The heading's band: the reference's posters start 3.7% of the height
-    // under the heading's top.
-    property <length> head: root.height * 0.037 - Metrics.focus-room;
-    property <length> viewport-h: root.height - rails-top;
-    property <length> content-h: max(1px, rail-h * rails.length);
-    // Where the remote's focus scrolls the board, or a pointer's hand.
+    property <length> rem: Metrics.rem;
+    property <bool> spot-on: spot-slides.length > 0;
+    // `@hero-height`: clamp(38rem, min(62 % of the height, 56 % of the
+    // width), 56rem).
+    property <length> hero-h: clamp(min(root.height * 0.62, root.width * 0.56), rem * 38, rem * 56);
+    // How far down it puts the shelves: the first one 3.5rem over its foot
+    // (`@row-overlap`) rather than 6.5rem from the top (measured: 617 px
+    // for 97.5 at 1920 by 1080).
+
+    // The board's rows (routes/Board/styles.less), in the viewport's own
+    // pixels: 7rem in (the 6rem column of places and 1rem), as wide as the
+    // viewport less 8rem and the scroll bar; each `.board-row` 1rem under
+    // the one before and 2rem over the next -- its 2.5rem heading, 0.25rem,
+    // and its posters. The first one 6.5rem down (5.5rem of the bar and
+    // 1rem), or under the spotlight 3.5rem over its foot (`@row-overlap`).
+    property <length> nav-h: rem * 5.5;
+    property <length> row-x: rem * 7;
+    property <length> row-w: root.width - rem * 8 - Metrics.scrollbar;
+    property <length> item-w: row-w / Metrics.row-items;
+    property <length> rail-h: rem * 2.75 + (item-w - rem * 2) * 1.464 + rem * 6;
+    property <length> pitch: rail-h + rem * 2;
+    property <length> first-y: spot-on ? hero-h - rem * 3.5 : rem * 6.5;
+    property <length> content-h: max(1px, first-y + pitch * rails.length);
+    // Where the remote's focus scrolls the board, or a pointer's hand: the
+    // top for the spotlight and the first row under it; a later row where
+    // the first one stands without a spotlight.
     pan := PanState {
         surface: "shelves";
-        item: rail-h;
-        remote: clamp(focus-row * rail-h, 0px, max(0px, content-h - viewport-h));
-        limit: max(0px, content-h - viewport-h);
+        item: pitch;
+        remote: zone == 3 || focus-row == 0 ? 0px : clamp(first-y + focus-row * pitch - rem * 6.5, 0px, max(0px, content-h - root.height));
+        limit: max(0px, content-h - root.height);
         remote-duration: Theme.glide;
     }
     property <length> scroll: pan.value;
@@ -52,51 +145,435 @@ export component Media inherits Rectangle {
     background: Theme.catalog-bg;
     clip: true;
 
+    // ---------------------------------------------------------- the spotlight
+    //
+    // Board/Spotlight, over the top of the board and scrolled with it: each
+    // title's backdrop crossfading in 0.9s, coming in from 1.06 to 1 over
+    // 14s (ease-out), its slide 8rem in and 6rem over the foot, and the
+    // pager 2rem from the right and 6.6rem over the foot.
+    // As wide as the board's content (`.board-spotlight`): the viewport less
+    // the scroll bar beside it.
+    if spot-on: Rectangle {
+        x: 0;
+        y: -root.scroll;
+        width: root.width - Metrics.scrollbar;
+        height: root.hero-h;
+        animate y { duration: pan.duration; easing: Theme.ease; }
+
+        for slide[k] in root.spot-slides: Rectangle {
+            property <bool> on: k == root.spot-index;
+            property <float> zoom: 1.06;
+            opacity: on ? 1 : 0;
+            animate opacity { duration: 900ms; easing: ease; }
+            states [
+                shown when on && root.entered: {
+                    zoom: 1;
+                    in { animate zoom { duration: 14s; easing: ease-out; } }
+                    out { animate zoom { delay: 900ms; duration: 0ms; } }
+                }
+            ]
+            clip: true;
+            Image {
+                x: parent.width * (1 - parent.zoom) / 2;
+                y: parent.height * (1 - parent.zoom) / 2;
+                width: parent.width * parent.zoom;
+                height: parent.height * parent.zoom;
+                source: slide.art;
+                image-fit: fill;
+            }
+        }
+
+    }
+    // The fill's clock: a tick a frame while it turns, a new slide when it
+    // is full.
+    Timer {
+        interval: 33ms;
+        running: root.spot-on && !root.spot-stopped;
+        triggered => {
+            SpotClock.fill += 33 / 8000;
+            if SpotClock.fill >= 1 {
+                SpotClock.fill = 0;
+                root.spot-cycle();
+            }
+        }
+    }
+    changed spot-index => { SpotClock.fill = 0; }
+
     // ------------------------------------------------------------ the shelves
     //
-    // Clipped at the column of places, so a shelf scrolled along passes under
-    // it rather than over it.
+    // Under the bar at the top: what scrolls past it goes under it, as the
+    // reference's rows go under its bar's `.scrolled` ground.
     Rectangle {
-        x: content-x - Metrics.focus-room;
-        y: rails-top - Metrics.focus-room;
-        // Nine posters and the margin after them, as the reference's row
-        // ends; nothing of a tenth peeks in at the edge.
-        width: root.width - self.x - right-x + Metrics.focus-room;
-        height: viewport-h + Metrics.focus-room;
+        y: root.nav-h;
+        width: root.width;
+        height: root.height - self.y;
         clip: true;
 
         PointerPanArea { surface: "shelves"; }
 
+        // The bar's height is where the board's top is, not a scroll: it
+        // follows the zoom at once. Animated with the scroll, entering
+        // "Filmler ve Diziler" at a zoom of its own slid the shelves from
+        // where the bar of the screen before left them.
         Rectangle {
-            x: 0;
-            y: Metrics.focus-room - scroll;
-            width: 100%;
-            height: content-h;
+            y: -root.nav-h;
+            width: root.width;
+            height: root.content-h;
 
-            animate y { duration: pan.duration; easing: Theme.ease; }
+            Rectangle {
+                y: -root.scroll;
+                width: root.width;
+                height: root.content-h;
 
-            for rail[r] in rails: Rail {
-                x: 0;
-                y: r * rail-h;
-                width: parent.width;
-                height: rail-h;
-                rail: rail;
-                inset: Metrics.focus-room;
-                right-inset: Metrics.focus-room;
-                head: head;
-                focus-col: r < columns.length ? columns[r] : 0;
-                active: zone == 0 && focus-row == r;
-                pointer-zone: "shelves";
-                pointer-row: r;
+                animate y { duration: pan.duration; easing: Theme.ease; }
+
+                for rail[r] in rails: Rail {
+                    x: root.row-x;
+                    y: root.first-y + r * root.pitch;
+                    width: root.row-w;
+                    rem: root.rem;
+                    rail: rail;
+                    focus-col: r < columns.length ? columns[r] : 0;
+                    active: zone == 0 && focus-row == r;
+                    pointer-zone: "shelves";
+                    pointer-row: r;
+                }
             }
         }
     }
 
+    // The spotlight's words and buttons, over the shelves' hand (a drag or
+    // the wheel anywhere else still scrolls the board) and in the same box
+    // as its backdrop under them; nothing of the shelves is where they are.
+    if spot-on: Rectangle {
+        x: 0;
+        y: -root.scroll;
+        width: root.width - Metrics.scrollbar;
+        height: root.hero-h;
+        animate y { duration: pan.duration; easing: Theme.ease; }
+
+        for slide[k] in root.spot-slides: Rectangle {
+            property <bool> on: k == root.spot-index;
+            // `.slide`: 0.45s in, 0.6s up from 0.75rem, 0.18s after the
+            // last one goes.
+            property <float> shown: 0;
+            states [
+                in-view when on: {
+                    shown: 1;
+                    in { animate shown { delay: 180ms; duration: 450ms; easing: ease; } }
+                    out { animate shown { duration: 450ms; easing: ease; } }
+                }
+            ]
+            property <length> slide-w: min(root.rem * 40, parent.width - root.rem * 6 - root.rem * 22);
+            property <float> ratio: slide.logo.width > 0 ? slide.logo.width / slide.logo.height : 2.58;
+            // `--logo-height`: min(7.5rem, 26rem / ratio, 13.2rem * root),
+            // the root 1 / sqrt(ratio).
+            property <length> logo-h: min(root.rem * 7.5, root.rem * 26 / ratio, root.rem * 13.2 / sqrt(ratio));
+            property <length> desc-h: slide.description != "" ? min(description.preferred-height, root.rem * 1.75 * 3) : 0px;
+            property <length> actions-y: parent.height - root.rem * 6 - root.rem * 4;
+            property <length> desc-y: actions-y - root.rem * 0.5 - root.rem * 1.25 - desc-h;
+            property <length> facts-y: desc-y - (slide.description != "" ? root.rem * 1.25 : 0px) - root.rem * 3;
+            property <length> title-y: facts-y - root.rem * 1.25 - (slide.logo.width > 0 ? drawn-h : name.preferred-height);
+            x: root.rem * 8;
+            y: (1 - shown) * root.rem * 0.75;
+            width: slide-w;
+            height: parent.height;
+            opacity: shown;
+            visible: shown > 0;
+
+            // `.title`: the logo as a button to the title's page, its
+            // `drop-shadow(0 2px 14px rgba(0, 0, 0, 0.4))` under it; the
+            // remote on it draws the 2px outline inside its box.
+            property <length> drawn-h: min(logo-h, slide-w / ratio);
+            if slide.logo.width > 0 && slide.shadow.width > 0: Image {
+                x: -parent.drawn-h * slide.shadow-pad;
+                y: parent.title-y - parent.drawn-h * slide.shadow-pad + 2px;
+                width: parent.drawn-h * (parent.ratio + 2 * slide.shadow-pad);
+                height: parent.drawn-h * (1 + 2 * slide.shadow-pad);
+                source: slide.shadow;
+                image-fit: fill;
+            }
+            if slide.logo.width > 0: Image {
+                x: 0;
+                y: parent.title-y;
+                height: parent.drawn-h;
+                width: parent.drawn-h * parent.ratio;
+                source: slide.logo;
+                image-fit: fill;
+            }
+            if on: PointerTarget {
+                x: 0;
+                y: parent.title-y;
+                width: slide.logo.width > 0 ? parent.drawn-h * parent.ratio : min(parent.width, name.preferred-width);
+                height: slide.logo.width > 0 ? parent.drawn-h : name.preferred-height;
+                zone: "spot-buttons";
+                index: 0;
+                veil: false;
+            }
+            if on && root.zone == 3 && root.spot-at == "title": Rectangle {
+                x: 0;
+                y: parent.title-y;
+                width: slide.logo.width > 0 ? parent.drawn-h * parent.ratio : min(parent.width, name.preferred-width);
+                height: slide.logo.width > 0 ? parent.drawn-h : name.preferred-height;
+                border-width: Web.outline;
+                border-color: Web.fg;
+            }
+            // `.name` where there is no logo: 2.75rem at 600 on 1.12 lines.
+            name := Text {
+                visible: slide.logo.width == 0;
+                x: 0;
+                y: parent.title-y;
+                width: parent.width;
+                text: slide.name;
+                font-family: "Plus Jakarta Sans Lh112";
+                font-size: root.rem * 2.75;
+                font-weight: 600;
+                color: Web.fg;
+                wrap: word-wrap;
+            }
+            // `.facts`: 1.25rem at 600, 2rem apart; the rating (1rem) 1rem
+            // before IMDb's 3rem mark; the genres 1rem at 500 at 80 %.
+            HorizontalLayout {
+                x: 0;
+                y: parent.facts-y;
+                height: root.rem * 3;
+                spacing: root.rem * 2;
+                alignment: start;
+                if slide.year != "": Text {
+                    text: slide.year;
+                    font-family: "Plus Jakarta Sans Tnum";
+                    font-size: root.rem * 1.25;
+                    font-weight: 600;
+                    color: Web.fg;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                if slide.runtime != "": Text {
+                    text: slide.runtime;
+                    font-family: "Plus Jakarta Sans Tnum";
+                    font-size: root.rem * 1.25;
+                    font-weight: 600;
+                    color: Web.fg;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                // `.imdb`: its 0.5rem padding undone by its -0.5rem margin.
+                if slide.rating != "": HorizontalLayout {
+                    spacing: root.rem;
+                    Text {
+                        text: slide.rating;
+                        font-family: Web.face;
+                        font-size: root.rem;
+                        font-weight: 600;
+                        color: Web.fg;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+                    ImdbMark { size: root.rem * 3; }
+                }
+                if slide.genres != "": Text {
+                    text: slide.genres;
+                    font-family: Web.face;
+                    font-size: root.rem;
+                    font-weight: 500;
+                    color: #ffffffcc;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
+                }
+            }
+            // `.description`: 1rem on 1.75 lines, 80 %, three at most, 36rem
+            // at the widest.
+            description := Text {
+                visible: slide.description != "";
+                x: 0;
+                y: parent.desc-y;
+                width: min(root.rem * 36, parent.width);
+                height: parent.desc-h;
+                text: slide.description;
+                font-family: "Plus Jakarta Sans Lh175";
+                font-size: root.rem;
+                color: #ffffffcc;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+
+        // The label's width, for the button's.
+        watch-measure := Text {
+            visible: false;
+            text: "İzle";
+            font-family: Web.face;
+            font-size: root.rem * 1.1;
+            font-weight: 600;
+        }
+        // `.actions` of the slide on: "İzle" (4rem, 1.75rem in and 2.25rem
+        // out, the accent, 1.1rem at 600, its 1.5rem play mark 0.85rem
+        // before it), the library toggle and the trailer (4rem, round), 1rem
+        // apart; the remote on one wears the outline.
+        if root.spot-index < root.spot-slides.length: HorizontalLayout {
+            property <SpotSlide> slide: root.spot-slides[root.spot-index];
+            x: root.rem * 8;
+            y: parent.height - root.rem * 6 - root.rem * 4;
+            height: root.rem * 4;
+            spacing: root.rem;
+            alignment: start;
+            for b[i] in root.spot-buttons: button := Rectangle {
+                property <bool> focused: root.zone == 3 && root.spot-at == b;
+                width: b == "watch" ? watch-measure.preferred-width + root.rem * (1.75 + 1.5 + 0.85 + 2.25) : b == "library" || b == "trailer" ? root.rem * 4 : 0px;
+                visible: b == "watch" || b == "library" || b == "trailer";
+                if b == "watch": Rectangle {
+                    border-radius: self.height / 2;
+                    background: Web.accent;
+                    ReferenceIcon {
+                        x: root.rem * 1.75;
+                        y: (parent.height - self.height) / 2;
+                        name: "play";
+                        size: root.rem * 1.5;
+                        ink: Web.fg;
+                    }
+                    Text {
+                        x: root.rem * (1.75 + 1.5 + 0.85);
+                        height: 100%;
+                        text: "İzle";
+                        font-family: Web.face;
+                        font-size: root.rem * 1.1;
+                        font-weight: 600;
+                        color: Web.fg;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+                    if parent.focused: Rectangle {
+                        border-radius: parent.border-radius;
+                        border-width: Web.outline;
+                        border-color: Web.fg;
+                    }
+                }
+                if b == "library": Rectangle {
+                    border-radius: self.height / 2;
+                    background: parent.focused ? #ffffff3d : #ffffff17;
+                    GroupStop {
+                        mark: slide.library != "" ? slide.library : "add-to-library";
+                        enabled: slide.library != "";
+                        focused: button.focused;
+                        rem: root.rem;
+                        glyph-size: root.rem * 1.75;
+                        side: root.rem * 4;
+                        ring-inset: 0px;
+                    }
+                }
+                if b == "trailer": SpotRound {
+                    rem: root.rem;
+                    icon: "trailer";
+                    icon-size: root.rem * 1.75;
+                    focused: parent.focused;
+                }
+                if b == "watch" || b == "library" || b == "trailer": PointerTarget {
+                    zone: "spot-buttons";
+                    index: b == "watch" ? 1 : b == "library" ? 2 : 3;
+                    veil: false;
+                }
+            }
+        }
+
+        // `.pager`: previous, the segments, next and pause, 0.4rem apart;
+        // the controls 2.75rem at 0.8; a segment 1.75rem (3.5rem on) of a
+        // 0.3rem bar at 30 %, the one on filling over 8s -- whole while it
+        // has stopped.
+        HorizontalLayout {
+            x: parent.width - root.rem * 2 - self.preferred-width;
+            y: parent.height - root.rem * 6.6 - root.rem * 2.75;
+            width: self.preferred-width;
+            height: root.rem * 2.75;
+            spacing: root.rem * 0.4;
+            SpotRound {
+                width: root.rem * 2.75;
+                rem: root.rem;
+                icon: "chevron-back";
+                icon-size: root.rem * 1.1;
+                focused: root.zone == 3 && root.spot-at == "previous";
+                rest: 0.8;
+                target: 4;
+            }
+            HorizontalLayout {
+                padding-left: root.rem * 0.45;
+                padding-right: root.rem * 0.45;
+                spacing: root.rem * 0.3;
+                for s[k] in root.spot-slides: segment := Rectangle {
+                    property <bool> focused: root.zone == 3 && root.spot-at == "seg" + k;
+                    // The slide's change is what is animated, not the rem:
+                    // entering at a zoom of its own did not grow the pager.
+                    property <float> span: k == root.spot-index ? 3.5 : 1.75;
+                    animate span { duration: 350ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+                    width: root.rem * span;
+                    PointerTarget {
+                        zone: "spot-buttons";
+                        index: 100 + k;
+                        veil: false;
+                    }
+                    // `.segment:focus .bar`: its outline 0.25rem off it.
+                    if segment.focused: Rectangle {
+                        x: -root.rem * 0.25 - Web.outline;
+                        y: (parent.height - root.rem * 0.3) / 2 - root.rem * 0.25 - Web.outline;
+                        width: parent.width + (root.rem * 0.25 + Web.outline) * 2;
+                        height: root.rem * 0.3 + (root.rem * 0.25 + Web.outline) * 2;
+                        border-radius: root.rem * (0.3 + 0.25) + Web.outline;
+                        border-width: Web.outline;
+                        border-color: Web.fg;
+                    }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: root.rem * 0.3;
+                        border-radius: self.height / 2;
+                        background: #ffffff45;
+                        if k == root.spot-index: Rectangle {
+                            x: 0;
+                            width: parent.width * (root.spot-stopped ? 1 : SpotClock.fill);
+                            border-radius: parent.border-radius;
+                            background: Web.fg;
+                        }
+                    }
+                }
+            }
+            SpotRound {
+                width: root.rem * 2.75;
+                rem: root.rem;
+                icon: "chevron-forward";
+                icon-size: root.rem * 1.1;
+                focused: root.zone == 3 && root.spot-at == "next";
+                rest: 0.8;
+                target: 5;
+            }
+            SpotRound {
+                width: root.rem * 2.75;
+                rem: root.rem;
+                icon: root.spot-stopped ? "play" : "pause";
+                icon-size: root.rem * 1.1;
+                focused: root.zone == 3 && root.spot-at == "pause";
+                rest: 0.8;
+                target: 6;
+            }
+        }
+    }
+
+    // `.with-spotlight.scrolled::after`: scrolled past the spotlight, the
+    // page's own ground comes in behind the bar (0.2s).
+    if spot-on: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.nav-h;
+        background: Theme.catalog-bg;
+        opacity: root.scroll > root.hero-h - root.nav-h ? 1 : 0;
+        animate opacity { duration: 200ms; easing: ease-out; }
+    }
+
     // --------------------------------------------------------------- the menu
     //
-    // The reference's, measured off its board: just right of the focused
-    // poster's name, 0.96 of a poster in from its left, 80% of one wide,
-    // a line every 0.29 of its width, #0f0d20 with a faint violet edge.
+    // The focused poster's menu (`.menu-label-container .popup-menu-container`):
+    // under its dots at the box's foot, the modal colour rounded by
+    // 0.75rem with the outer glow, its options 1rem by 1.5rem in at 500 and
+    // 0.8, 9rem wide at the least; the remote's on the surface colour.
     // Under the menu, the board is not pointed at; a click on it is Back,
     // which closes the menu.
     if menu-line >= 0: PointerShield {
@@ -104,26 +581,28 @@ export component Media inherits Rectangle {
         height: root.height;
     }
     if menu-line >= 0 && rails.length > focus-row: Rectangle {
-        property <length> step: Metrics.card-w + Metrics.rail-gap;
-        property <length> x0: content-x - Metrics.focus-room;
-        property <length> track-w: root.width - x0 - right-x + Metrics.focus-room;
-        property <length> span: step * rails[focus-row].items.length;
         property <int> column: focus-row < columns.length ? columns[focus-row] : 0;
-        property <length> wanted: clamp(column * step, 0px,
-            max(0px, span - track-w + Metrics.focus-room * 2));
-        property <length> poster-x: x0 + Metrics.focus-room - wanted + column * step;
-        property <length> poster-y: rails-top - scroll + focus-row * rail-h + head + Metrics.focus-room;
-        property <length> line-h: Metrics.card-w * 0.29;
-        x: poster-x + Metrics.card-w * 0.96;
-        y: poster-y + Metrics.card-h + Metrics.card-w * 0.37;
-        width: Metrics.card-w * 0.8;
+        property <length> span: root.item-w * rails[focus-row].items.length;
+        property <length> slid: clamp(column * root.item-w, 0px, max(0px, span - root.row-w));
+        property <length> box-x: root.row-x + column * root.item-w - slid;
+        property <length> box-y: root.first-y + focus-row * root.pitch + root.rem * 2.75 - root.scroll;
+        property <length> line-h: root.rem * (2 + 1.26);
+        x: box-x + root.item-w - root.rem * 1.5;
+        y: box-y + root.rail-h - root.rem * 2.75 - root.rem;
+        width: max(root.rem * 9, min(root.rem * 14, widest.preferred-width + root.rem * 3));
         height: menu.length * line-h;
-        border-radius: Metrics.card-w * 0.04;
+        border-radius: root.rem * 0.75;
         background: #0f0d20;
-        border-width: 1px;
-        border-color: #7b5bf540;
-        drop-shadow-blur: Metrics.card-w * 0.05;
-        drop-shadow-color: #7b5bf533;
+        drop-shadow-blur: 15px;
+        drop-shadow-color: #7b5bf55e;
+
+        widest := Text {
+            visible: false;
+            text: menu.length > 0 ? menu[0] : "";
+            font-family: "Plus Jakarta Sans";
+            font-size: root.rem;
+            font-weight: 500;
+        }
 
         PointerSwallow { }
 
@@ -131,13 +610,16 @@ export component Media inherits Rectangle {
             y: k * parent.line-h;
             height: parent.line-h;
             border-radius: parent.border-radius;
-            background: k == menu-line ? #ffffff1a : transparent;
+            background: k == menu-line ? #ffffff0d : transparent;
             Text {
-                x: Metrics.card-w * 0.13;
+                x: root.rem * 1.5;
                 height: 100%;
                 text: label;
-                color: Theme.text;
-                font-size: Metrics.card-w * 0.09;
+                color: #ffffffe6;
+                opacity: 0.8;
+                font-family: "Plus Jakarta Sans";
+                font-size: root.rem;
+                font-weight: 500;
                 vertical-alignment: center;
             }
             PointerTarget {

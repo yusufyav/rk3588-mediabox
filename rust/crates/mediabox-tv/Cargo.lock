@@ -2805,6 +2805,7 @@ dependencies = [
  "mediabox-platform",
  "raw-window-handle",
  "reqwest",
+ "rustybuzz",
  "serde",
  "serde_json",
  "sha2",

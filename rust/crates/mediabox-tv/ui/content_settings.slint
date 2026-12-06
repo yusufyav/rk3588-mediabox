@@ -1,0 +1,877 @@
+// "Ayarlar > İçerik" (stremio-web `routes/Settings/Content`), measured off
+// the reference at 1920 (rem 15) with the developer tools: every length here
+// is in rem of the page, the page's top at the title's top.
+//
+// "İçeriği düzenleyin": the group's heading (2rem, 1.05rem at 600), its
+// description (0.9rem on 1.35rem lines, 0.6), 0.75rem over the card (1.25rem
+// round, 1.25rem in, the surface). In the card `Chips` of three category
+// tabs (2.75rem, a third each, 1rem at 500, 0.6 but the one shown, which has
+// the accent's 2px under it), 1rem over the `SortableList` (at most 28rem):
+// each `Item` 3.5rem, 0.75rem round, its handle (1.5rem at 0.6) 1rem in, its
+// picture (2rem, 0.25rem round) 3.5rem in, its name (1rem on 2rem) 0.75rem
+// after the picture, its `Toggle` (3.2 by 1.7rem) 1rem from the right. A
+// line under the remote is on the surface, as one under the hand is; one
+// taken up by its handle is on the surface with a 0.1rem line inside it.
+//
+// "Akışları süz": the heading, a line of description, and the card: "Ön
+// Ayarlarınız" (0.875rem at 600), 2rem over the presets -- or "Ön Ayarlar
+// Yok" (4.5rem above and under, italic, on the surface) -- 1.5rem over
+// "Yeni Ön Ayar Oluştur" (0.5rem by 1.5rem, round, the action's green), or
+// the form that makes one (`CreatePreset`).
+
+import { PointerTarget, PointerHub } from "pointer.slint";
+
+// A catalogue dragged by its handle with a pointer (`SortableList`'s
+// `PointerSensor`): taken up where it was pressed, at the place in the list
+// under the arrow while it moves (rem from the list's top), put down where
+// it is let go.
+export global ContentDrag {
+    callback take(int /* the line in view */, float /* rem from the list's top */);
+    callback drag(float /* rem from the list's top */);
+    callback put();
+}
+import { ReferenceIcon } from "reference-icons.slint";
+import { Web } from "detail.slint";
+
+export struct CtItem {
+    label: string,
+    logo: image,
+    shown: bool,
+    // The part the remote is on: -1 none, 0 the handle, 1 the name, 2 the
+    // switch, 3 the field, 4 the reset mark, 5 the check.
+    focus: int,
+    moving: bool,
+    editing: bool,
+    text: string,
+    // Where it is drawn, rem from the list's top; whether it glides there
+    // (`transform 250ms ease`) or is there at once.
+    y: float,
+    glide: bool,
+}
+
+// A keyword, laid out by the application: where it is in its preset's
+// line, in rem.
+export struct CtWord {
+    text: string,
+    x: float,
+    y: float,
+    w: float,
+    include: bool,
+}
+
+export struct CtPreset {
+    name: string,
+    words: [CtWord],
+    selected: bool,
+    // -1 none, 0 the preset, 1 its "Sil".
+    focus: int,
+    y: float,
+    h: float,
+}
+
+// A tag of the form, where it is under its field (rem).
+export struct CtTag {
+    text: string,
+    x: float,
+    y: float,
+    w: float,
+    include: bool,
+    selected: bool,
+    custom: bool,
+    focused: bool,
+    // Its place among its field's tags.
+    index: int,
+}
+
+// The whole page, as the application lays it out (rem from the page's
+// top unless said otherwise).
+export struct CtPage {
+    on: bool,
+    arranging: bool,
+    presets-on: bool,
+    // The group shown, and the tab the remote is on (-1: none).
+    tab: int,
+    tab-focus: int,
+    tabs: [string],
+    // How many entries the group has, the first in view.
+    total: int,
+    first: int,
+    g1-y: float,
+    card1-y: float,
+    list-h: float,
+    g2-y: float,
+    card2-y: float,
+    card2-h: float,
+    plist-h: float,
+    presets: [CtPreset],
+    presets-scope: string,
+    create-focus: bool,
+    form-open: bool,
+    form-name: string,
+    inc-text: string,
+    exc-text: string,
+    form-at: string,
+    form-ready: bool,
+    // The form's tags and groups, from its divider's top.
+    tags: [CtTag],
+    inc-y: float,
+    exc-y: float,
+    actions-y: float,
+    // The foot of what the remote is on, and the page's height.
+    focus-bottom: float,
+    page-h: float,
+}
+
+component CtToggle inherits Rectangle {
+    in property <length> rem;
+    in property <bool> on;
+    in property <bool> focused;
+    width: rem * 3.2;
+    height: rem * 1.7;
+    border-radius: self.height / 2;
+    background: on ? Web.action : Web.surface;
+    animate background { duration: 100ms; easing: ease-in-out; }
+    Rectangle {
+        x: root.rem * 0.25 + (root.on ? root.rem * 1.5 : 0px);
+        y: root.rem * 0.25;
+        width: root.rem * 1.2;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Web.fg;
+        animate x { duration: 100ms; easing: ease-in-out; }
+    }
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: root.focused ? Web.outline : 0px;
+        border-color: Web.fg;
+    }
+    @children
+}
+
+// The outline the remote draws round what it is on.
+component Ring inherits Rectangle {
+    in property <length> radius;
+    border-radius: radius;
+    border-width: Web.outline;
+    border-color: Web.fg;
+}
+
+// `RowButton` of the form: 2.75rem round, 1.25rem in, 500; its mark 1.15rem,
+// 0.5rem from the label. The primary one is the action's green, at half
+// while it cannot be pressed.
+component FormButton inherits Rectangle {
+    in property <length> rem;
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> focused;
+    // Its pointer target in the page's zone.
+    in property <int> target: -1;
+    height: rem * 2.75;
+    width: rem * (1.25 + 1.15 + 0.5 + 1.25) + caption.preferred-width;
+    border-radius: self.height / 2;
+    background: primary ? Web.action : Web.surface;
+    opacity: enabled ? 1 : 0.5;
+    ReferenceIcon {
+        x: root.rem * 1.25;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: root.rem * 1.15;
+        ink: Web.fg;
+    }
+    caption := Text {
+        x: root.rem * (1.25 + 1.15 + 0.5);
+        height: 100%;
+        text: root.label;
+        font-family: Web.face;
+        font-size: root.rem;
+        font-weight: 500;
+        color: Web.fg;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    if root.focused: Ring { radius: parent.border-radius; }
+    if root.target >= 0: PointerTarget {
+        zone: "ms-content";
+        index: root.target;
+        veil: false;
+    }
+}
+
+// A field of the form (`.field`): 3rem, round, on the surface, 1.5rem in;
+// the 2px line round it white while it is typed into. Its placeholder at
+// half the foreground.
+component Field inherits Rectangle {
+    in property <length> rem;
+    in property <string> text;
+    in property <string> placeholder;
+    in property <bool> focused;
+    // Room on the right for the add mark.
+    in property <length> end: 0px;
+    height: rem * 3;
+    border-radius: self.height / 2;
+    background: Web.surface;
+    border-width: Web.outline;
+    border-color: focused ? Web.fg : transparent;
+    value := Text {
+        x: root.rem * 1.5;
+        width: parent.width - self.x - root.rem * 1.5 - root.end;
+        height: 100%;
+        text: root.text != "" ? root.text : root.placeholder;
+        font-family: Web.face;
+        font-size: root.rem;
+        color: root.text != "" ? Web.fg : #ffffff73;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    // The caret, after what is typed.
+    if root.focused: Rectangle {
+        x: root.rem * 1.5 + (root.text != "" ? min(value.preferred-width, value.width) : 0px);
+        y: (parent.height - self.height) / 2;
+        width: 2px;
+        height: root.rem * 1.2;
+        background: Web.fg;
+    }
+    @children
+}
+
+export component ContentPage inherits Rectangle {
+    in property <length> rem;
+    in property <CtPage> page;
+    // The lines in the list's view: one model for as long as the page is
+    // up, its rows changed in place, so a line that moves glides.
+    in property <[CtItem]> items;
+
+    // The card's content: 1.25rem in from its sides.
+    property <length> inner-w: root.width - root.rem * 2.5;
+    // The lines in view (3.5rem each): the model holds, while one is
+    // dragged, lines drawn in from past the view's ends as well.
+    property <int> lines: round(root.page.list-h / 3.5);
+    property <bool> scrolled: root.page.total > root.lines;
+
+    // ------------------------------------------------ İçeriği düzenleyin
+    if root.page.arranging: Rectangle {
+        y: root.rem * root.page.g1-y;
+        width: root.width;
+        height: root.rem * (5.85 + 6.25 + root.page.list-h);
+        Text {
+            y: 0;
+            width: 100%;
+            height: root.rem * 2;
+            text: "İçeriği düzenleyin";
+            font-family: Web.face;
+            font-size: root.rem * 1.05;
+            font-weight: 600;
+            color: Web.fg;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        // CONTENT_SETTINGS_DESCRIPTION, broken where the reference's line
+        // breaks at this width.
+        for line[k] in [
+            "Sürükle ve bırak yöntemiyle katalogları zahmetsizce yeniden düzenleyin. Mevcut oldukları her sayfada",
+            "bunlardan herhangi birini gizleyin veya gösterin.",
+        ]: Text {
+            y: root.rem * (2.4 + 1.35 * k);
+            width: 100%;
+            height: root.rem * 1.35;
+            text: line;
+            font-family: Web.face;
+            font-size: root.rem * 0.9;
+            color: Web.fg;
+            opacity: 0.6;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        Rectangle {
+            y: root.rem * (root.page.card1-y - root.page.g1-y);
+            width: 100%;
+            height: root.rem * (6.25 + root.page.list-h);
+            border-radius: root.rem * 1.25;
+            background: Web.surface;
+
+            // `Chips type="category"`.
+            for label[k] in root.page.tabs: Rectangle {
+                x: root.rem * 1.25 + root.inner-w * k / root.page.tabs.length;
+                y: root.rem * 1.25;
+                width: root.inner-w / root.page.tabs.length;
+                height: root.rem * 2.75;
+                border-top-left-radius: root.rem * 0.5;
+                border-top-right-radius: root.rem * 0.5;
+                background: k == root.page.tab-focus ? Web.surface : transparent;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: label;
+                    font-family: Web.face;
+                    font-size: root.rem;
+                    font-weight: 500;
+                    color: Web.fg;
+                    opacity: k == root.page.tab || k == root.page.tab-focus ? 1 : 0.6;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                if k == root.page.tab: Rectangle {
+                    y: parent.height - 2px;
+                    height: 2px;
+                    background: Web.accent;
+                }
+                if k == root.page.tab-focus: Ring { radius: root.rem * 0.5; }
+                PointerTarget {
+                    zone: "ms-content";
+                    index: k;
+                    veil: false;
+                }
+            }
+
+            // `SortableList`.
+            Rectangle {
+                x: root.rem * 1.25;
+                y: root.rem * 5;
+                width: root.inner-w;
+                height: root.rem * root.page.list-h;
+                clip: true;
+                for item[k] in root.items: Rectangle {
+                    property <length> w: root.scrolled ? root.inner-w - 10px : root.inner-w;
+                    x: 0;
+                    y: root.rem * item.y;
+                    animate y { duration: item.glide ? 250ms : 0ms; easing: ease; }
+                    width: w;
+                    height: root.rem * 3.5;
+                    border-radius: root.rem * 0.75;
+                    background: item.focus >= 0 || item.moving ? Web.surface : transparent;
+                    if item.moving: Rectangle {
+                        border-radius: parent.border-radius;
+                        border-width: root.rem * 0.1;
+                        border-color: Web.fg;
+                    }
+                    // The handle.
+                    Rectangle {
+                        x: root.rem * 0.75;
+                        y: root.rem * 0.65;
+                        width: root.rem * 2;
+                        height: root.rem * 2;
+                        ReferenceIcon {
+                            x: root.rem * 0.25;
+                            y: root.rem * 0.25;
+                            name: "drag-handle";
+                            size: root.rem * 1.5;
+                            ink: Web.fg;
+                            opacity: 0.6;
+                        }
+                        if item.focus == 0 && !item.moving: Ring { radius: root.rem * 0.25; }
+                    }
+                    // The picture: the addon's, or the addons mark.
+                    if item.logo.width > 0: Image {
+                        x: root.rem * 3.5;
+                        y: root.rem * 0.75;
+                        width: root.rem * 2;
+                        height: root.rem * 2;
+                        source: item.logo;
+                        image-fit: contain;
+                    }
+                    if item.logo.width == 0: ReferenceIcon {
+                        x: root.rem * 3.5;
+                        y: root.rem * 0.75;
+                        name: "addons";
+                        size: root.rem * 2;
+                        ink: Web.fg;
+                    }
+                    // The name, or the field it is typed over in.
+                    Rectangle {
+                        x: root.rem * 6.25;
+                        y: root.rem * 0.75;
+                        width: parent.width - self.x - root.rem * (item.editing ? 6.5 : 5.2);
+                        height: root.rem * 2;
+                        border-radius: root.rem * 0.25;
+                        background: item.editing ? Web.surface : transparent;
+                        name := Text {
+                            x: item.editing ? root.rem * 0.5 : 0px;
+                            width: parent.width - self.x * 2;
+                            height: 100%;
+                            text: item.editing ? item.text : item.label;
+                            font-family: Web.face;
+                            font-size: root.rem;
+                            color: Web.fg;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        if item.editing && item.focus == 3: Rectangle {
+                            x: root.rem * 0.5 + min(name.preferred-width, name.width);
+                            y: root.rem * 0.4;
+                            width: 2px;
+                            height: root.rem * 1.2;
+                            background: Web.fg;
+                        }
+                        if item.focus == 1 || (item.editing && item.focus == 3): Ring { radius: root.rem * 0.25; }
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 100 + k * 10 + (item.editing ? 3 : 1);
+                            veil: false;
+                        }
+                    }
+                    // The switch, or the reset mark and the check.
+                    if !item.editing: CtToggle {
+                        x: parent.width - root.rem * (1 + 3.2);
+                        y: root.rem * 0.9;
+                        rem: root.rem;
+                        on: item.shown;
+                        focused: item.focus == 2;
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 100 + k * 10 + 2;
+                            veil: false;
+                        }
+                    }
+                    for mark[m] in ["reset", "checkmark"]: Rectangle {
+                        visible: item.editing;
+                        x: parent.width - root.rem * (1 + 2 + (1 - m) * 2.5);
+                        y: root.rem * 0.75;
+                        width: root.rem * 2;
+                        height: root.rem * 2;
+                        border-radius: self.width / 2;
+                        background: item.focus == 4 + m ? Web.surface : transparent;
+                        ReferenceIcon {
+                            x: root.rem * 0.375;
+                            y: root.rem * 0.375;
+                            name: mark;
+                            size: root.rem * 1.25;
+                            ink: Web.fg;
+                        }
+                        if item.focus == 4 + m: Ring { radius: parent.border-radius; }
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 100 + k * 10 + 4 + m;
+                            veil: false;
+                        }
+                    }
+                }
+                // The handles' column, one surface over every line, so the
+                // press it holds outlives the lines it moves: a press takes
+                // the catalogue under it up, the arrow carries it, the
+                // release puts it down (`SortableList`'s `PointerSensor`).
+                // Over a handle it lights that line's handle.
+                drag := TouchArea {
+                    property <int> line: clamp(floor(self.mouse-y / (root.rem * 3.5)), 0, root.lines - 1);
+                    property <int> lit: -1;
+                    x: root.rem * 0.75;
+                    width: root.rem * 2;
+                    height: root.rem * root.page.list-h;
+                    mouse-cursor: grab;
+                    changed line => {
+                        if self.has-hover && !self.pressed {
+                            if self.lit >= 0 {
+                                PointerHub.hover("ms-content", 100 + self.lit * 10, false);
+                            }
+                            self.lit = self.line;
+                            PointerHub.hover("ms-content", 100 + self.line * 10, true);
+                        }
+                    }
+                    changed has-hover => {
+                        if self.has-hover {
+                            self.lit = self.line;
+                            PointerHub.hover("ms-content", 100 + self.line * 10, true);
+                        } else if self.lit >= 0 {
+                            PointerHub.hover("ms-content", 100 + self.lit * 10, false);
+                            self.lit = -1;
+                        }
+                    }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.left {
+                            if event.kind == PointerEventKind.down {
+                                ContentDrag.take(self.line, self.mouse-y / root.rem);
+                            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                                ContentDrag.put();
+                            }
+                        }
+                    }
+                    moved => {
+                        ContentDrag.drag(self.mouse-y / root.rem);
+                    }
+                }
+                // The list's scrollbar: 6px of the surface in the 10px it
+                // leaves.
+                if root.scrolled: Rectangle {
+                    x: parent.width - 8px;
+                    y: parent.height * root.page.first / root.page.total;
+                    width: 6px;
+                    height: parent.height * root.lines / root.page.total;
+                    border-radius: 3px;
+                    background: Web.surface;
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------- Akışları süz
+    if root.page.presets-on: Rectangle {
+        y: root.rem * root.page.g2-y;
+        width: root.width;
+        height: root.rem * (root.page.card2-y - root.page.g2-y + root.page.card2-h);
+        Text {
+            y: 0;
+            width: 100%;
+            height: root.rem * 2;
+            text: "Akışları süz";
+            font-family: Web.face;
+            font-size: root.rem * 1.05;
+            font-weight: 600;
+            color: Web.fg;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        Text {
+            y: root.rem * 2.4;
+            width: 100%;
+            height: root.rem * 1.35;
+            text: root.page.presets-scope;
+            font-family: Web.face;
+            font-size: root.rem * 0.9;
+            color: Web.fg;
+            opacity: 0.6;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        Rectangle {
+            y: root.rem * (root.page.card2-y - root.page.g2-y);
+            width: 100%;
+            height: root.rem * root.page.card2-h;
+            border-radius: root.rem * 1.25;
+            background: Web.surface;
+
+            Text {
+                x: root.rem * 1.25;
+                y: root.rem * 1.25;
+                width: root.inner-w;
+                height: root.rem * 17 / 15;
+                text: "Ön Ayarlarınız";
+                font-family: Web.face;
+                font-size: root.rem * 0.875;
+                font-weight: 600;
+                color: Web.fg;
+                vertical-alignment: center;
+                wrap: no-wrap;
+            }
+
+            // The presets, or "Ön Ayarlar Yok".
+            Rectangle {
+                x: root.rem * 1.25;
+                y: root.rem * (1.25 + 17 / 15 + 0.5 + 1.5);
+                width: root.inner-w;
+                height: root.rem * root.page.plist-h;
+                if root.page.presets.length == 0: Rectangle {
+                    border-radius: root.rem * 0.75;
+                    background: Web.surface;
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Ön Ayarlar Yok";
+                        font-family: Web.face;
+                        font-size: root.rem;
+                        font-italic: true;
+                        color: Web.fg;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                for preset[k] in root.page.presets: Rectangle {
+                    y: root.rem * preset.y;
+                    width: 100%;
+                    height: root.rem * preset.h;
+                    border-radius: root.rem * 0.75;
+                    background: preset.focus >= 0 ? Web.surface : transparent;
+                    // `RadioButton`: 1.75rem in a 3px line, the accent
+                    // inside while it is on.
+                    Rectangle {
+                        x: root.rem;
+                        y: root.rem;
+                        width: root.rem * 1.75;
+                        height: self.width;
+                        border-radius: root.rem;
+                        border-width: 3px;
+                        border-color: #60606080;
+                        if preset.selected: Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: root.rem * 1.25;
+                            height: self.width;
+                            border-radius: root.rem * 0.675;
+                            border-width: 2px;
+                            border-color: Web.bg2;
+                            background: Web.accent;
+                        }
+                        if preset.focus == 0: Ring { radius: root.rem; }
+                    }
+                    Text {
+                        x: root.rem * 3.75;
+                        y: root.rem;
+                        width: parent.width - self.x - root.rem * 7;
+                        height: root.rem * 1.4;
+                        text: preset.name;
+                        font-family: Web.face;
+                        font-size: root.rem * 1.1;
+                        font-weight: 500;
+                        color: Web.fg;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        wrap: no-wrap;
+                    }
+                    for word in preset.words: Rectangle {
+                        x: root.rem * (3.75 + word.x);
+                        y: root.rem * word.y;
+                        width: root.rem * word.w;
+                        height: root.rem * (17 + 7.5) / 15 + 2px;
+                        border-radius: root.rem * 0.25;
+                        border-width: 1px;
+                        border-color: Web.surface;
+                        background: word.include ? #22b36533 : #dc262633;
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: word.text;
+                            font-family: Web.face;
+                            font-size: root.rem * 0.875;
+                            color: word.include ? Web.action : #dc2626;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                    }
+                    PointerTarget {
+                        zone: "ms-content";
+                        index: 1000 + k * 10;
+                        veil: false;
+                    }
+                    // `.action`: "Sil", seen on the line under the remote
+                    // or the hand.
+                    Rectangle {
+                        x: parent.width - root.rem * 1 - self.width;
+                        y: root.rem;
+                        width: root.rem * (1 + 1 + 0.5 + 1) + sil.preferred-width;
+                        height: root.rem * (7.5 * 2 + 17) / 15;
+                        border-radius: root.rem * 0.75;
+                        opacity: preset.focus >= 0 ? 1 : 0;
+                        background: preset.focus == 1 ? #dc262626 : transparent;
+                        ReferenceIcon {
+                            x: root.rem;
+                            y: (parent.height - self.height) / 2;
+                            name: "bin";
+                            size: root.rem;
+                            ink: #dc2626;
+                        }
+                        sil := Text {
+                            x: root.rem * 2.5;
+                            height: 100%;
+                            text: "Sil";
+                            font-family: Web.face;
+                            font-size: root.rem * 0.875;
+                            font-weight: 500;
+                            color: #dc2626;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                        if preset.focus == 1: Ring { radius: parent.border-radius; }
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 1000 + k * 10 + 1;
+                            veil: false;
+                        }
+                    }
+                }
+            }
+
+            // "Yeni Ön Ayar Oluştur".
+            if !root.page.form-open: Rectangle {
+                x: root.rem * 1.25;
+                y: root.rem * (1.25 + 17 / 15 + 0.5 + 1.5 + root.page.plist-h + 1.5);
+                width: root.rem * (1.5 + 1 + 0.5 + 1.5) + 4px + create.preferred-width;
+                height: root.rem * 38 / 15;
+                border-radius: root.rem * 1.5;
+                background: root.page.create-focus ? transparent : Web.action;
+                border-width: 2px;
+                border-color: root.page.create-focus ? Web.fg : transparent;
+                ReferenceIcon {
+                    x: root.rem * 1.5 + 2px;
+                    y: (parent.height - self.height) / 2;
+                    name: "add";
+                    size: root.rem;
+                    ink: Web.fg;
+                }
+                create := Text {
+                    x: root.rem * 3 + 2px;
+                    height: 100%;
+                    text: "Yeni Ön Ayar Oluştur";
+                    font-family: Web.face;
+                    font-size: root.rem;
+                    color: Web.fg;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                PointerTarget {
+                    zone: "ms-content";
+                    index: 2000;
+                    veil: false;
+                }
+            }
+
+            // `CreatePreset`.
+            if root.page.form-open: Rectangle {
+                x: root.rem * 1.25;
+                y: root.rem * (1.25 + 17 / 15 + 0.5 + 1.5 + root.page.plist-h + 1.5);
+                width: root.inner-w;
+                height: root.rem * (root.page.actions-y + 2.75);
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Web.surface;
+                }
+                Text {
+                    y: root.rem * (1.5 + 1 / 15);
+                    width: 100%;
+                    height: root.rem * 17 / 15;
+                    text: "Yeni Ön Ayar Oluştur";
+                    font-family: Web.face;
+                    font-size: root.rem * 0.875;
+                    font-weight: 600;
+                    color: Web.fg;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                for group[g] in [
+                    { label: "Ön Ayar Adı", y: 4.2 },
+                    { label: "Dahil Et", y: root.page.inc-y },
+                    { label: "Hariç Tut", y: root.page.exc-y },
+                ]: Rectangle {
+                    y: root.rem * group.y;
+                    height: root.rem * (1.2688 + 0.5 + 3);
+                    Text {
+                        y: 0;
+                        width: 100%;
+                        height: root.rem * 1.2688;
+                        text: group.label;
+                        font-family: Web.face;
+                        font-size: root.rem * 0.875;
+                        color: Web.fg;
+                        opacity: 0.6;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+                    Field {
+                        y: root.rem * 1.7688;
+                        width: 100%;
+                        rem: root.rem;
+                        text: g == 0 ? root.page.form-name : g == 1 ? root.page.inc-text : root.page.exc-text;
+                        placeholder: g == 0 ? "Ön Ayar Adını Girin" : g == 1 ? "Dahil edilecek etiketi girin" : "Hariç tutulacak etiketi girin";
+                        focused: root.page.form-at == (g == 0 ? "name" : g == 1 ? "inc-input" : "exc-input");
+                        end: g == 0 ? 0px : root.rem * 2.75;
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 3000 + (g == 0 ? 0 : g == 1 ? 1 : 3);
+                            veil: false;
+                        }
+                    }
+                    // `.add`: 2.25rem round, its check at 0.6.
+                    if g > 0: Rectangle {
+                        x: parent.width - root.rem * 0.3 - 2px - self.width;
+                        y: root.rem * 1.7688 + (root.rem * 3 - self.height) / 2;
+                        width: root.rem * 2.25;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        property <bool> focused: root.page.form-at == (g == 1 ? "inc-add" : "exc-add");
+                        background: focused ? Web.surface : transparent;
+                        ReferenceIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "checkmark";
+                            size: root.rem * 1.15;
+                            ink: Web.fg;
+                            opacity: parent.focused ? 1 : 0.6;
+                        }
+                        if focused: Ring { radius: parent.border-radius; }
+                        PointerTarget {
+                            zone: "ms-content";
+                            index: 3000 + (g == 1 ? 2 : 4);
+                            veil: false;
+                        }
+                    }
+                }
+                // The tags, laid out by the application under their field.
+                for tag[k] in root.page.tags: Rectangle {
+                    x: root.rem * tag.x;
+                    y: root.rem * tag.y;
+                    width: root.rem * tag.w;
+                    height: root.rem * 2.75;
+                    border-radius: self.height / 2;
+                    background: tag.selected ? (tag.include ? #22b36533 : #dc262633) : Web.surface;
+                    Text {
+                        x: root.rem * 1.25;
+                        width: parent.width - self.x - (tag.custom ? root.rem * 2.65 : root.rem * 1.25);
+                        height: 100%;
+                        text: tag.text;
+                        font-family: Web.face;
+                        font-size: root.rem;
+                        font-weight: 500;
+                        color: tag.selected ? (tag.include ? #7ad1a2f5 : #ea7d7df5) : Web.fg;
+                        horizontal-alignment: tag.custom ? left : center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        wrap: no-wrap;
+                    }
+                    // A custom one's remove mark (`.remove-tag`: 2rem, its
+                    // cross 0.85rem at 0.7), 0.4rem from its end.
+                    if tag.custom: Rectangle {
+                        x: parent.width - root.rem * 0.4 - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: root.rem * 2;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: tag.focused ? Web.surface : transparent;
+                        ReferenceIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "close";
+                            size: root.rem * 0.85;
+                            ink: Web.fg;
+                            opacity: tag.focused ? 1 : 0.7;
+                        }
+                    }
+                    if tag.focused: Ring { radius: parent.border-radius; }
+                    PointerTarget {
+                        zone: "ms-content";
+                        index: 3000 + (tag.include ? 100 : 200) + tag.index;
+                        veil: false;
+                    }
+                }
+                // "İptal" and "Oluştur", at the right.
+                HorizontalLayout {
+                    x: parent.width - self.preferred-width;
+                    y: root.rem * root.page.actions-y;
+                    width: self.preferred-width;
+                    height: root.rem * 2.75;
+                    spacing: root.rem * 0.5;
+                    FormButton {
+                        rem: root.rem;
+                        icon: "close";
+                        label: "İptal";
+                        focused: root.page.form-at == "cancel";
+                        target: 3005;
+                    }
+                    FormButton {
+                        rem: root.rem;
+                        icon: "checkmark";
+                        label: "Oluştur";
+                        primary: true;
+                        enabled: root.page.form-ready;
+                        focused: root.page.form-at == "create";
+                        target: 3006;
+                    }
+                }
+            }
+        }
+    }
+
+}

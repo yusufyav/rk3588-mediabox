@@ -214,9 +214,25 @@ impl Aim {
     }
 }
 
-/// A grid target's index, as the interface sends it: row * 100 + column.
-pub fn cell(index: usize) -> (usize, usize) {
-    (index / 100, index % 100)
+/// A shelf's row is this far apart in its targets' index (ui/components.slint
+/// `Rail`): a shelf holds more than a hundred posters -- "İzlemeye devam
+/// edin" holds the account's hundred, and its "Tümünü Gör" is one past them
+/// -- so at a hundred apart the last of one shelf was the first of the next.
+pub const SHELF_STRIDE: usize = 10_000;
+
+/// A grid target's row and column, as the interface sends its index: row *
+/// 100 + column, a shelf's row * [`SHELF_STRIDE`] + column.
+pub fn cell_in(zone: Zone, index: usize) -> (usize, usize) {
+    let stride = row_stride(zone);
+    (index / stride, index % stride)
+}
+
+/// How far apart a zone's rows are in its targets' index.
+fn row_stride(zone: Zone) -> usize {
+    match zone {
+        Zone::Shelves | Zone::PosterDismiss | Zone::PosterMenu => SHELF_STRIDE,
+        _ => 100,
+    }
 }
 
 /// A group of pointer targets, as ui/pointer.slint names them.
@@ -269,8 +285,8 @@ pub enum Zone {
     /// is up.
     FramePlaces,
     FrameSearch,
-    /// A poster of a shelf (row * 100 + column; one past the last poster is
-    /// "Tümünü Gör"): the board's, or the search's results.
+    /// A poster of a shelf (row * [`SHELF_STRIDE`] + column; one past the
+    /// last poster is "Tümünü Gör"): the board's, or the search's results.
     Shelves,
     /// A poster of a grid: Discover's, or the library's.
     Grid,
@@ -282,6 +298,16 @@ pub enum Zone {
     MsCategories,
     MsControls,
     MsOptions,
+    /// A stop of a control's scale ("Arayüzü yakınlaştır"): row * 10 +
+    /// stop. A click takes that stop, as the reference's `Scale` does.
+    MsStops,
+    /// "Günün Seçimi katalogları" over the settings: "Varsayılanı kullan"
+    /// (0), the close mark (1), the search (2), a chosen one's remove mark
+    /// (100 + its place) and a catalogue's card (1000 + its entry).
+    SpotPicker,
+    /// "İçerik": its tabs, its catalogues' parts, its presets, and the form
+    /// that makes one (`App::content_point` reads the index).
+    MsContent,
     /// A title's page: its action row, its sources, its episodes; the
     /// provider filter above the sources and its list; the season bar's
     /// "Önceki" (0), "Sonraki" (1) and the season's name (2); an episode's
@@ -298,10 +324,14 @@ pub enum Zone {
     /// remote's Back does.
     Shield,
     /// A poster's menu on the board, and the cross and the menu mark on a
-    /// focused "İzlemeye devam edin" poster (row * 100 + column).
+    /// focused "İzlemeye devam edin" poster (row * [`SHELF_STRIDE`] + column).
     MediaMenu,
     PosterDismiss,
     PosterMenu,
+    /// "Günün Seçimi" on the board: the title (0), "İzle" (1), the library
+    /// (2), the trailer (3), the pager's previous (4), next (5) and pause
+    /// (6), and a slide's segment (100 + the slide).
+    SpotButtons,
     /// Discover's dropdowns, the open one's options, and the buttons under
     /// the focused title's record.
     DiscoverFilters,
@@ -395,6 +425,9 @@ impl Zone {
             "ms-categories" => Zone::MsCategories,
             "ms-controls" => Zone::MsControls,
             "ms-options" => Zone::MsOptions,
+            "ms-stops" => Zone::MsStops,
+            "spot-picker" => Zone::SpotPicker,
+            "ms-content" => Zone::MsContent,
             "detail-actions" => Zone::DetailActions,
             "detail-sources" => Zone::DetailSources,
             "detail-episodes" => Zone::DetailEpisodes,
@@ -404,6 +437,7 @@ impl Zone {
             "detail-marks" => Zone::DetailMarks,
             "shield" => Zone::Shield,
             "media-menu" => Zone::MediaMenu,
+            "spot-buttons" => Zone::SpotButtons,
             "poster-dismiss" => Zone::PosterDismiss,
             "poster-menu" => Zone::PosterMenu,
             "discover-filters" => Zone::DiscoverFilters,
@@ -470,6 +504,9 @@ impl Zone {
             Zone::SearchKeys | Zone::SearchList => (Some(Route::Search), Layer::Choice),
             Zone::MsCategories | Zone::MsControls => (Some(Route::MediaSettings), Layer::Screen),
             Zone::MsOptions => (Some(Route::MediaSettings), Layer::Choice),
+            Zone::MsStops => (Some(Route::MediaSettings), Layer::Screen),
+            Zone::SpotPicker => (Some(Route::MediaSettings), Layer::Choice),
+            Zone::MsContent => (Some(Route::MediaSettings), Layer::Screen),
             Zone::DetailActions
             | Zone::DetailSources
             | Zone::DetailEpisodes
@@ -481,6 +518,7 @@ impl Zone {
             Zone::Shield => (None, Layer::Choice),
             Zone::PosterDismiss | Zone::PosterMenu => (Some(Route::Media), Layer::Screen),
             Zone::MediaMenu => (Some(Route::Media), Layer::Choice),
+            Zone::SpotButtons => (Some(Route::Media), Layer::Screen),
             Zone::DiscoverFilters | Zone::DiscoverPanel => (Some(Route::Discover), Layer::Screen),
             Zone::DiscoverOptions => (Some(Route::Discover), Layer::Choice),
             Zone::LibraryFilters | Zone::LibraryMark => (Some(Route::Library), Layer::Screen),
@@ -561,6 +599,8 @@ impl Zone {
             // cross is the menu's "Vazgeç".
             Zone::PosterMenu | Zone::LibraryMark => Activation::OpenMenu,
             Zone::PosterDismiss => Activation::DismissPoster,
+            // A scale's stop is taken where it is clicked.
+            Zone::MsStops => Activation::Stop,
             // Read, not operated: hover moves the column, a click is nothing.
             Zone::DiagnosticsGroups => Activation::Nothing,
             _ => Activation::Key(InputAction::Ok),
@@ -597,7 +637,7 @@ impl Zone {
                 vertical: Some(Lane::vertical(Zone::Shelves)),
                 horizontal: Some(Lane {
                     zone: Zone::Shelves,
-                    lane: i32::try_from(cell(index).0).unwrap_or(-1),
+                    lane: i32::try_from(cell_in(self, index).0).unwrap_or(-1),
                     axis: Axis::Horizontal,
                 }),
             },
@@ -654,6 +694,9 @@ pub fn zone_name(zone: Zone) -> &'static str {
         Zone::MsCategories => "ms-categories",
         Zone::MsControls => "ms-controls",
         Zone::MsOptions => "ms-options",
+        Zone::MsStops => "ms-stops",
+        Zone::SpotPicker => "spot-picker",
+        Zone::MsContent => "ms-content",
         Zone::DetailActions => "detail-actions",
         Zone::DetailSources => "detail-sources",
         Zone::DetailEpisodes => "detail-episodes",
@@ -663,6 +706,7 @@ pub fn zone_name(zone: Zone) -> &'static str {
         Zone::DetailMarks => "detail-marks",
         Zone::Shield => "shield",
         Zone::MediaMenu => "media-menu",
+        Zone::SpotButtons => "spot-buttons",
         Zone::PosterDismiss => "poster-dismiss",
         Zone::PosterMenu => "poster-menu",
         Zone::DiscoverFilters => "discover-filters",
@@ -765,7 +809,7 @@ impl Lanes {
             return Lanes::default();
         };
         match usize::try_from(lane) {
-            Ok(row) => zone.lanes(row * 100),
+            Ok(row) => zone.lanes(row * row_stride(zone)),
             Err(_) => Lanes {
                 vertical: zone.lanes(0).vertical,
                 horizontal: None,
@@ -816,6 +860,8 @@ pub enum Activation {
     Key(mediabox_core::InputAction),
     OpenMenu,
     DismissPoster,
+    /// The stop clicked on a scale, taken.
+    Stop,
     Nothing,
 }
 
@@ -1673,7 +1719,7 @@ mod tests {
     const W: f32 = 1920.0;
     const H: f32 = 1080.0;
 
-    const ALL_ZONES: [Zone; 71] = [
+    const ALL_ZONES: [Zone; 75] = [
         Zone::DetailActions,
         Zone::DetailSources,
         Zone::DetailEpisodes,
@@ -1685,6 +1731,7 @@ mod tests {
         Zone::MediaMenu,
         Zone::PosterDismiss,
         Zone::PosterMenu,
+        Zone::SpotButtons,
         Zone::DiscoverFilters,
         Zone::DiscoverOptions,
         Zone::DiscoverPanel,
@@ -1722,6 +1769,9 @@ mod tests {
         Zone::MsCategories,
         Zone::MsControls,
         Zone::MsOptions,
+        Zone::MsStops,
+        Zone::SpotPicker,
+        Zone::MsContent,
         Zone::Sheet,
         Zone::AccountForm,
         Zone::AccountKeys,
@@ -1766,6 +1816,7 @@ mod tests {
             include_str!("../ui/discover.slint"),
             include_str!("../ui/library.slint"),
             include_str!("../ui/media_settings.slint"),
+            include_str!("../ui/content_settings.slint"),
             include_str!("../ui/detail.slint"),
             include_str!("../ui/pointer.slint"),
             include_str!("../ui/account.slint"),
@@ -2025,7 +2076,8 @@ mod tests {
         assert_eq!(Aim::set(&mut at, 1, false), Aim::Refused);
         assert_eq!(at, 3);
         assert!(Aim::Moved.taken() && Aim::Here.taken() && !Aim::Refused.taken());
-        assert_eq!(cell(304), (3, 4));
+        assert_eq!(cell_in(Zone::Grid, 304), (3, 4));
+        assert_eq!(cell_in(Zone::Shelves, 100), (0, 100));
     }
 
     fn on(route: Route) -> Context {
@@ -2473,7 +2525,7 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    const SHELF: Hit = Hit::Target(Zone::Shelves, 203);
+    const SHELF: Hit = Hit::Target(Zone::Shelves, 20_003);
 
     fn pressed(at: (f32, f32), hit: Hit) -> (Gesture, Context) {
         let context = on(Route::Media);
@@ -2490,12 +2542,12 @@ mod tests {
         let (mut gesture, context) = pressed((100.0, 100.0), SHELF);
         gesture.release(Instant::now());
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
         assert_eq!(gesture.phase(), Phase::Idle);
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing,
             "a second release is nothing"
         );
@@ -2513,8 +2565,8 @@ mod tests {
         assert!(slop(720.0) > 6.0_f32.hypot(4.5));
         gesture.release(now);
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
     }
 
@@ -2541,7 +2593,7 @@ mod tests {
         );
         gesture.release(now + Duration::from_millis(200));
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing,
             "the poster under the drag is not opened"
         );
@@ -2595,15 +2647,15 @@ mod tests {
         let (mut gesture, context) = pressed((100.0, 100.0), SHELF);
         gesture.release(Instant::now());
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 204, context),
+            gesture.target_up(Zone::Shelves, 20_004, context),
             Step::Nothing
         );
         assert_eq!(gesture.target_up(Zone::Grid, 203, context), Step::Nothing);
         // And the press is still waiting for its own target, which is the
         // only click it can be.
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
     }
 
@@ -2618,8 +2670,8 @@ mod tests {
         gesture.release(Instant::now());
         gesture.hit(SHELF, context);
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
         gesture.press((10.0, 10.0), context, 720.0);
         gesture.motion((10.0, 90.0), Instant::now());
@@ -2630,7 +2682,7 @@ mod tests {
             "let go before the drag began"
         );
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing
         );
     }
@@ -2645,7 +2697,7 @@ mod tests {
             layer: Layer::Choice,
             ..on(Route::Media)
         };
-        assert_eq!(gesture.target_up(Zone::Shelves, 203, other), Step::Nothing);
+        assert_eq!(gesture.target_up(Zone::Shelves, 20_003, other), Step::Nothing);
         // And a target named on another panel is not taken.
         let mut gesture = Gesture::default();
         gesture.press((1.0, 1.0), on(Route::Media), 720.0);
@@ -2672,7 +2724,7 @@ mod tests {
         assert!(!gesture.settle(), "settled once");
         // Whatever a target's release says afterwards is no click.
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing
         );
         let lane = Lane::vertical(Zone::Shelves);
@@ -2694,12 +2746,12 @@ mod tests {
         // Slint, in queue order: the press's target, then its release.
         assert_eq!(gesture.hit(SHELF, context), Step::Nothing);
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
         assert!(!gesture.settle(), "nothing left to settle");
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing,
             "once"
         );
@@ -2709,8 +2761,8 @@ mod tests {
         gesture.release(Instant::now());
         assert!(!gesture.settle());
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
-            Step::Click(Zone::Shelves, 203)
+            gesture.target_up(Zone::Shelves, 20_003, context),
+            Step::Click(Zone::Shelves, 20_003)
         );
         // A surface's ground, the film's bar: not this settle's either.
         let (mut gesture, _) = pressed((100.0, 100.0), Hit::Area(Lanes::default()));
@@ -2850,13 +2902,13 @@ mod tests {
     fn a_hold_is_offered_only_to_a_still_press_and_then_is_no_click() {
         let (mut gesture, context) = pressed((100.0, 100.0), SHELF);
         let id = gesture.id();
-        assert_eq!(gesture.holding(id), Some((Zone::Shelves, 203)));
+        assert_eq!(gesture.holding(id), Some((Zone::Shelves, 20_003)));
         assert_eq!(gesture.holding(id - 1), None, "an older press's timer");
         gesture.held();
         assert_eq!(gesture.holding(id), None);
         gesture.release(Instant::now());
         assert_eq!(
-            gesture.target_up(Zone::Shelves, 203, context),
+            gesture.target_up(Zone::Shelves, 20_003, context),
             Step::Nothing
         );
         let (mut gesture, _) = pressed((100.0, 100.0), SHELF);
@@ -3099,13 +3151,13 @@ mod tests {
     /// lists drawn as windows of rows move by rows.
     #[test]
     fn targets_lie_on_their_surfaces() {
-        let poster = Zone::Shelves.lanes(305);
+        let poster = Zone::Shelves.lanes(30_005);
         assert_eq!(poster.vertical, Some(Lane::vertical(Zone::Shelves)));
         assert_eq!(
             poster.horizontal.map(|lane| (lane.lane, lane.axis)),
             Some((3, Axis::Horizontal))
         );
-        assert_eq!(Zone::PosterMenu.lanes(305), poster);
+        assert_eq!(Zone::PosterMenu.lanes(30_005), poster);
         assert_eq!(
             Zone::LibraryMark.lanes(7).vertical,
             Some(Lane::vertical(Zone::Grid))

@@ -503,8 +503,8 @@ fn a_pointer_reaches_what_each_screen_draws_and_nothing_else() {
     );
     assert!(zones(&reached).contains("frame-places"));
     assert!(
-        zones(&reached).contains("back"),
-        "the frame's mark is the way back"
+        zones(&reached).contains("go-home"),
+        "the frame's mark is the way home"
     );
 
     // ------------------------------------- the board, the search, settings
@@ -512,8 +512,8 @@ fn a_pointer_reaches_what_each_screen_draws_and_nothing_else() {
         ui.set_screen(screen.into());
         let reached = panel.reach();
         assert!(
-            zones(&reached).contains("back"),
-            "{screen}: the frame's mark is the way back"
+            zones(&reached).contains("go-home"),
+            "{screen}: the frame's mark is the way home"
         );
         assert!(
             zones(&reached).contains("frame-places"),
@@ -533,7 +533,7 @@ fn a_pointer_reaches_what_each_screen_draws_and_nothing_else() {
     ui.set_search_editing(false);
     let reached = panel.reach();
     assert!(!zones(&reached).contains("search-keys") && !zones(&reached).contains("shield"));
-    assert!(zones(&reached).contains("back") && zones(&reached).contains("frame-search"));
+    assert!(zones(&reached).contains("go-home") && zones(&reached).contains("frame-search"));
 
     // ------------------------------------------------- a film Kodi plays
     ui.set_screen("now-playing".into());
@@ -824,7 +824,7 @@ fn a_pointer_moves_only_the_surface_it_drags_and_the_remote_brings_it_back() {
     panel.settle();
     let shelves = indices(&panel.reach(), "shelves");
     assert!(
-        shelves.contains(&0) && shelves.contains(&100),
+        shelves.contains(&0) && shelves.contains(&(crate::pointer::SHELF_STRIDE as i32)),
         "{shelves:?}"
     );
     assert!(!shelves.contains(&24), "{shelves:?}");
@@ -851,14 +851,14 @@ fn a_pointer_moves_only_the_surface_it_drags_and_the_remote_brings_it_back() {
         "the shelf's end is what is shown: {shown:?}"
     );
     assert!(
-        shelves.contains(&100) && !shelves.contains(&124),
+        shelves.contains(&(crate::pointer::SHELF_STRIDE as i32)) && !shelves.contains(&(crate::pointer::SHELF_STRIDE as i32 + 24)),
         "{shelves:?}"
     );
     // The board down: the last shelf in reach, the first gone.
     panel.pan("shelves", -1, 6, 0.0, -20_000.0);
     let shelves = indices(&panel.reach(), "shelves");
-    assert!(shelves.iter().any(|i| i / 100 == 3), "{shelves:?}");
-    assert!(!shelves.iter().any(|i| i / 100 == 0), "{shelves:?}");
+    assert!(shelves.iter().any(|i| i / crate::pointer::SHELF_STRIDE as i32 == 3), "{shelves:?}");
+    assert!(!shelves.iter().any(|i| i / crate::pointer::SHELF_STRIDE as i32 == 0), "{shelves:?}");
 
     // -------------------------------------------------- the library's grid
     ui.set_screen("library".into());
@@ -3017,4 +3017,185 @@ fn shots_family() {
 
 thread_local! {
     static SHOT_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
+
+/// "Tümünü Gör" on "İzlemeye devam edin" clicked when the account has a
+/// hundred titles unfinished, which is all the media core lists: the library
+/// opens on that section. Its target was row * 100 + the shelf's length, so
+/// at a hundred it was the next shelf's first poster, and the click opened
+/// that title instead.
+#[test]
+fn a_click_on_see_all_of_a_hundred_unfinished_opens_them_in_the_library() {
+    use crate::pointer::Zone;
+    let (ui, _scratch) = driven();
+    let previews: Vec<serde_json::Value> = (0..100)
+        .map(|n| serde_json::json!({"id": format!("tt{n:07}"), "type": "movie", "name": format!("Film {n}")}))
+        .collect();
+    let listing: crate::model::LibraryListing =
+        serde_json::from_value(serde_json::json!({"configured": true, "continueWatching": previews}))
+            .expect("a listing");
+    app(|app| {
+        app.library_listing = Some(listing);
+        app.show_board();
+        app.open(crate::route::Route::Media);
+    });
+    settle(&ui);
+    let see_all = (0..H as usize / 4)
+        .flat_map(|y| (0..W as usize / 4).map(move |x| ((x * 4) as f32, (y * 4) as f32)))
+        .find(|&(x, y)| {
+            point(&ui, x, y);
+            app(|app| app.pointer_lit) == Some((Zone::Shelves, 100))
+        })
+        .expect("\"Tümünü Gör\" is on the panel at row 0, column 100");
+    point(&ui, see_all.0, see_all.1);
+    for pressed in [true, false] {
+        app(|app| app.pointer_button(pressed));
+        crate::platform::deliver_pointer(ui.window());
+    }
+    settle(&ui);
+    app(|app| {
+        assert_eq!(app.route(), crate::route::Route::Library);
+        assert_eq!(
+            app.library.sections[app.library.tab].kind,
+            crate::screens::library::SectionKind::Continuing
+        );
+        assert_eq!(app.library.items().len(), 100);
+    });
+}
+
+/// A press on an "İzlemeye devam edin" poster, and before the release a
+/// library answer that takes that title away and moves the next one into
+/// its place: the release is no click, and no title is opened -- not the
+/// one pressed, which is gone, nor the one now under the hand.
+#[test]
+fn a_release_over_a_place_a_load_gave_to_another_title_is_no_click() {
+    use crate::pointer::Zone;
+    let (ui, _scratch) = driven();
+    let listing = |ids: &[&str]| -> crate::model::LibraryListing {
+        let previews: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "type": "movie", "name": format!("Film {id}")}))
+            .collect();
+        serde_json::from_value(serde_json::json!({"configured": true, "continueWatching": previews})).expect("a listing")
+    };
+    app(|app| {
+        app.library_listing = Some(listing(&["tt0000001", "tt0000002", "tt0000003"]));
+        app.show_board();
+        app.open(crate::route::Route::Media);
+    });
+    settle(&ui);
+    let first = (0..H as usize / 4)
+        .flat_map(|y| (0..W as usize / 4).map(move |x| ((x * 4) as f32, (y * 4) as f32)))
+        .find(|&(x, y)| {
+            point(&ui, x, y);
+            app(|app| app.pointer_lit) == Some((Zone::Shelves, 0))
+        })
+        .expect("the first unfinished title is on the panel");
+    point(&ui, first.0, first.1);
+    app(|app| app.pointer_button(true));
+    crate::platform::deliver_pointer(ui.window());
+    app(|app| {
+        app.library_listing = Some(listing(&["tt0000002", "tt0000003"]));
+        app.show_board();
+        assert_eq!(app.media.item_at(0, 0).map(|item| item.id.as_str()), Some("tt0000002"));
+    });
+    app(|app| app.pointer_button(false));
+    crate::platform::deliver_pointer(ui.window());
+    settle(&ui);
+    app(|app| assert_eq!(app.route(), crate::route::Route::Media, "a title was opened"));
+}
+
+/// The board asked for from the home screen and not up yet: a click on
+/// another of the home screen's tiles is that tile's, once. The board is
+/// not put up afterwards, and the click is not kept as an Ok for it.
+#[test]
+fn a_click_on_the_home_screen_while_the_board_comes_is_the_home_screens() {
+    let (ui, _scratch) = driven();
+    app(|app| {
+        let none = crate::model::DisplayStatus { owner: None, applications: Vec::new() };
+        app.home.set_apps(crate::state::app_tiles_from(&none));
+        ui.set_apps(slint::ModelRc::from(app.home.app_tiles.clone()));
+        app.go_home();
+    });
+    settle(&ui);
+    app(|app| {
+        assert_eq!(app.route(), crate::route::Route::Home);
+        let settings = app.home.apps.iter().position(|tile| tile.id == "settings").expect("the settings tile");
+        app.open_media_from_home();
+        assert!(app.board_gate.waiting(), "nothing planned yet: the board is waited for");
+        app.pointer_click(crate::pointer::Zone::HomeApps, settings);
+        assert!(!app.board_gate.waiting(), "the click ended the wait");
+        assert_eq!(app.route(), crate::route::Route::Settings, "the tile clicked is the one opened");
+        // The wait's deadline, or the board's answers, come after it.
+        assert!(!app.board_settle(true));
+        app.paint();
+        assert_eq!(app.route(), crate::route::Route::Settings);
+    });
+}
+
+/// A board on the panel with only "İzlemeye devam edin" on it: a library
+/// answer emptying it while the load is still on keeps the shelf's place
+/// with none of its titles; the load ending with nothing takes the place.
+#[test]
+fn a_board_emptied_while_it_loads_keeps_its_places_until_the_load_ends_empty() {
+    let (ui, _scratch) = driven();
+    let listing = |ids: &[&str]| -> crate::model::LibraryListing {
+        let previews: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "type": "movie", "name": format!("Film {id}")}))
+            .collect();
+        serde_json::from_value(serde_json::json!({"configured": true, "continueWatching": previews})).expect("a listing")
+    };
+    app(|app| {
+        app.library_listing = Some(listing(&["tt0000001", "tt0000002"]));
+        app.show_board();
+        app.open(crate::route::Route::Media);
+    });
+    settle(&ui);
+    app(|app| {
+        assert_eq!(app.media.shown().len(), 1);
+        app.board_pending = true;
+        app.library_listing = Some(listing(&[]));
+        app.show_board();
+        assert_eq!(app.media.shown().len(), 1, "the place is kept while the load is on");
+        assert!(app.media.shown()[0].items.is_empty(), "and none of the titles it no longer has");
+        app.board_pending = false;
+        app.show_board();
+        assert!(app.media.shown().is_empty(), "the load ended with nothing: nothing is shown");
+    });
+}
+
+/// The board come back to with the remote kept on its fifth shelf: the
+/// shelves around it are its first screen, and one of them still to answer
+/// holds the board, however the first three shelves of the plan are.
+#[test]
+fn the_first_screen_waits_for_the_catalogues_where_the_remote_is_kept() {
+    use crate::spotlight::Answer;
+    let (_ui, _scratch) = driven();
+    let row = |id: &str, items: usize| -> crate::model::CatalogRow {
+        let items: Vec<serde_json::Value> =
+            (0..items).map(|i| serde_json::json!({"id": format!("{id}{i}"), "type": "movie", "name": "x"})).collect();
+        serde_json::from_value(serde_json::json!({
+            "addonId": "addon", "catalogId": id, "type": "movie", "name": id, "items": items
+        }))
+        .unwrap()
+    };
+    app(|app| {
+        app.library_listing =
+            Some(serde_json::from_value(serde_json::json!({"configured": true, "continueWatching": []})).unwrap());
+        app.board = vec![row("a", 5), row("b", 5), row("c", 5), row("d", 5), row("e", 5), row("f", 0)];
+        app.board_answered = vec![Answer::Ready, Answer::Ready, Answer::Ready, Answer::Ready, Answer::Ready, Answer::Waiting];
+        app.board_pending = true;
+        app.show_board();
+        for _ in 0..4 {
+            assert!(app.media.step(0, 1));
+        }
+        assert_eq!(app.media.row(), 4);
+        assert!(!app.board_first_screen(), "the sixth shelf is on the first screen and has not answered");
+        app.board[5] = row("f", 5);
+        app.board_answered[5] = Answer::Ready;
+        app.show_board();
+        assert_eq!(app.media.row(), 4);
+        assert!(app.board_first_screen());
+    });
 }

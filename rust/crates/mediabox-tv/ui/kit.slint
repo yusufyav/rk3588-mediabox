@@ -1017,14 +1017,14 @@ export component DeviceToast inherits Rectangle {
     in property <bool> shown;
     in property <length> screen-width;
 
-    property <length> glyph: Metrics.vh * 0.045;
-    property <length> pad: Metrics.vh * 0.018;
+    property <length> glyph: Metrics.uh * 0.045;
+    property <length> pad: Metrics.uh * 0.018;
 
     width: max(glyph + pad * 2.4, name.preferred-width + pad * 2);
     height: glyph + name.preferred-height + pad * 2.5;
     x: screen-width - Metrics.safe-x - self.width;
     y: Metrics.safe-y;
-    border-radius: Metrics.vh * 0.017;
+    border-radius: Metrics.uh * 0.017;
     background: #00000099;
     transform-origin: { x: self.width / 2, y: self.height / 2 };
     opacity: shown ? 1 : 0;

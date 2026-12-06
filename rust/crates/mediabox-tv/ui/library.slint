@@ -35,19 +35,23 @@ export component Library inherits Rectangle {
     in property <int> index;
     in property <int> columns;
 
-    // Measured off a 4K capture of the reference's desktop library: its rem
-    // there is 2.75rem = 3.33% of the height, so W/146.6; the dropdown 5.13%
-    // in and 8.52% down, 8.8% by 3.33%; the chips 2.4rem after it; the grid
-    // the same as its Discover's.
-    property <length> rem: root.width / 146.6;
-    property <length> filters-x: root.width * 0.0513;
-    property <length> filters-y: root.height * 0.0852;
-    property <length> filters-h: root.height * 0.0333;
-    property <length> grid-x: root.width * 0.0586;
-    property <length> grid-top: root.height * 0.153;
-    property <length> art-w: root.width * 0.087;
-    property <length> cell-w: root.width * 0.1047;
-    property <length> cell-h: root.height * 0.307;
+    // routes/Library/styles.less, in rem: under the bar (5.5rem) and right
+    // of the places (6rem), the filters 1.5rem in -- 2.75rem high, 1.5rem
+    // apart --, the grid under them 1.5rem in from both sides, its scroll
+    // bar inside, as many across as the viewport's width gives, 0.5rem
+    // apart.
+    property <length> rem: Metrics.rem;
+    property <length> nav-h: rem * 5.5;
+    property <length> filters-x: rem * 7.5;
+    property <length> filters-y: nav-h + rem * 1.5;
+    property <length> filters-h: rem * 2.75;
+    property <length> grid-x: rem * 7.5;
+    property <length> grid-top: nav-h + rem * 5.75;
+    property <length> grid-w: root.width - grid-x - rem * 1.5 - Metrics.scrollbar;
+    property <length> gap: rem * 0.5;
+    property <length> cell-w: (grid-w - gap * (columns - 1)) / max(1, columns);
+    property <length> cell-h: (cell-w - rem * 2) * 1.464 + rem * 6 + gap;
+    property <length> art-w: cell-w - rem * 2;
     property <length> viewport-h: root.height - grid-top;
     property <bool> on-grid: zone == 1 || zone == 2;
     // Kept on the row the remote was last on whichever zone it is in, as
@@ -56,7 +60,7 @@ export component Library inherits Rectangle {
     pan := PanState {
         surface: "grid";
         item: cell-h;
-        remote: clamp(Math.floor(index / columns) * cell-h - cell-h * 0.1, 0px, self.limit);
+        remote: clamp(Math.floor(index / columns) * cell-h, 0px, self.limit);
         limit: max(0px, Math.ceil(items.length / columns) * cell-h - viewport-h);
         remote-duration: Theme.glide;
     }
@@ -67,37 +71,38 @@ export component Library inherits Rectangle {
 
     // ---------------------------------------------------------------- the grid
     grid := Rectangle {
-        x: grid-x - Metrics.focus-room;
-        y: grid-top - Metrics.focus-room;
-        width: root.width - self.x;
-        height: viewport-h + Metrics.focus-room;
+        x: grid-x;
+        y: grid-top;
+        width: grid-w;
+        height: viewport-h;
         clip: true;
 
         PointerPanArea { surface: "grid"; }
 
+        // `.message-container .message-label`: 2rem, 4rem in.
         if items.length == 0: Text {
-            x: Metrics.focus-room;
-            y: rem * 3;
-            width: root.width - grid-x * 2;
+            x: rem * 4;
+            y: rem * 4;
+            width: parent.width - rem * 8;
             text: "Boş Kitaplık";
-            color: Theme.text;
+            color: #ffffffe6;
+            font-family: "Plus Jakarta Sans";
             font-size: rem * 2;
             horizontal-alignment: center;
         }
 
         Rectangle {
-            x: Metrics.focus-room;
-            y: Metrics.focus-room - scroll;
-            width: columns * cell-w;
+            y: -scroll;
+            width: parent.width;
             height: max(1px, Math.ceil(items.length / columns) * cell-h);
 
             animate y { duration: pan.duration; easing: Theme.ease; }
 
             for item[i] in items: GridPoster {
-                x: Math.mod(i, columns) * cell-w;
+                x: Math.mod(i, columns) * (cell-w + gap);
                 y: Math.floor(i / columns) * cell-h;
-                art-w: root.art-w;
-                name-size: root.width * 0.0078;
+                rem: root.rem;
+                box-w: root.cell-w;
                 item: item;
                 focused: on-grid && i == index;
                 pointer-zone: "grid";
@@ -119,12 +124,12 @@ export component Library inherits Rectangle {
     }
     if zone == 2 && actions.length > 0: Rectangle {
         property <length> line-h: rem * 3.2;
-        property <length> poster-x: grid-x + Math.mod(index, columns) * cell-w;
-        property <length> poster-y: grid-top + Math.floor(index / columns) * cell-h - scroll;
+        property <length> poster-x: grid-x + Math.mod(index, columns) * (cell-w + gap) + rem;
+        property <length> poster-y: grid-top + Math.floor(index / columns) * cell-h - scroll + rem;
         width: rem * 16;
         height: actions.length * line-h;
         x: min(poster-x + art-w * 0.45, root.width - self.width - rem);
-        y: min(poster-y + art-w * 1.461 * 0.55, root.height - self.height - rem);
+        y: min(poster-y + art-w * 1.464 * 0.55, root.height - self.height - rem);
         border-radius: rem * 0.75;
         background: #1e1c2f;
         border-width: 1px;
@@ -180,43 +185,45 @@ export component Library inherits Rectangle {
         x: filters-x;
         y: filters-y;
         height: filters-h;
-        spacing: rem * 2.4;
+        spacing: rem * 1.5;
         alignment: start;
 
-        // The reference's dropdown: #1d1c2e, its caret turned up while its
-        // list is down. The remote on it is a light ring, the reference's
-        // focus outline, rather than a white fill.
+        // `.multiselect-menu`: round, the surface colour, the section 1.5rem
+        // in and the 1rem caret 1.5rem from its end at 0.6, turned over
+        // while its list is down; the remote on it draws the 2px outline
+        // inside it.
         types := Rectangle {
             property <bool> focused: zone == 0 && filter == 0;
             property <bool> open: type-open >= 0;
-            width: root.width * 0.088;
-            border-radius: open ? 0px : self.height * 0.28;
-            border-top-left-radius: self.height * 0.28;
-            border-top-right-radius: self.height * 0.28;
-            background: #1d1c2e;
-            border-width: (focused && !open) ? max(2px, rem * 0.1) : 0px;
-            border-color: #e8e8ec;
+            // Measured: about 13rem (197px at 15px, 225px at 17.5px).
+            width: rem * 13;
+            border-radius: self.height / 2;
+            background: #ffffff0d;
+            border-width: focused ? 2px : 0px;
+            border-color: #ffffffe6;
 
             Text {
-                x: rem;
-                width: parent.width - rem * 3;
+                x: rem * 1.5;
+                width: parent.width - rem * (1.5 + 0.5 + 1 + 1.5);
                 height: 100%;
                 text: tabs[tab];
-                color: Theme.text;
+                color: #ffffffe6;
+                font-family: "Plus Jakarta Sans";
                 font-size: rem;
                 vertical-alignment: center;
                 overflow: elide;
                 wrap: no-wrap;
             }
             Path {
-                x: parent.width - rem * 1.6;
+                x: parent.width - rem * 1.5 - rem;
                 y: (parent.height - self.height) / 2;
-                width: rem * 0.6;
-                height: rem * 0.36;
+                width: rem;
+                height: rem * 0.55;
                 viewbox-width: 10;
                 viewbox-height: 6;
                 commands: types.open ? "M0 6L10 6L5 0z" : "M0 0L10 0L5 6z";
-                fill: #ffffffb0;
+                fill: #ffffffe6;
+                opacity: 0.6;
             }
 
             PointerTarget {
@@ -224,17 +231,20 @@ export component Library inherits Rectangle {
                 index: 0;
             }
 
-            // The list, right under the box and as wide, #0f0d20; the section
-            // showing has the reference's green dot at its right.
+            // The list (`.dropdown`), right under the box and as wide (11rem
+            // at the least), the modal colour rounded 0.75rem with the outer
+            // glow; its 3rem options 1rem in, the section showing with the
+            // action colour's 0.5rem dot at its end.
             if open: Rectangle {
-                property <length> line-h: root.height * 0.0363;
+                property <length> line-h: rem * 3;
                 x: 0;
                 y: parent.height;
-                width: parent.width;
-                height: tabs.length * line-h + rem * 0.3;
-                border-bottom-left-radius: types.height * 0.28;
-                border-bottom-right-radius: types.height * 0.28;
+                width: max(parent.width, rem * 11);
+                height: tabs.length * line-h;
+                border-radius: rem * 0.75;
                 background: #0f0d20;
+                drop-shadow-blur: 15px;
+                drop-shadow-color: #7b5bf55e;
                 clip: true;
 
                 PointerSwallow { }
@@ -242,10 +252,10 @@ export component Library inherits Rectangle {
                 for option[k] in tabs: Rectangle {
                     y: k * parent.line-h;
                     height: parent.line-h;
-                    background: k == type-open ? #ffffff14 : transparent;
+                    background: k == type-open ? #ffffff0d : transparent;
 
                     Text {
-                        x: rem * 0.9;
+                        x: rem;
                         width: parent.width - rem * 3;
                         height: 100%;
                         text: option;
@@ -256,9 +266,9 @@ export component Library inherits Rectangle {
                         wrap: no-wrap;
                     }
                     if k == tab: Rectangle {
-                        x: parent.width - rem * 1.3;
+                        x: parent.width - rem - self.width;
                         y: (parent.height - self.height) / 2;
-                        width: rem * 0.4;
+                        width: rem * 0.5;
                         height: self.width;
                         border-radius: self.width / 2;
                         background: #22b365;
@@ -278,18 +288,22 @@ export component Library inherits Rectangle {
             for label[k] in sorts: Rectangle {
                 property <bool> focused: zone == 0 && filter == k + 1;
                 property <bool> chosen: k == sort;
-                width: words.preferred-width + rem * 3.5;
+                // A chip of `.horizontal-scroll`: 1.5rem either side of its
+                // word at 500, 1rem apart; the chosen one on the accent,
+                // the others at 0.6.
+                width: words.preferred-width + rem * 3;
                 border-radius: self.height / 2;
-                background: chosen ? #1245a6 : (focused ? #ffffff0d : transparent);
+                background: chosen ? #7b5bf5 : (focused ? #ffffff0d : transparent);
                 opacity: focused || chosen ? 1.0 : 0.6;
-                border-width: focused ? max(2px, rem * 0.1) : 0px;
-                border-color: #e8e8ec;
+                border-width: focused ? 2px : 0px;
+                border-color: #ffffffe6;
 
                 words := Text {
                     width: 100%;
                     height: 100%;
                     text: label;
-                    color: Theme.text;
+                    color: #ffffffe6;
+                    font-family: "Plus Jakarta Sans";
                     font-size: rem;
                     font-weight: 500;
                     vertical-alignment: center;

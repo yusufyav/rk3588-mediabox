@@ -35,8 +35,15 @@ say "mediabox-tv ($triple, $profile, build image)"
 #
 # The appliance runs glibc 2.41, and so does the image; a binary that asks for
 # anything newer is still refused here rather than on the television.
+# The build "Yardım ve hakkında" names (crates/mediabox-tv/build.rs): read
+# here, where the checkout's git is, and handed to the build image.
+build_id="—"
+if hash="$(git -C "$here" rev-parse HEAD 2>/dev/null)"; then
+  build_id="${hash:0:13}"
+  [ -z "$(git -C "$here" status --porcelain --untracked-files=no)" ] || build_id="$build_id+"
+fi
 mediabox_build_run -w /work/rust/crates/mediabox-tv -- "
-  CARGO_TARGET_DIR=/work/build/cargo-arm64/mediabox-tv \\
+  MEDIABOX_TV_BUILD='$build_id' CARGO_TARGET_DIR=/work/build/cargo-arm64/mediabox-tv \\
     /work/scripts/cargo-no-warnings.sh /work/rust/crates/mediabox-tv build --profile $profile --target $triple
   bin=/work/build/cargo-arm64/mediabox-tv/$triple/$profile/mediabox-tv
   max=\"\$(aarch64-linux-gnu-objdump -T \"\$bin\" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)\"

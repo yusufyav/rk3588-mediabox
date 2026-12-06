@@ -8,6 +8,7 @@
 use super::addons::{AddonClient, addons_supporting, parse_manifest, parse_stream};
 use super::api::{SessionStore, StoredSession, StremioApi};
 use super::clock::{self, Moment};
+use super::content::{self, Bucket, Group, Presets, Weights};
 use super::library_state::{self, Record};
 use super::local_search::{LocalSearch, MAX_RESULTS};
 use super::models::{
@@ -55,7 +56,6 @@ pub const AVATAR_CACHE_SECONDS: f64 = 3600.0;
 /// How long a subtitle addon whose answer cannot be a subtitle list is left
 /// out of the subtitle search.
 pub const SUBTITLE_ADDON_SUSPEND_SECONDS: f64 = 6.0 * 3600.0;
-pub const HOME_CATALOGS_PER_ADDON: usize = 4;
 pub const HOME_ITEMS_PER_CATALOG: usize = 20;
 pub const HOME_FAN_OUT: usize = 8;
 pub const HOME_DEADLINE: f64 = 6.0;
@@ -264,6 +264,16 @@ pub trait Account: Send + Sync {
     ) -> Result<(), MediaError> {
         self.datastore_put(changes)
     }
+    /// The `premiumPrefs` field `field` (`catalogWeights`, `streamPresets`)
+    /// of the account `auth_key` names replaced with `value`.
+    fn save_premium_prefs(
+        &self,
+        _auth_key: &str,
+        _field: &str,
+        _value: Value,
+    ) -> Result<(), MediaError> {
+        Err(MediaError::upstream("the account cannot be written"))
+    }
     fn timeout_seconds(&self) -> f64 {
         15.0
     }
@@ -311,6 +321,14 @@ impl Account for StremioApi {
         changes: Vec<Value>,
     ) -> Result<(), MediaError> {
         StremioApi::datastore_put_as(self, auth_key, changes)
+    }
+    fn save_premium_prefs(
+        &self,
+        auth_key: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<(), MediaError> {
+        StremioApi::save_premium_prefs(self, auth_key, field, value)
     }
     fn timeout_seconds(&self) -> f64 {
         self.timeout_seconds
@@ -399,6 +417,10 @@ pub struct CatalogRow {
     pub catalog_id: String,
     pub kind: String,
     pub name: String,
+    /// The title the account gave the catalogue (its content settings,
+    /// stremio-core-web's `catalog_title` of the board), drawn instead of
+    /// its own name.
+    pub title: Option<String>,
     pub items: Vec<MetaPreview>,
     /// Why this catalogue has nothing to show, when it failed.
     pub error: Option<String>,
@@ -412,11 +434,15 @@ impl CatalogRow {
             "catalogId": self.catalog_id,
             "type": self.kind,
             "name": self.name,
+            "title": self.title,
             "items": self.items.iter().map(MetaPreview::as_json).collect::<Vec<_>>(),
             "error": self.error,
         })
     }
 }
+
+/// A catalogue of the board, and the title the account gave it.
+type BoardJob = (Addon, AddonCatalog, Option<String>);
 
 /// (addon transport URL, type, item): one request in flight.
 type AskKey = (String, String, String);
@@ -484,6 +510,10 @@ struct State {
     avatar: Option<(Option<String>, f64, String)>,
     addons: Arc<Vec<Addon>>,
     addons_fetched_at: Option<f64>,
+    /// The collection's reads, numbered as they begin, and the number of
+    /// the one kept: a read that began before the one kept is not kept.
+    addons_asked: u64,
+    addons_kept: u64,
     /// Catalogues (addon, catalogue) that just hung on the home screen, and
     /// when.
     home_failures: HashMap<String, f64>,
@@ -515,6 +545,183 @@ struct State {
     subtitle_suspended: HashMap<String, (f64, String)>,
     /// What each subtitle addon did on the last search, in order.
     subtitle_sources: Vec<Value>,
+    /// The account's content settings and stream presets, as built for the
+    /// addon collection that is kept.
+    content: Option<ContentState>,
+}
+
+/// The account's content settings and stream presets (stremio-core's
+/// `Ctx::content_settings` and `Ctx::stream_presets`), built for one account
+/// and one addon collection.
+#[derive(Clone, Default)]
+pub struct ContentState {
+    generation: u64,
+    addons: Arc<Vec<Addon>>,
+    pub uid: Option<String>,
+    /// `features.catalogWeights` (or a premium account): the content can be
+    /// arranged, and is as the account arranged it.
+    pub arranging: bool,
+    /// `features.streamPresets` (or a premium account).
+    pub presets_on: bool,
+    pub bucket: Bucket,
+    pub presets: Presets,
+}
+
+/// What the account's own record says that the content settings read.
+struct AccountPrefs {
+    uid: Option<String>,
+    arranging: bool,
+    presets_on: bool,
+    /// `premiumPrefs.catalogWeights`, when the account has kept any.
+    weights: Option<Weights>,
+    /// `premiumPrefs.streamPresets`, when the account has kept any.
+    presets: Option<HashMap<String, content::Preset>>,
+}
+
+impl AccountPrefs {
+    /// `Profile::has_feature`: a premium account has every feature, any
+    /// other the ones its `features` name.
+    fn read(user: &Map<String, Value>, now: Moment) -> AccountPrefs {
+        let premium = user
+            .get("premiumExpire")
+            .and_then(Value::as_str)
+            .and_then(clock::parse_iso)
+            .is_some_and(|until| until > now);
+        let features = user.get("features").and_then(Value::as_object);
+        let feature = |name: &str| {
+            premium
+                || features
+                    .and_then(|features| features.get(name))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        };
+        let prefs = user.get("premiumPrefs").and_then(Value::as_object);
+        let field = |name: &str| {
+            prefs
+                .and_then(|prefs| prefs.get(name))
+                .filter(|value| !value.is_null())
+        };
+        AccountPrefs {
+            uid: text(user.get("_id")),
+            arranging: feature("catalogWeights"),
+            presets_on: feature("streamPresets"),
+            weights: field("catalogWeights").and_then(Weights::parse),
+            presets: field("streamPresets").and_then(content::parse_presets),
+        }
+    }
+}
+
+/// How a row names the installation its catalogue is asked of (stremio-core
+/// asks each by its own `transport_url`; one addon may be installed from two
+/// addresses): `id#mark`, the mark standing for the address. The same name
+/// whatever else is installed and in whatever order, so a name handed out
+/// before another installation came or went still names this one. The
+/// address itself is not handed out: it may carry the addon's own key.
+/// [`HeadlessStremio::addon_by_id_for`] reads it back.
+fn addon_ref(addon: &Addon) -> String {
+    format!("{}#{}", addon.id, address_mark(&addon.transport_url))
+}
+
+/// An address as [`addon_ref`] marks it: its FNV-1a hash, the same in every
+/// run.
+fn address_mark(address: &str) -> String {
+    let hash = address.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// The content settings for `addons` (`update_content_settings` on the
+/// account's coming in and on `ProfileChanged`; `update_stream_presets`
+/// likewise). `previous` is what was built for this account before.
+fn build_content(
+    generation: u64,
+    addons: Arc<Vec<Addon>>,
+    previous: Option<ContentState>,
+    prefs: Option<AccountPrefs>,
+    chosen: Option<(String, String)>,
+) -> ContentState {
+    let Some(prefs) = prefs else {
+        return ContentState {
+            generation,
+            addons,
+            ..ContentState::default()
+        };
+    };
+    let previous = previous.filter(|held| held.uid == prefs.uid);
+    let bucket = if !prefs.arranging {
+        Bucket::default()
+    } else if let Some(mut weights) = prefs.weights {
+        // The account's weights are read onto the collection afresh: each
+        // entry is where the weights put it, a new one at its group's end.
+        let mut bucket = Bucket::new(prefs.uid.clone());
+        let found = content::collect_new(&bucket, &addons);
+        bucket.add_new(found);
+        weights.migrate_board(&addons);
+        bucket.apply_weights(&weights);
+        bucket
+    } else {
+        // None kept on the account: what was arranged here, less what is no
+        // longer installed, and what is new at the end.
+        let mut bucket = previous
+            .as_ref()
+            .map(|held| held.bucket.clone())
+            .filter(|bucket| bucket.uid == prefs.uid)
+            .unwrap_or_else(|| Bucket::new(prefs.uid.clone()));
+        bucket.remove_unavailable(&addons);
+        let found = content::collect_new(&bucket, &addons);
+        bucket.add_new(found);
+        bucket
+    };
+    let presets = if !prefs.presets_on {
+        Presets::default()
+    } else {
+        let fresh = previous.is_none();
+        let mut presets = previous
+            .map(|held| held.presets)
+            .unwrap_or_else(|| Presets::new(prefs.uid.clone()));
+        if let Some(kept) = prefs.presets {
+            presets.update_from_api(kept);
+        }
+        // The one this device had on, read back after a restart.
+        if fresh
+            && let Some((uid, id)) = chosen
+            && prefs.uid.as_deref() == Some(uid.as_str())
+            && let Some(preset) = presets.presets.get_mut(&id)
+        {
+            preset.selected = true;
+        }
+        presets
+    };
+    ContentState {
+        generation,
+        addons,
+        uid: prefs.uid,
+        arranging: prefs.arranging,
+        presets_on: prefs.presets_on,
+        bucket,
+        presets,
+    }
+}
+
+/// A change to the content settings (`UpdateContentPosition`,
+/// `UpdateContentVisibility`, `UpdateContentTitle`).
+pub enum ContentChange {
+    Position(usize),
+    Visible(bool),
+    Title(Option<String>),
+}
+
+/// A change to the stream presets (`CreateStreamPreset`,
+/// `DeleteStreamPreset`, `SelectStreamPreset`).
+pub enum PresetChange {
+    Create {
+        name: String,
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
+    Delete(String),
+    Select(String),
 }
 
 /// (addon transport URL, the page's request URL): what the addon is
@@ -606,6 +813,65 @@ fn dirname(path: &str) -> &str {
     }
 }
 
+/// See [`HeadlessStremio::content_listing`].
+fn content_listing(held: &ContentState) -> Value {
+    let mut items = Vec::new();
+    for group in content::GROUPS {
+        for (key, entry) in held.bucket.ordered(group) {
+            let Some(addon) = held
+                .addons
+                .iter()
+                .find(|addon| addon.transport_url == key.transport_url)
+            else {
+                continue;
+            };
+            let catalog = match (key.kind.as_deref(), key.id.as_deref()) {
+                (Some(kind), Some(id)) => match addon
+                    .catalogs
+                    .iter()
+                    .find(|catalog| catalog.id == id && catalog.kind == kind)
+                {
+                    Some(catalog) => Some(catalog),
+                    None => continue,
+                },
+                _ => None,
+            };
+            items.push(json!({
+                "key": key.to_string(),
+                "group": group.name(),
+                "addonId": addon.id,
+                "addonName": addon.name,
+                "logo": addon.logo,
+                "catalogId": catalog.map(|catalog| catalog.id.clone()),
+                "type": catalog.map(|catalog| catalog.kind.clone()),
+                "name": catalog.and_then(|catalog| catalog.name.clone()),
+                "title": entry.title,
+                "position": entry.position,
+                "hidden": entry.hidden,
+            }));
+        }
+    }
+    let mut presets: Vec<(&String, &content::Preset)> = held.presets.presets.iter().collect();
+    presets.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(b.0)));
+    json!({
+        // Whose settings these are: a change is asked of this account.
+        "uid": held.uid,
+        "arranging": held.arranging,
+        "presetsOn": held.presets_on,
+        "items": items,
+        "presets": presets
+            .into_iter()
+            .map(|(id, preset)| json!({
+                "id": id,
+                "name": preset.name,
+                "include": preset.include,
+                "exclude": preset.exclude,
+                "selected": preset.selected,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 pub struct HeadlessStremio {
     pub api: Arc<dyn Account>,
     pub addons_client: Arc<dyn AddonSource>,
@@ -614,10 +880,30 @@ pub struct HeadlessStremio {
     pub timings: Timings,
     clock: Clock,
     shared: Arc<Shared>,
+    /// Where this device's own stream preset is kept: beside the session.
+    preset_path: Option<String>,
+    /// The stream last played of each title's video (`last_used`).
+    last_used: super::last_used::LastUsed,
+    /// Held by whoever builds or changes the content settings, from reading
+    /// them to the account having been told: one change at a time, and none
+    /// lost to a rebuild that read the account before it.
+    content_writes: Arc<Mutex<()>>,
+    /// Which state of the content settings an answer shows, rising with each
+    /// one kept here (a change the account took, a fresh read of it). Moved
+    /// and read with `content_writes` held.
+    content_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Which run of the worker the revisions are counted in.
+    content_instance: String,
     /// One lock per stripe of (account, title): a read-modify-write of one
     /// record holds its stripe from the read to the write. Fixed in number,
     /// so the map of locks never grows.
     record_locks: Arc<[Mutex<()>; RECORD_LOCK_STRIPES]>,
+}
+
+/// A user id and its sign-in, as `playedKey` and the session carry them
+/// (`account_token`).
+fn account_token(uid: Option<&str>, epoch: &str) -> String {
+    crate::digest::digest(&["account", uid.unwrap_or(""), epoch])
 }
 
 /// Stripes of the record locks.
@@ -636,19 +922,29 @@ impl HeadlessStremio {
         api.timeout_seconds = config.timeout_seconds;
         let mut server = StreamingServer::new(&config.streaming_server_url);
         server.timeout_seconds = config.timeout_seconds;
-        // The feed the search box suggests from, kept beside the session file.
-        let feed = config
-            .session_path
-            .as_deref()
-            .filter(|path| !path.is_empty())
-            .map(|path| {
-                let directory = dirname(path);
-                if directory.is_empty() {
-                    "search-feed.json".to_string()
-                } else {
-                    format!("{directory}/search-feed.json")
-                }
-            });
+        // The feed the search box suggests from, and this device's stream
+        // preset, kept beside the session file.
+        let beside = |name: &str| {
+            config
+                .session_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    let directory = dirname(path);
+                    if directory.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{directory}/{name}")
+                    }
+                })
+        };
+        let feed = beside("search-feed.json");
+        let preset_path = beside("stream-preset.json");
+        let last_used = super::last_used::LastUsed::new(beside("stremio-streams.json"));
+        // Bound to the account signed in now, before any column is keyed:
+        // the first play of this sign-in does not start another
+        // (`LastUsed::adopt`).
+        last_used.adopt(api.session().user_id.as_deref());
         Self {
             api: Arc::new(api),
             addons_client: Arc::new(AddonClient {
@@ -660,6 +956,18 @@ impl HeadlessStremio {
             timings: Timings::default(),
             clock,
             record_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            preset_path,
+            last_used,
+            content_writes: Arc::new(Mutex::new(())),
+            content_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            // This run of the worker: revisions of two runs are not compared.
+            content_instance: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos())
+            ),
             shared: Arc::new(Shared {
                 state: Mutex::default(),
                 stream_answered: Condvar::new(),
@@ -790,6 +1098,10 @@ impl HeadlessStremio {
     ) -> Result<SessionStatus, MediaError> {
         self.begin_account_change();
         let changed = self.api.login(email, password);
+        if changed.is_ok() {
+            // Another sign-in: the streams played before are not this one's.
+            self.last_used.reset(self.api.session().user_id.as_deref());
+        }
         self.end_account_change();
         changed?;
         self.session_status()
@@ -798,6 +1110,7 @@ impl HeadlessStremio {
     pub fn logout(&self) -> Result<SessionStatus, MediaError> {
         self.begin_account_change();
         self.api.logout();
+        self.last_used.reset(None);
         self.end_account_change();
         self.session_status()
     }
@@ -817,16 +1130,20 @@ impl HeadlessStremio {
 
     /// The change is over: what was read during it, or begun before it,
     /// is neither kept nor answered.
+    /// Over and moved on in one hold of the state: no change is let through
+    /// between the session being the new account's and the generation
+    /// saying so.
     fn end_account_change(&self) {
-        {
-            let mut state = self.lock();
-            state.account_changing = state.account_changing.saturating_sub(1);
-        }
-        self.invalidate_addons();
+        let mut state = self.lock();
+        state.account_changing = state.account_changing.saturating_sub(1);
+        Self::invalidate(&mut state);
     }
 
     pub fn invalidate_addons(&self) {
-        let mut state = self.lock();
+        Self::invalidate(&mut self.lock());
+    }
+
+    fn invalidate(state: &mut State) {
         state.account_generation += 1;
         state.addons = Arc::default();
         state.addons_fetched_at = None;
@@ -838,6 +1155,7 @@ impl HeadlessStremio {
         state.home_failures.clear();
         state.subtitle_suspended.clear();
         state.subtitle_sources.clear();
+        state.content = None;
     }
 
     /// Which account the worker is on: moves on every sign-in and sign-out.
@@ -904,8 +1222,8 @@ impl HeadlessStremio {
         refresh: bool,
     ) -> Result<(Arc<Vec<Addon>>, bool), MediaError> {
         let now = self.now();
-        {
-            let state = self.lock();
+        let asked = {
+            let mut state = self.lock();
             if state.account_generation != generation {
                 return Err(account_changed());
             }
@@ -917,7 +1235,9 @@ impl HeadlessStremio {
             if fresh && !refresh {
                 return Ok((Arc::clone(&state.addons), true));
             }
-        }
+            state.addons_asked += 1;
+            state.addons_asked
+        };
         let entries = self.api.addon_collection()?;
         let mut parsed = Vec::new();
         for entry in entries {
@@ -939,8 +1259,14 @@ impl HeadlessStremio {
             // Read during a sign-in or sign-out: answered, never kept.
             return Ok((parsed, true));
         }
+        // A read begun before the one kept answered later: what is kept is
+        // newer, and is the answer.
+        if asked < state.addons_kept {
+            return Ok((Arc::clone(&state.addons), true));
+        }
         state.addons = Arc::clone(&parsed);
         state.addons_fetched_at = Some(now);
+        state.addons_kept = asked;
         Ok((parsed, true))
     }
 
@@ -948,10 +1274,18 @@ impl HeadlessStremio {
         self.addon_by_id_for(self.account_generation(), addon_id)
     }
 
+    /// `addon_id` as [`addon_ref`] names an installation: the manifest id
+    /// alone its first installation, `id#address` the one installed from
+    /// that address.
     fn addon_by_id_for(&self, generation: u64, addon_id: &str) -> Result<Addon, MediaError> {
+        let (id, address) = match addon_id.rsplit_once('#') {
+            Some((id, address)) => (id, Some(address)),
+            None => (addon_id, None),
+        };
         self.addons_for(generation, false)?
             .iter()
-            .find(|addon| addon.id == addon_id)
+            .filter(|addon| addon.id == id)
+            .find(|addon| address.is_none_or(|address| address == address_mark(&addon.transport_url)))
             .cloned()
             .ok_or_else(|| {
                 MediaError::not_found(format!(
@@ -959,6 +1293,401 @@ impl HeadlessStremio {
                     py::repr_str(addon_id)
                 ))
             })
+    }
+
+    // ---------------------------------------------------- content settings
+
+    /// The account's content settings and stream presets for the addon
+    /// collection the account `generation` names: kept while the collection
+    /// is, built afresh -- the account's own record read again -- when the
+    /// collection was.
+    pub fn content(&self) -> Result<ContentState, MediaError> {
+        self.content_for(self.account_generation())
+    }
+
+    fn content_for(&self, generation: u64) -> Result<ContentState, MediaError> {
+        let addons = self.addons_for(generation, false)?;
+        if let Some(held) = self.content_held(generation, &addons) {
+            return Ok(held);
+        }
+        let _writes = self
+            .content_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.content_built(generation, Some(addons), false)
+    }
+
+    fn content_held(&self, generation: u64, addons: &Arc<Vec<Addon>>) -> Option<ContentState> {
+        let state = self.lock();
+        state
+            .content
+            .as_ref()
+            .filter(|held| held.generation == generation && Arc::ptr_eq(&held.addons, addons))
+            .cloned()
+    }
+
+    /// [`Self::content_for`] with `content_writes` held.
+    ///
+    /// `fresh`: the account read again even where its settings are held, and
+    /// nothing built if it cannot be -- what a change is made on: the
+    /// account's settings as they are now, another device's changes since
+    /// in them, so sending the whole of them back does not undo those.
+    ///
+    /// The collection, with `content_writes` held: `fresh`, read again here
+    /// (a change, which keeps it); otherwise the newest the worker holds
+    /// now, which is the one any change before this was made on -- `addons`
+    /// taken before the lock, or read, only where it holds none. Nothing is
+    /// asked of the network for a read while the lock is held, so no read
+    /// waits behind another read's slow collection.
+    fn content_built(
+        &self,
+        generation: u64,
+        addons: Option<Arc<Vec<Addon>>>,
+        fresh: bool,
+    ) -> Result<ContentState, MediaError> {
+        let addons = if fresh {
+            self.addons_for(generation, true)?
+        } else {
+            let newest = {
+                let state = self.lock();
+                // Kept (an empty collection is one too), not merely empty.
+                (state.account_generation == generation && state.addons_fetched_at.is_some())
+                    .then(|| Arc::clone(&state.addons))
+            };
+            match newest.or(addons) {
+                Some(addons) => addons,
+                None => self.addons_for(generation, false)?,
+            }
+        };
+        if !fresh && let Some(held) = self.content_held(generation, &addons) {
+            return Ok(held);
+        }
+        let previous = {
+            let state = self.lock();
+            state
+                .content
+                .clone()
+                .filter(|held| held.generation == generation)
+        };
+        let signed_in = self
+            .api
+            .session()
+            .auth_key
+            .is_some_and(|key| !key.is_empty());
+        let prefs = if !signed_in {
+            None
+        } else {
+            match self.api.get_user() {
+                Ok(user) => user.map(|user| AccountPrefs::read(&user, clock::now())),
+                Err(error) if fresh => return Err(error),
+                Err(error) => {
+                    // Unread: what was known of the account stands, and so
+                    // does what was arranged here.
+                    log::info(
+                        LOGGER,
+                        &format!("The account's content settings were not read: {}", error.message),
+                    );
+                    previous.as_ref().map(|held| AccountPrefs {
+                        uid: held.uid.clone(),
+                        arranging: held.arranging,
+                        presets_on: held.presets_on,
+                        weights: None,
+                        presets: None,
+                    })
+                }
+            }
+        };
+        let built = build_content(generation, addons, previous, prefs, self.chosen_preset());
+        let mut state = self.lock();
+        if state.account_generation != generation {
+            return Err(account_changed());
+        }
+        // Read during a sign-in or sign-out: answered, never kept.
+        if state.account_changing == 0 {
+            state.content = Some(built.clone());
+            self.content_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(built)
+    }
+
+    /// The content settings as the settings page lists them (stremio-core-
+    /// web's `Ctx::content_settings` and `stream_presets`): each group's
+    /// entries in order, each with the addon and the catalogue it stands
+    /// for; the presets by name.
+    /// Read after any change under way: a change being sent holds
+    /// `content_writes`, and a listing read meanwhile would be the one from
+    /// before it, answered after it.
+    pub fn content_listing(&self) -> Result<Value, MediaError> {
+        let generation = self.account_generation();
+        // Read as any read is, outside the lock: kept while it is fresh,
+        // asked again once it is not.
+        let addons = self.addons_for(generation, false)?;
+        let _writes = self
+            .content_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = self.content_built(generation, Some(addons), false)?;
+        let mut answer = content_listing(&held);
+        answer["revision"] = json!(self.revision());
+        answer["instance"] = json!(self.content_instance);
+        Ok(answer)
+    }
+
+    fn revision(&self) -> u64 {
+        self.content_revision
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `changed` kept, if the settings are still the account `generation`'s:
+    /// once the account has taken it, so nothing reads a change it may
+    /// refuse (the board, the search and the streams read these).
+    fn content_commit(&self, generation: u64, changed: impl FnOnce(&mut ContentState)) {
+        let mut state = self.lock();
+        if state.account_generation != generation {
+            return;
+        }
+        if let Some(content) = state
+            .content
+            .as_mut()
+            .filter(|content| content.generation == generation)
+        {
+            changed(content);
+            self.content_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// One change to the content settings, sent to the account
+    /// (`catalog_weights_sync_effects`) and kept here once it took it. One
+    /// it refused is not kept (stremio-core keeps it until the account is
+    /// read again, and says so), and is said so.
+    ///
+    /// `expect`: the account the change was made in (the `uid` of the
+    /// listing it was made on); refused if another is signed in by now, or
+    /// nobody is.
+    pub fn change_content(
+        &self,
+        key: &str,
+        change: ContentChange,
+        expect: &str,
+    ) -> Result<Value, MediaError> {
+        let generation = self.account_generation();
+        let _writes = self
+            .content_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The collection read again with the account, both once no other
+        // change is under way: a change is made on both as they are now
+        // (another device may have changed either).
+        let held = self.content_built(generation, None, true)?;
+        if held.uid.as_deref() != Some(expect) {
+            return Err(account_changed());
+        }
+        if !held.arranging {
+            return Err(MediaError::new(
+                "FEATURE_UNAVAILABLE",
+                "The account cannot arrange its content",
+                403,
+            ));
+        }
+        let Some(key) = content::Key::parse(key) else {
+            return Err(MediaError::invalid_request("no such content entry"));
+        };
+        // Made on a copy: `content_writes` keeps any other change out until
+        // this one is kept or dropped.
+        let (auth_key, bucket) = {
+            let state = self.lock();
+            let auth_key = self.account_key(&state, generation)?;
+            let Some(content) = state
+                .content
+                .as_ref()
+                .filter(|content| content.generation == generation)
+            else {
+                return Err(account_changed());
+            };
+            let mut bucket = content.bucket.clone();
+            let changed = match change {
+                ContentChange::Position(position) => bucket.move_to(&key, position),
+                ContentChange::Visible(visible) => bucket.set_visible(&key, visible),
+                ContentChange::Title(title) => bucket.set_title(&key, title),
+            };
+            if !changed {
+                return Err(MediaError::invalid_request("no such content entry"));
+            }
+            (auth_key, bucket)
+        };
+        let synced = self.api.save_premium_prefs(
+            &auth_key,
+            "catalogWeights",
+            bucket.to_weights().as_json(),
+        );
+        if synced.is_ok() {
+            self.content_commit(generation, |content| content.bucket = bucket);
+        }
+        self.content_answer(generation, synced)
+    }
+
+    /// The key of the account `generation` names, read under the state
+    /// lock: no sign-in or sign-out can begin while it is held, and none is
+    /// under way, so the session is that account's.
+    fn account_key(&self, state: &State, generation: u64) -> Result<String, MediaError> {
+        if state.account_generation != generation || state.account_changing > 0 {
+            return Err(account_changed());
+        }
+        self.api
+            .session()
+            .auth_key
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| MediaError::upstream("nobody is signed in"))
+    }
+
+    /// One change to the stream presets. A new one and a removed one are
+    /// sent to the account; which one is on is this device's alone.
+    ///
+    /// `expect`: as [`Self::change_content`].
+    pub fn change_presets(
+        &self,
+        change: PresetChange,
+        expect: &str,
+    ) -> Result<Value, MediaError> {
+        let generation = self.account_generation();
+        let _writes = self
+            .content_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A preset turned over is this device's alone: made on the settings
+        // held here, asking nothing of the account or the addons (only if
+        // none are held yet are they read). A new one, or one removed, on
+        // the collection and the account as they are now.
+        let sends = !matches!(change, PresetChange::Select(_));
+        let held_here = (!sends)
+            .then(|| {
+                let state = self.lock();
+                state
+                    .content
+                    .clone()
+                    .filter(|held| state.account_generation == generation && held.generation == generation)
+            })
+            .flatten();
+        let held = match held_here {
+            Some(held) => held,
+            None => self.content_built(generation, None, sends)?,
+        };
+        if held.uid.as_deref() != Some(expect) {
+            return Err(account_changed());
+        }
+        if !held.presets_on {
+            return Err(MediaError::new(
+                "FEATURE_UNAVAILABLE",
+                "The account cannot keep stream presets",
+                403,
+            ));
+        }
+        let (auth_key, presets, send, chosen) = {
+            let state = self.lock();
+            let auth_key = if matches!(change, PresetChange::Select(_)) {
+                // Not sent: this device's alone.
+                if state.account_generation != generation {
+                    return Err(account_changed());
+                }
+                String::new()
+            } else {
+                self.account_key(&state, generation)?
+            };
+            let Some(content) = state
+                .content
+                .as_ref()
+                .filter(|content| content.generation == generation)
+            else {
+                return Err(account_changed());
+            };
+            let mut presets = content.presets.clone();
+            let (changed, send) = match change {
+                PresetChange::Create {
+                    name,
+                    include,
+                    exclude,
+                } => (presets.create(name, include, exclude), true),
+                PresetChange::Delete(id) => (presets.delete(&id), true),
+                PresetChange::Select(id) => (presets.select(&id), false),
+            };
+            if !changed {
+                return Err(MediaError::invalid_request("no such stream preset"));
+            }
+            let chosen = presets.active().map(|(id, _)| id.clone());
+            let send = send.then(|| presets.as_json());
+            (auth_key, presets, send, chosen)
+        };
+        let synced = match send {
+            Some(presets) => self
+                .api
+                .save_premium_prefs(&auth_key, "streamPresets", presets),
+            None => Ok(()),
+        };
+        if synced.is_ok() {
+            self.keep_chosen_preset(held.uid.as_deref(), chosen.as_deref());
+            self.content_commit(generation, |content| content.presets = presets);
+        }
+        self.content_answer(generation, synced)
+    }
+
+    fn content_answer(
+        &self,
+        generation: u64,
+        synced: Result<(), MediaError>,
+    ) -> Result<Value, MediaError> {
+        let held = {
+            let state = self.lock();
+            if state.account_generation != generation {
+                return Err(account_changed());
+            }
+            state.content.clone().unwrap_or_default()
+        };
+        let mut answer = content_listing(&held);
+        answer["revision"] = json!(self.revision());
+        answer["instance"] = json!(self.content_instance);
+        match synced {
+            Ok(()) => answer["synced"] = Value::Bool(true),
+            Err(error) => {
+                log::info(
+                    LOGGER,
+                    &format!("The account did not take the change: {}", error.message),
+                );
+                answer["synced"] = Value::Bool(false);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// This device's preset as it was last left: (account, preset).
+    fn chosen_preset(&self) -> Option<(String, String)> {
+        let text = std::fs::read_to_string(self.preset_path.as_deref()?).ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        Some((
+            value.get("uid")?.as_str()?.to_string(),
+            value.get("id")?.as_str()?.to_string(),
+        ))
+    }
+
+    fn keep_chosen_preset(&self, uid: Option<&str>, id: Option<&str>) {
+        let Some(path) = self.preset_path.as_deref() else {
+            return;
+        };
+        let written = match (uid, id) {
+            (Some(uid), Some(id)) => {
+                let partial = format!("{path}.partial");
+                std::fs::write(&partial, json!({"uid": uid, "id": id}).to_string())
+                    .and_then(|()| std::fs::rename(&partial, path))
+            }
+            _ => match std::fs::remove_file(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(error) = written {
+            log::info(LOGGER, &format!("This device's stream preset was not kept: {error}"));
+        }
     }
 
     // ----------------------------------------------------------- catalogue
@@ -1122,11 +1851,12 @@ impl HeadlessStremio {
     /// rows; one that hangs past the deadline is left off for a while.
     pub fn home(&self, types: &[String]) -> Result<Vec<CatalogRow>, MediaError> {
         let generation = self.account_generation();
-        let jobs: Vec<(Addon, AddonCatalog)> = self
+        let (jobs, titles): (Vec<(Addon, AddonCatalog)>, Vec<Option<String>>) = self
             .home_selection(generation, types)?
             .into_iter()
-            .filter(|(addon, catalog)| !self.home_penalised(&addon.id, &catalog.id))
-            .collect();
+            .filter(|(addon, catalog, _)| !self.home_penalised(&addon.id, &catalog.id))
+            .map(|(addon, catalog, title)| ((addon, catalog), title))
+            .unzip();
 
         let client = Arc::clone(&self.addons_client);
         let clock = Arc::clone(&self.clock);
@@ -1178,7 +1908,7 @@ impl HeadlessStremio {
         self.same_account(generation)?;
 
         let mut rows = Vec::new();
-        for ((addon, catalog), result) in jobs.into_iter().zip(results) {
+        for (((addon, catalog), result), title) in jobs.into_iter().zip(results).zip(titles) {
             let Some(Ok(mut items)) = result else {
                 continue;
             };
@@ -1192,6 +1922,7 @@ impl HeadlessStremio {
                     .clone()
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                title,
                 addon_id: addon.id,
                 addon_name: addon.name,
                 catalog_id: catalog.id,
@@ -1203,32 +1934,36 @@ impl HeadlessStremio {
         Ok(rows)
     }
 
-    /// The catalogues of a home surface, in the order the manifests declare
-    /// them: up to `HOME_CATALOGS_PER_ADDON` per addon, of the wanted types,
-    /// none that needs an extra to be asked.
+    /// The board's catalogues (stremio-core's `board_plan`): every catalogue
+    /// an addon with catalogues or metadata asks with no extra, other than
+    /// "last videos" and calendar ones, less those the account hid, in the
+    /// order it arranged them (the collection's, where it arranged nothing);
+    /// with the title it gave each. Of the wanted types, when some are.
     fn home_selection(
         &self,
         generation: u64,
         types: &[String],
-    ) -> Result<Vec<(Addon, AddonCatalog)>, MediaError> {
-        let mut jobs = Vec::new();
-        for addon in self.addons_for(generation, false)?.iter() {
-            let mut taken = 0;
-            for catalog in &addon.catalogs {
-                if taken >= HOME_CATALOGS_PER_ADDON {
-                    break;
-                }
-                if !types.is_empty() && !types.contains(&catalog.kind) {
-                    continue;
-                }
-                if !catalog.extra_required.is_empty() {
-                    continue;
-                }
-                jobs.push((addon.clone(), catalog.clone()));
-                taken += 1;
-            }
-        }
-        Ok(jobs)
+    ) -> Result<Vec<BoardJob>, MediaError> {
+        let held = self.content_for(generation)?;
+        let bucket = &held.bucket;
+        let mut plan: Vec<(usize, BoardJob)> =
+            content::board_catalogs(&held.addons)
+                .into_iter()
+                .filter(|(_, catalog)| types.is_empty() || types.contains(&catalog.kind))
+                .filter(|(addon, catalog)| !bucket.catalog_hidden(Group::Board, addon, catalog))
+                .map(|(addon, catalog)| {
+                    (
+                        bucket.catalog_position(Group::Board, addon, catalog),
+                        (
+                            addon.clone(),
+                            catalog.clone(),
+                            bucket.catalog_title(Group::Board, addon, catalog),
+                        ),
+                    )
+                })
+                .collect();
+        plan.sort_by_key(|(position, _)| *position);
+        Ok(plan.into_iter().map(|(_, job)| job).collect())
     }
 
     /// The rows of a home surface without their items, for a caller that
@@ -1240,9 +1975,12 @@ impl HeadlessStremio {
         let plan = self
             .home_selection(generation, types)?
             .into_iter()
-            .map(|(addon, catalog)| {
+            .map(|(addon, catalog, title)| {
                 json!({
-                    "addonId": addon.id,
+                    "addonId": addon_ref(&addon),
+                    // The installation, whatever else is installed: what a
+                    // choice kept of this catalogue names it by.
+                    "addonMark": address_mark(&addon.transport_url),
                     "addonName": addon.name,
                     "catalogId": catalog.id,
                     "type": catalog.kind,
@@ -1251,6 +1989,7 @@ impl HeadlessStremio {
                         .clone()
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                    "title": title,
                 })
             })
             .collect();
@@ -1272,14 +2011,37 @@ impl HeadlessStremio {
         let text: String = py::strip(query).chars().take(200).collect();
         let wanted = types.filter(|types| !types.is_empty());
         let generation = self.account_generation();
-        let mut jobs = Vec::new();
-        for addon in self.addons_for(generation, false)?.iter() {
+        // The searchable catalogues (each asked with the search alone), less
+        // those the account hid from the search, in the order it arranged
+        // them; each row titled as the board titles it (stremio-core-web
+        // serialises the search with the board's titles).
+        let held = self.content_for(generation)?;
+        let bucket = &held.bucket;
+        let mut ranked = Vec::new();
+        for addon in held.addons.iter() {
+            let mut seen: Vec<(&str, &str)> = Vec::new();
             for catalog in &addon.catalogs {
-                if catalog.supports_search() && wanted.is_none_or(|w| w.contains(&catalog.kind)) {
-                    jobs.push((addon.clone(), catalog.clone()));
+                if seen.contains(&(catalog.id.as_str(), catalog.kind.as_str())) {
+                    continue;
+                }
+                seen.push((catalog.id.as_str(), catalog.kind.as_str()));
+                if content::is_search_catalog(catalog)
+                    && wanted.is_none_or(|w| w.contains(&catalog.kind))
+                    && !bucket.catalog_hidden(Group::Search, addon, catalog)
+                {
+                    ranked.push((
+                        bucket.catalog_position(Group::Search, addon, catalog),
+                        (addon.clone(), catalog.clone()),
+                        bucket.catalog_title(Group::Board, addon, catalog),
+                    ));
                 }
             }
         }
+        ranked.sort_by_key(|(position, _, _)| *position);
+        let (jobs, titles): (Vec<(Addon, AddonCatalog)>, Vec<Option<String>>) = ranked
+            .into_iter()
+            .map(|(_, job, title)| (job, title))
+            .unzip();
         let client = Arc::clone(&self.addons_client);
         let extra = vec![("search".to_string(), text)];
         let ask = move |addon: &Addon, catalog: &AddonCatalog| {
@@ -1293,7 +2055,9 @@ impl HeadlessStremio {
         );
 
         let mut rows = Vec::new();
-        for (((addon, catalog), result), done) in jobs.into_iter().zip(results).zip(answered) {
+        for ((((addon, catalog), result), done), title) in
+            jobs.into_iter().zip(results).zip(answered).zip(titles)
+        {
             let mut error = None;
             let mut items = Vec::new();
             match result {
@@ -1321,6 +2085,7 @@ impl HeadlessStremio {
                     .clone()
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                title,
                 addon_id: addon.id,
                 addon_name: addon.name,
                 catalog_id: catalog.id,
@@ -1338,9 +2103,15 @@ impl HeadlessStremio {
     /// (those with options, less `skip`).
     pub fn discover_catalogs(&self) -> Result<Vec<Value>, MediaError> {
         let generation = self.account_generation();
+        // What the account hid from the board is not browsed either
+        // (`catalog_with_filters`, `selectable_update`).
+        let held = self.content_for(generation)?;
         let mut found = Vec::new();
-        for addon in self.addons_for(generation, false)?.iter() {
+        for addon in held.addons.iter() {
             'catalogs: for catalog in &addon.catalogs {
+                if held.bucket.catalog_hidden(Group::Board, addon, catalog) {
+                    continue;
+                }
                 let mut defaults = Map::new();
                 for name in &catalog.extra_required {
                     let Some(first) = catalog.options_for(name).first() else {
@@ -1361,7 +2132,8 @@ impl HeadlessStremio {
                     })
                     .collect();
                 found.push(json!({
-                    "addonId": addon.id,
+                    // As the board names it, so a row's "see all" finds it.
+                    "addonId": addon_ref(addon),
                     "addonName": addon.name,
                     "type": catalog.kind,
                     "id": catalog.id,
@@ -1847,11 +2619,88 @@ impl HeadlessStremio {
     /// still in flight rather than sending a second one. A caller that names
     /// no query has one per title.
     ///
-    /// The first ask of a query waits up to `stream_first_reply` for every
-    /// addon; each later ask waits up to `stream_deadline` for the next of
+    /// The first ask of a named query waits up to `stream_first_reply` for
+    /// the first addon with sources (of no query, for every addon); each
+    /// later ask waits up to `stream_deadline` for the next of
     /// those still loading. An addon still loading `STREAM_QUERY_BUDGET`
     /// after the query began is reported as timed out, and the query is
     /// complete when no addon is loading.
+    /// A stream the viewer started plays for a title's video (`watch`: its
+    /// type, id and video; `played`: the column's `playedKey`): the one last
+    /// used of it, for the account the play began under (`account`, its
+    /// generation when the session was made). Under another, nothing is
+    /// kept. True when it was kept.
+    pub fn record_stream_played(
+        &self,
+        watch: &Map<String, Value>,
+        played: &Map<String, Value>,
+        account: &str,
+        order: (u64, u64),
+    ) -> bool {
+        let text = |key: &str| watch.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
+        let Some(id) = text("id") else { return false };
+        let video = text("videoId").unwrap_or(id);
+        let mtime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        let Some(used) = super::last_used::played(id, video, played, order, mtime) else {
+            return false;
+        };
+        // The column it was chosen from was this account's too.
+        let listed = played.get("account").and_then(Value::as_str);
+        // Held while it is kept: a sign-in or sign-out waits for it, and
+        // one that came first is seen.
+        let state = self.lock();
+        let uid = self.api.session().user_id;
+        let now = account_token(uid.as_deref(), &self.last_used.epoch());
+        if state.account_changing > 0 || account != now || listed != Some(now.as_str()) {
+            return false;
+        }
+        self.last_used.record(uid.as_deref(), used);
+        drop(state);
+        true
+    }
+
+    /// Which account and sign-in a play or a column is under, the same
+    /// across restarts of this worker (a generation is not) and another
+    /// after a sign-out, even into the same account.
+    pub fn account_token(&self) -> String {
+        account_token(self.api.session().user_id.as_deref(), &self.last_used.epoch())
+    }
+
+
+    /// The column's `playedKey`s, its stream last played of this video and
+    /// the videos each stream was last played for. A series' episodes are
+    /// walked back in stremio-core's order, its record asked for when the
+    /// video has no stream of its own and another of the title has.
+    pub fn last_used_marks(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+        streams: &[Stream],
+    ) -> (Vec<Option<super::last_used::Key>>, Option<usize>, Vec<Vec<String>>) {
+        use super::last_used::{Key, mark};
+        let keys: Vec<Option<Key>> = streams.iter().map(Key::of).collect();
+        let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
+        let uid = self.api.session().user_id;
+        // One moment's streams of the title, for the mark and the progress.
+        let title = self.last_used.of_title(uid.as_deref(), item_id);
+        let last = super::last_used::own(&title, target).or_else(|| {
+            if title.is_empty() {
+                return None;
+            }
+            let videos = self
+                .meta(type_name, item_id)
+                .map(|meta| super::last_used::sorted_video_ids(&meta.videos))
+                .unwrap_or_default();
+            super::last_used::last_for(&title, target, &videos)
+        });
+        let marked = last.and_then(|used| mark(&keys, &used));
+        let used_for = super::last_used::used_for(&title, &keys);
+        (keys, marked, used_for)
+    }
+
     pub fn stream_query(
         &self,
         type_name: &str,
@@ -1861,11 +2710,23 @@ impl HeadlessStremio {
     ) -> Result<StreamListing, MediaError> {
         let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
         let generation = self.account_generation();
-        let collection = self.addons_for(generation, false)?;
-        let addons: Vec<Addon> = addons_supporting(&collection, "stream", type_name, Some(target))
-            .into_iter()
-            .cloned()
+        // The addons with streams for it, less those the account hid from
+        // the streams, in the order it arranged them (stremio-core-web's
+        // `serialize_meta_details`); none asked that is not shown.
+        let arranged = self.content_for(generation)?;
+        let mut addons: Vec<Addon> =
+            addons_supporting(&arranged.addons, "stream", type_name, Some(target))
+                .into_iter()
+                .filter(|addon| !arranged.bucket.addon_hidden(Group::Streams, addon))
+                .cloned()
+                .collect();
+        addons.sort_by_key(|addon| arranged.bucket.addon_position(Group::Streams, addon));
+        let titles: Vec<Option<String>> = addons
+            .iter()
+            .map(|addon| arranged.bucket.addon_title(Group::Streams, addon))
             .collect();
+        let presets_on = arranged.presets_on;
+        let presets = arranged.presets;
         let key: QueryKey = (
             query.unwrap_or("").chars().take(128).collect(),
             type_name.to_string(),
@@ -1967,8 +2828,19 @@ impl HeadlessStremio {
         let budget_end = started + STREAM_QUERY_BUDGET;
         let deadline = (self.now() + wait).min(budget_end);
         let began = std::time::Instant::now();
+        // A caller that names its query asks again while addons load, so its
+        // first reply goes out with the first addon that has sources, as
+        // stremio-web draws each addon's streams the moment they arrive. One
+        // that names none is answered once: it waits for every addon.
+        let polled = query.is_some();
         let settled = |asks: &[Arc<StreamAsk>], earlier: &[Arc<StreamAsk>]| {
             asks.iter().all(|ask| ask.state().done)
+                || (first
+                    && polled
+                    && asks.iter().any(|ask| {
+                        let state = ask.state();
+                        state.done && state.streams.as_ref().is_some_and(|s| !s.is_empty())
+                    }))
                 || (!first && (earlier.is_empty() || earlier.iter().any(|ask| ask.state().done)))
         };
         while !settled(&asks, &earlier) {
@@ -2001,7 +2873,6 @@ impl HeadlessStremio {
 
         let now = self.now();
         let mut found = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         let mut loading = Vec::new();
         let mut states = Vec::new();
         // Addon order, not answer order.
@@ -2025,24 +2896,36 @@ impl HeadlessStremio {
             } else {
                 "error"
             };
-            let streams = if status == "ok" {
+            let mut streams = if status == "ok" {
                 held.streams.clone().unwrap_or_default()
             } else {
                 Vec::new()
             };
             drop(held);
+            // The preset this device has on, if the account keeps presets:
+            // each addon's streams filtered and sorted by it
+            // (`format_sorting_update`).
+            if presets_on {
+                content::apply_preset(&mut streams, &presets);
+            }
+            // The addon under the title the account gave it
+            // (`useStreamsByAddon`).
+            let name = titles[position]
+                .clone()
+                .unwrap_or_else(|| addon.name.clone());
             states.push(json!({
                 "id": addon.id,
-                "name": addon.name,
+                "name": name,
                 "state": status,
                 "count": streams.len(),
             }));
+            // Every addon's streams as it sent them, none dropped for being
+            // another addon's too: stremio-web groups them by addon and
+            // shows each group whole (`useStreamsGroups`).
             for mut stream in streams {
-                if !seen.insert(stream.identity()) {
-                    continue;
-                }
-                stream.addon_name = Some(addon.name.clone());
+                stream.addon_name = Some(name.clone());
                 stream.addon_order = Some(position as i64);
+                stream.addon_key = Some(address_mark(&addon.transport_url));
                 found.push(stream);
             }
         }

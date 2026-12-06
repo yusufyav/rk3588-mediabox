@@ -3,19 +3,75 @@ import { Theme, Metrics } from "theme.slint";
 import { ReferenceIcon } from "reference-icons.slint";
 import { Tip } from "tip.slint";
 
-// One source the viewer can choose.
-//
-// Two strings, and both of them the addon's own: the reference draws the
-// stream's `name` down the left of the row and its `title` down the right,
-// verbatim, line breaks and pictograms included. Every attempt to improve on
-// that here — parsing the name into chips, promoting the release, hiding the
-// provider — produced a column that said less than the addon did and looked
-// nothing like the product it is meant to be the same as.
+// stremio-web's face: Plus Jakarta Sans, one variable font in its styles,
+// cut here into the instances its CSS asks for (wght 400/500/600/700) with
+// Turkish `i` mapped as Chromium shapes the page (locl TRK). The Lh faces are
+// the same glyphs with the line height of the rule that sets them (vertical
+// metrics only): Slint 1.17's Text has no line-height. The Tnum face maps
+// the digits to its tabular figures, as `.facts` asks (`font-variant-numeric:
+// tabular-nums`) and Slint cannot. OFL 1.1,
+// ui/fonts/PlusJakartaSans-OFL.txt.
+import "fonts/PlusJakartaSans-Regular.ttf";
+import "fonts/PlusJakartaSans-Medium.ttf";
+import "fonts/PlusJakartaSans-SemiBold.ttf";
+import "fonts/PlusJakartaSans-Bold.ttf";
+import "fonts/PlusJakartaSansLh185-Regular.ttf";
+import "fonts/PlusJakartaSansLh154-Regular.ttf";
+import "fonts/PlusJakartaSansLh140-SemiBold.ttf";
+import "fonts/PlusJakartaSansLh112-SemiBold.ttf";
+import "fonts/PlusJakartaSansTnum-SemiBold.ttf";
+
+// stremio-web's colours, its CSS custom properties as the page computes
+// them, and the mixes its rules make of them.
+export global Web {
+    out property <string> face: "Plus Jakarta Sans";
+    // --foreground-color-primary: rgba(255, 255, 255, 0.9)
+    out property <color> fg: #ffffffe6;
+    // color-mix(in srgb, fg 64%, transparent): descriptions
+    out property <color> fg64: #ffffff93;
+    // color-mix(in srgb, fg 46%, transparent): labels
+    out property <color> fg46: #ffffff6a;
+    // color-mix(in srgb, fg 10%, transparent): focus and hover
+    out property <color> fg10: #ffffff17;
+    // color-mix(in srgb, fg 6%, transparent): the loading line's track
+    out property <color> fg6: #ffffff0e;
+    // --surface-background-color: rgba(255, 255, 255, 0.05)
+    out property <color> surface: #ffffff0d;
+    // --overlay-background-color: rgba(8, 8, 23, 0.65)
+    out property <color> overlay: #080817a6;
+    // --action-background-color
+    out property <color> action: #22b365;
+    // --accent-background-color
+    out property <color> accent: #7b5bf5;
+    // --background-color-primary / -secondary
+    out property <color> bg: #0c0b11;
+    out property <color> bg2: #1a173e;
+    // --focus-outline-size
+    out property <length> outline: 2px;
+}
+
+// One source the viewer can choose, as stremio-web's stream row draws it:
+// the addon's name over the first row of its group, the stream's name, and
+// its description line for line.
 export struct SourceRow {
+    group: string,
     name: string,
-    title: string,
-    meta: string,
+    description: string,
     playable: bool,
+    external: bool,
+    // The stream last played of this video: "Son kullanılan", the row's
+    // surface and its play disc in green (`.stream.last-used`).
+    last-used: bool,
+    // How far the account got on it, 0 to 1; 0 draws no bar.
+    progress: float,
+}
+
+// One line of the record's pills (`Links`): the group's label on its first
+// line, with how many lines the label is centred on.
+export struct LinkLine {
+    label: string,
+    span: int,
+    pills: [string],
 }
 
 // One episode in a series' column, as the reference lists them: its picture,
@@ -27,6 +83,8 @@ export struct EpisodeRow {
     upcoming: bool,
     progress: float,
     art: image,
+    // Hidden as a spoiler (`.blurred`): the blurred still, 1.1 times larger.
+    blurred: bool,
 }
 
 // An episode, as the reference's video row, off its stylesheet: an 8rem by
@@ -41,7 +99,7 @@ component EpisodeLine inherits Rectangle {
     // Pointed at, where the page gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
-    property <length> rem: Metrics.vw / 128;
+    property <length> rem: Metrics.rem;
 
     border-radius: rem * 0.75;
 
@@ -74,8 +132,12 @@ component EpisodeLine inherits Rectangle {
             clip: true;
 
             if entry.art.width > 0: Image {
-                width: 100%;
-                height: 100%;
+                // `.blurred`'s `transform: scale(1.1)`, from the middle.
+                property <float> grow: entry.blurred ? 1.1 : 1;
+                x: parent.width * (1 - self.grow) / 2;
+                y: parent.height * (1 - self.grow) / 2;
+                width: parent.width * self.grow;
+                height: parent.height * self.grow;
                 source: entry.art;
                 image-fit: cover;
                 opacity: 0.9;
@@ -173,7 +235,7 @@ component EpisodeLine inherits Rectangle {
         // The watched button, on the focused row only: Right reaches it, Ok
         // turns the episode watched or not, as the reference's row menu does.
         Rectangle {
-            width: marked ? Metrics.vh * 0.05 : 0px;
+            width: marked ? Metrics.rem * 3.6 : 0px;
             visible: marked;
 
             mark-target := PointerTarget {
@@ -209,99 +271,286 @@ component EpisodeLine inherits Rectangle {
     }
 }
 
-// A rounded label: a genre, a name, a director. The reference's own shape —
-// white text on a faint white fill, ends fully rounded.
+// `.links .pill`: 2.125rem high, 0 1.125rem padding, 0.875rem at 500.
 component Pill inherits Rectangle {
     in property <string> text;
+    in property <length> rem;
 
-    height: Metrics.vh * 0.03;
-    width: caption.preferred-width + self.height * 0.9;
+    height: rem * 2.125;
+    width: caption.preferred-width + rem * 2.25;
     border-radius: self.height / 2;
-    background: #ffffff1c;
+    background: Web.surface;
 
     caption := Text {
-        x: 0;
+        x: rem * 1.125;
         y: 0;
-        width: 100%;
-        height: 100%;
+        height: parent.height;
         text: root.text;
-        color: Theme.text;
-        font-size: Metrics.vw * 0.0078;
+        color: Web.fg;
+        font-family: Web.face;
+        font-size: rem * 0.875;
         font-weight: 500;
         vertical-alignment: center;
-        horizontal-alignment: center;
         wrap: no-wrap;
     }
 }
 
-// A heading over a row of pills or a paragraph: TÜRÜ, OYUNCULAR, ÖZET.
-component SectionLabel inherits Text {
-    color: #ffffff8c;
-    font-size: Metrics.vh * 0.0125;
-    font-weight: 500;
-    letter-spacing: Metrics.vh * 0.0012;
-    height: Metrics.vh * 0.028;
-    vertical-alignment: center;
-}
+// IMDb's mark, as stremio-web draws it beside the rating: its 512 box at
+// 3.5rem, the yellow badge over a black bar (`background: linear-gradient(
+// #000, #000) center / 66% 28% no-repeat`).
+export component ImdbMark inherits Rectangle {
+    in property <length> size;
+    width: size;
+    height: size;
 
-// A named row of pills.
-//
-// Placed rather than laid out. A HorizontalLayout of pills inside a column has
-// no preferred height of its own here, and the first version drew every
-// heading underneath the pills that belonged to it.
-component ChipSection inherits Rectangle {
-    in property <string> label;
-    in property <[string]> items;
-
-    property <length> label-h: Metrics.vh * 0.032;
-    height: label-h + Metrics.vh * 0.037;
-    background: transparent;
-
-    SectionLabel {
+    Rectangle {
+        x: parent.width * 0.17;
+        y: parent.height * 0.36;
+        width: parent.width * 0.66;
+        height: parent.height * 0.28;
+        background: #000000;
+    }
+    // The mark's two paths in its order: the counters of the D and the b,
+    // then the badge, filled evenodd (as the page computes its fill-rule),
+    // so its letters are holes onto the black bar.
+    Path {
         x: 0;
         y: 0;
-        width: 100%;
-        height: label-h;
-        text: label;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 512;
+        viewbox-height: 512;
+        fill: #f5c518;
+        commands: "M294.505 217.499C293.205 216.799 290.704 216.5 287.104 216.5V294.399C291.904 294.399 294.904 293.499 296.005 291.699C297.104 289.899 297.704 285.099 297.704 277.199V231.199C297.704 225.8 297.505 222.399 297.104 220.899C296.929 220.184 296.606 219.513 296.157 218.93C295.71 218.345 295.147 217.858 294.505 217.499ZM384 255.598V283.699C384 288.998 383.7 292.398 383.21 293.698C382.71 295.098 380.01 295.798 378.2 295.798C376.41 295.798 373.91 294.999 373.31 293.698V246.098C373.81 244.899 376.51 244.098 378.2 244.098C379.91 244.098 382.41 244.999 383.01 246.399C383.7 247.898 384 250.998 384 255.598Z";
     }
-
-    HorizontalLayout {
+    Path {
         x: 0;
-        y: label-h;
-        width: 100%;
-        height: Metrics.vh * 0.03;
-        spacing: Metrics.vw * 0.008;
-        alignment: start;
-
-        for item in items: Pill { text: item; }
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 512;
+        viewbox-height: 512;
+        fill: #f5c518;
+        fill-rule: evenodd;
+        commands: "M44.9888 176.399C44.9846 171.176 46.5308 166.07 49.4315 161.727C52.3322 157.383 56.4568 153.999 61.2828 152.002C64.4876 150.677 67.922 149.997 71.3898 150H440.6C444.067 149.997 447.5 150.677 450.704 152.002C453.907 153.327 456.818 155.271 459.27 157.722C461.722 160.176 463.669 163.087 465 166.291C466.31 169.496 467 172.932 467 176.399V334.599C467 338.067 466.31 341.502 465 344.707C463.669 347.911 461.722 350.822 459.27 353.276C456.815 355.726 453.903 357.671 450.7 358.999C447.497 360.322 444.065 361.002 440.6 361H71.3898C67.9219 361.003 64.4875 360.322 61.2828 358.997C58.0788 357.67 55.1677 355.725 52.7156 353.273C50.2635 350.821 48.3185 347.91 46.9918 344.706C45.6668 341.501 44.9861 338.067 44.9888 334.599V176.399Z M97.7898 314.799H130.791V196.2H97.7898V314.799ZM193.692 251.599L201.091 196.2H242.792V314.899H214.892L214.792 234.8L203.592 314.899H183.692L171.991 236.5L171.891 314.899H143.891V196.2H185.291C186.491 203.399 187.791 211.799 189.092 221.499L193.692 251.599ZM255.993 314.799V196.2H307.493C313.058 196.19 318.4 198.382 322.354 202.298C326.307 206.214 328.551 211.535 328.594 217.1V293.899C328.59 296.659 328.039 299.392 326.974 301.938C325.372 305.775 322.664 309.048 319.194 311.338C315.724 313.629 311.65 314.834 307.493 314.799H255.993ZM392.79 225.899H390.69C387.342 225.887 384.036 226.637 381.021 228.093C378.007 229.548 375.363 231.67 373.29 234.299V196.2H341.694V313.399H371.29L373.19 306.1C375.213 308.835 377.85 311.057 380.89 312.585C383.93 314.114 387.287 314.907 390.69 314.899H392.79C404.59 314.899 414.19 305.599 414.19 294.199V246.6C414.19 235.1 404.69 225.899 392.79 225.899Z";
     }
 }
 
-// One thing that can be done with the title, along the bottom of the record.
-// One mark in the reference's group of two: the library and watched buttons
-// share one pill, each a round stop in it, its mark faded until the remote
-// is on it.
-component GroupStop inherits Rectangle {
+// One stop of an action group (`.toggle-button`), off stremio-web's
+// stylesheet. Its glyph is 1.375rem (G) in a box of 13/11 G, at 70%. With the
+// remote on it, or while it is on, the glyph comes up to 100%, shrinks to
+// 0.82 into the box's corner, and a circle of 4.5/11 G is cut out of it
+// (`.art` mask) around the badge's place: a ring with a plus (a tick for
+// watched) while it is off, the notice-yellow disc with a tick while it is
+// on. The cut glyphs are the page's own paths with that circle taken away
+// (Skia path ops, as the page's mask takes it), drawn to ui/images by
+// librsvg: Slint's FemtoVG path takes a contour's hole from its end points
+// and fills these. The remote on it is also
+// the outline 0.25rem inside.
+export component GroupStop inherits Rectangle {
     in property <string> mark;
-    in property <string> cut;
     in property <bool> focused;
     in property <bool> enabled: true;
+    in property <length> rem;
+    // The glyph (`--glyph`), the stop's side and how far inside its edge the
+    // outline is drawn: the detail page's 1.375rem in 3.5rem, 0.25rem in;
+    // the spotlight's 1.75rem in 4rem, at the edge.
+    in property <length> glyph-size: rem * 1.375;
+    in property <length> side: rem * 3.5;
+    in property <length> ring-inset: rem * 0.25;
     // Pointed at, where the page gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
 
-    width: self.height;
+    property <bool> library: mark == "add-to-library" || mark == "remove-from-library";
+    property <bool> on: mark == "remove-from-library" || mark == "eye-off";
+    property <bool> raised: focused || on;
+    property <length> glyph: glyph-size;
+    property <length> box: glyph * 13 / 11;
+    property <length> badge: glyph * 7 / 11;
+
+    width: side;
+    height: side;
     opacity: enabled ? 1.0 : 0.38;
 
-    // As the reference's group: its marks at 70% brighten when the remote
-    // is on them, and its tooltip says what pressing does.
-    ReferenceIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        name: mark;
-        size: parent.height * 0.46;
-        ink: focused ? #ffffff : #ffffffb3;
+    // `outline-offset: -0.25rem`: the outline is drawn outward from 0.25rem
+    // inside the stop's edge.
+    Rectangle {
+        x: ring-inset - Web.outline;
+        y: ring-inset - Web.outline;
+        width: parent.width - ring-inset * 2 + Web.outline * 2;
+        height: parent.height - ring-inset * 2 + Web.outline * 2;
+        border-radius: self.height / 2;
+        border-width: focused ? Web.outline : 0px;
+        border-color: Web.fg;
     }
+
+    // `.glyph`, centred.
+    Rectangle {
+        x: (parent.width - box) / 2;
+        y: (parent.height - box) / 2;
+        width: box;
+        height: box;
+
+        // `.icon`: at (G/11, G/11) and G across; raised, at the corner and
+        // 0.82 G (transform 0.25s cubic-bezier(0.33, 1, 0.68, 1)).
+        Rectangle {
+            x: raised ? 0px : glyph / 11;
+            y: raised ? 0px : glyph / 11;
+            width: raised ? glyph * 0.82 : glyph;
+            height: self.width;
+            opacity: raised ? 1.0 : 0.7;
+            animate x, y, width { duration: 250ms; easing: cubic-bezier(0.33, 1, 0.68, 1); }
+            animate opacity { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+
+            if library && !raised: Rectangle {
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 512;
+                    viewbox-height: 512;
+                    stroke: Web.fg;
+                    stroke-width: parent.width * 32 / 512;
+                    stroke-line-cap: butt;
+                    commands: "M419.17 176.21H92.87a28.92 28.92 0 0 0-28.9 28.9v198.3a28.9 28.9 0 0 0 8.47 20.43 28.87 28.87 0 0 0 20.43 8.48h326.3c7.66 0 15.01-3.05 20.43-8.48a28.9 28.9 0 0 0 8.47-20.43v-198.3c.01-3.8-.73-7.56-2.19-11.07a28.8 28.8 0 0 0-6.26-9.38 29.1 29.1 0 0 0-9.38-6.26c-3.51-1.44-7.26-2.2-11.07-2.19Z";
+                }
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 512;
+                    viewbox-height: 512;
+                    stroke: Web.fg;
+                    stroke-width: parent.width * 32 / 512;
+                    stroke-line-cap: round;
+                    commands: "M144.06 80.21h224.02M112.07 128.21h288";
+                }
+            }
+            if library && raised: Rectangle {
+                Image {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("images/toggle-library-cut.png");
+                    colorize: Web.fg;
+                }
+            }
+            if library && on: Rectangle {
+                Image {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("images/toggle-library-fill-cut.png");
+                    colorize: Web.fg;
+                }
+            }
+            if !library && !raised: Rectangle {
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 512;
+                    viewbox-height: 512;
+                    fill: Web.fg;
+                    commands: "M256.1 320c14.7 0 29.2-5.13 40.6-14.52 11.4-9.4 19.3-22.47 22.2-36.99 2.9-14.53.7-29.61-6.3-42.67-7.1-13.06-18.3-23.3-32-28.97s-28.9-6.42-43.2-2.12c-14 4.29-26.4 13.37-34.5 25.69-8.2 12.31-11.9 27.1-10.5 41.84 1.5 14.74 8 28.51 18.4 38.99 5.9 5.95 13 10.66 20.8 13.88 7.7 3.22 16 4.87 24.5 4.87";
+                }
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-width: 512;
+                    viewbox-height: 512;
+                    fill: Web.fg;
+                    commands: "M490.8 238.6c-26.4-40.9-60.8-75.7-99.3-100.5C349 110.6 301.9 96 255.7 96c-42.6 0-84.3 12.09-124.3 36.1-40.8 24.39-77.6 60.1-109.7 106.1a32.06 32.06 0 0 0-5.7 17.71c-.1 6.34 1.7 12.56 5.1 17.89 26.4 41.3 60.4 76.09 98.2 100.7 42.8 27.6 88.5 41.6 136.4 41.6 46.6 0 93.8-14.4 136.1-41.71 38.5-24.79 72.8-59.69 99.1-100.89 3.4-5.24 5.1-11.3 5.1-17.46 0-6.19-1.8-12.23-5.2-17.44M256.1 352c-14.3.02-28.2-3.13-41.2-9.19a98.2 98.2 0 0 1-33.2-25.87c-8.9-10.98-15.4-23.81-18.8-37.59-3.6-13.77-3.9-28.15-1.1-42.08 2.8-13.94 8.6-27.08 17-38.49 8.4-11.4 19.4-20.79 31.9-27.5 12.6-6.69 26.4-10.52 40.6-11.2 14.2-.69 28.3 1.77 41.5 7.22 17.4 7.34 32.5 19.64 43 35.4 9.7 14.46 15.3 31.25 16.1 48.6.8 17.36-3 34.6-11.3 49.93-8.2 15.32-20.3 28.13-35.3 37.08-14.8 8.93-31.9 13.67-49.2 13.69";
+                }
+            }
+            if !library && raised: Rectangle {
+                Image {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("images/toggle-eye-cut.png");
+                    colorize: Web.fg;
+                }
+            }
+        }
+
+        // `.ring`: the badge's circle drawn G/14 thick inside its edge, a
+        // plus (a tick for watched) 5/11 G in it; scaled in over 0.3s
+        // cubic-bezier(0.33, 1, 0.68, 1) after 0.1s, out over 0.12s ease-in.
+        Rectangle {
+            property <float> s: 0;
+            states [
+                shown when focused && !on: {
+                    s: 1;
+                    in { animate s { duration: 300ms; delay: 100ms; easing: cubic-bezier(0.33, 1, 0.68, 1); } }
+                    out { animate s { duration: 120ms; easing: ease-in; } }
+                }
+            ]
+            x: box - badge / 2 - self.width / 2;
+            y: box - badge / 2 - self.height / 2;
+            width: badge * s;
+            height: badge * s;
+            border-radius: self.width / 2;
+            border-width: glyph / 14 * s;
+            border-color: Web.fg;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: glyph * 5 / 11 * parent.s;
+                height: self.width;
+                viewbox-width: 512;
+                viewbox-height: 512;
+                stroke: Web.fg;
+                stroke-width: self.width * (library ? 50 : 60) / 512;
+                stroke-line-cap: round;
+                commands: library ? "M256.1 112v288M400.1 256h-288" : "M421 128 197 384l-96-96";
+            }
+        }
+
+        // `.disc`: the badge in --notice-color with a G/2 tick in
+        // --notice-foreground-color; in over 0.3s cubic-bezier(0.34, 1.56,
+        // 0.64, 1) after 0.1s, out over 0.12s ease-in.
+        Rectangle {
+            property <float> s: 0;
+            states [
+                shown when on: {
+                    s: 1;
+                    in { animate s { duration: 300ms; delay: 100ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); } }
+                    out { animate s { duration: 120ms; easing: ease-in; } }
+                }
+            ]
+            x: box - badge / 2 - self.width / 2;
+            y: box - badge / 2 - self.height / 2;
+            width: badge * s;
+            height: badge * s;
+            border-radius: self.width / 2;
+            background: #f6c700;
+
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: glyph / 2 * parent.s;
+                height: self.width;
+                viewbox-width: 512;
+                viewbox-height: 512;
+                stroke: #0c0b11;
+                stroke-width: self.width * 60 / 512;
+                stroke-line-cap: round;
+                commands: "M421 128 197 384l-96-96";
+            }
+        }
+    }
+
     Tip {
         text: mark == "add-to-library" ? "Kitaplığa Ekle"
             : mark == "remove-from-library" ? "Kitaplıktan Kaldır"
@@ -318,60 +567,52 @@ component GroupStop inherits Rectangle {
     if pointer-zone != "" && root.enabled: PointerTarget {
         zone: root.pointer-zone;
         index: root.pointer-index;
+        radius: root.width / 2;
     }
 }
 
-// Round, marked and named — the reference's shape, and the shape that survives
-// being read from a sofa.
+// The trailer button (`.actions .button`): 3.5rem high, 0 1.75rem padding,
+// its icon 1.375rem at 90% and its word 0.9375rem at 600, 0.75rem apart;
+// the remote on it is the outline on its edge and the 10% fill.
 component Action inherits Rectangle {
     in property <string> label;
     in property <string> mark;
-    // Drawn over the mark in the button's own colour, which is how a shape
-    // gets a hole in it without a second element knowing the theme.
-    in property <string> cut;
     in property <bool> focused;
     in property <bool> enabled: true;
+    in property <length> rem;
     // Pointed at, where the page gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
 
-    height: Metrics.vh * 0.056;
-    // The reference's trailer button carries its word; its library and
-    // watched buttons are marks alone.
-    width: label == "" ? self.height : caption.preferred-width + self.height * 1.9;
+    height: rem * 3.5;
+    width: rem * (1.75 + 1.375 + 0.75 + 1.75) + caption.preferred-width;
     border-radius: self.height / 2;
     opacity: enabled ? 1.0 : 0.38;
-    // As the reference's ActionButton: the remote on it is a white ring
-    // round it, not a fill.
-    background: #ffffff14;
-    border-width: focused ? max(2px, Metrics.vw * 0.0009) : 1px;
-    border-color: focused ? #e8e8ec : #ffffff33;
+    background: focused ? Web.fg10 : Web.surface;
+    border-width: focused ? Web.outline : 0px;
+    border-color: Web.fg;
 
-    HorizontalLayout {
-        padding-left: label == "" ? 0px : root.height * 0.42;
-        padding-right: label == "" ? 0px : root.height * 0.5;
-        spacing: root.height * 0.24;
-        alignment: center;
+    animate background { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
 
-        // The reference's mark, by name.
-        VerticalLayout {
-            alignment: center;
-            ReferenceIcon {
-                name: mark;
-                size: Metrics.vh * 0.026;
-                ink: Theme.text;
-            }
-        }
-
-        caption := Text {
-            visible: label != "";
-            text: label;
-            color: Theme.text;
-            font-size: Metrics.vh * 0.0145;
-            font-weight: 500;
-            vertical-alignment: center;
-            wrap: no-wrap;
-        }
+    ReferenceIcon {
+        x: rem * 1.75;
+        y: (parent.height - self.height) / 2;
+        name: mark;
+        size: rem * 1.375;
+        ink: Web.fg;
+        opacity: 0.9;
+    }
+    caption := Text {
+        x: rem * (1.75 + 1.375 + 0.75);
+        y: 0;
+        height: parent.height;
+        text: label;
+        color: Web.fg;
+        font-family: Web.face;
+        font-size: rem * 0.9375;
+        font-weight: 600;
+        vertical-alignment: center;
+        wrap: no-wrap;
     }
 
     // Not while it cannot be pressed: hover, focus and a click are refused
@@ -383,91 +624,226 @@ component Action inherits Rectangle {
     }
 }
 
-// One row of the source column, as the reference's stream row, off its
-// stylesheet: what the addon calls itself in a 7rem column at 1.1rem, and
-// what it says about the file beside it, line for line as the addon wrote
-// it, three lines at most; the green play mark on the row the remote is on.
+// A placeholder's bone (`.placeholder .bone`): --color-placeholder-
+// background, 0.375rem round (or round), a shimmer of 6% of the foreground
+// crossing it every 1.6s (`placeholder-shimmer`, ease).
+component Bone inherits Rectangle {
+    in property <length> rem;
+    in property <bool> round;
+    border-radius: round ? self.height / 2 : rem * 0.375;
+    background: Web.surface;
+    clip: true;
+
+    Rectangle {
+        property <float> sweep: 0;
+        init => { sweep = 1; }
+        animate sweep { duration: 1600ms; easing: ease; iteration-count: -1; }
+        x: parent.width * (-1 + 2 * sweep);
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff0e 50%, #ffffff00 100%);
+    }
+}
+
+// A stream row, off stremio-web's stylesheet. `.group-label` over a group's
+// first row: 0.8125rem at 700, 0.04em apart, 46%, padding 0.5rem 1.125rem
+// 0.25rem on a 1.125rem line, 0.25rem above the row; groups 1.125rem apart.
+// `.stream`: padding 1rem 0.875rem 1rem 1.125rem, the info and the 2.625rem
+// play disc in a grid 1.125rem apart, centred; `.name` 0.9375rem at 600 on
+// 1.3125rem lines, `.description` 0.8125rem at 64% on 1.25rem lines, kept
+// line for line, 20 at most, 0.25rem under the name. The remote on a row is
+// its focus-visible outline, the surface fill and the play disc in green.
 component SourceLine inherits Rectangle {
     // `entry` rather than `row`: every Rectangle already has a `row`, for grid
     // layout, and a property cannot shadow it.
     in property <SourceRow> entry;
     in property <bool> focused;
+    in property <bool> first;
+    in property <length> rem;
     // Pointed at, where the page gives it a zone (ui/pointer.slint).
     in property <string> pointer-zone;
     in property <int> pointer-index;
-    property <length> rem: Metrics.vw / 128;
 
-    border-radius: rem * 0.75;
-    background: focused ? #ffffff1f : transparent;
-    border-width: focused ? max(2px, rem * 0.15) : 0px;
-    border-color: Theme.focus-ring;
-    clip: true;
+    property <length> head: entry.group == "" ? 0px : rem * ((first ? 0 : 0.875) + 0.5 + 1.125 + 0.25 + 0.25);
+    property <length> info-w: root.width - rem * (1.125 + 1.125 + 2.625 + 0.875);
+    // `.flag`: "Son kullanılan" after the name, 0.625rem from it.
+    property <length> flag-w: entry.last-used ? flag-text.preferred-width + rem * 0.375 * 2 : 0px;
+    property <length> name-w: entry.last-used ? info-w - flag-w - rem * 0.625 : info-w;
+    // The flag follows the name's own width (`.heading`'s flex row): a short
+    // name has it beside it, a long one wraps short of it.
+    property <length> flag-at: min(name.preferred-width, name-w);
+    // `.heading`: the name and the flag, centred on each other.
+    property <length> name-h: max(name.preferred-height, entry.last-used ? rem * 1.25 : 0px);
+    property <length> desc-h: entry.description == "" ? 0px : min(desc.preferred-height, rem * 1.25 * 20) + rem * 0.25;
+    // `.progress`: 0.25rem under the rest (`.info`'s gap) and 0.5rem more.
+    property <length> bar-h: entry.progress > 0 ? rem * (0.25 + 0.5 + 0.25) : 0px;
+    property <length> info-h: name-h + desc-h + bar-h;
+    property <length> content-h: max(info-h, rem * 2.625);
+    // Where the row itself is, under its group's name: what the list keeps
+    // in view.
+    out property <length> box-y: head;
+    out property <length> box-h: box.height;
 
-    animate background { duration: Theme.focus-in; easing: Theme.ease; }
+    height: head + box.height;
 
-    HorizontalLayout {
-        padding-left: rem;
-        padding-right: rem;
-        padding-top: rem * 0.5;
-        padding-bottom: rem * 0.5;
-        spacing: rem * 0.5;
+    if entry.group != "": Text {
+        x: rem * 1.125;
+        y: head - rem * (0.25 + 0.25 + 1.125);
+        width: root.width - rem * 2.25;
+        height: rem * 1.125;
+        text: entry.group;
+        color: Web.fg46;
+        font-family: Web.face;
+        font-size: rem * 0.8125;
+        font-weight: 700;
+        letter-spacing: rem * 0.8125 * 0.04;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
 
-        Text {
-            width: rem * 7;
+    box := Rectangle {
+        x: 0;
+        y: head;
+        width: root.width;
+        height: content-h + rem * 2;
+        border-radius: rem * 0.75;
+        background: focused || entry.last-used ? Web.surface : transparent;
+        border-width: focused ? Web.outline : 0px;
+        border-color: Web.fg;
+
+        animate background { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+
+        name := Text {
+            x: rem * 1.125;
+            y: rem + (content-h - info-h) / 2 + (name-h - self.preferred-height) / 2;
+            width: name-w;
             text: entry.name;
-            color: Theme.text;
-            font-size: rem * 1.1;
+            color: Web.fg;
+            font-family: "Plus Jakarta Sans Lh140";
+            font-size: rem * 0.9375;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        if entry.last-used: Rectangle {
+            x: rem * 1.125 + flag-at + rem * 0.625;
+            y: rem + (content-h - info-h) / 2 + (name-h - self.height) / 2;
+            width: flag-w;
+            height: rem * 1.25;
+            border-radius: 4px;
+            background: #f6c700;
+        }
+        flag-text := Text {
+            visible: entry.last-used;
+            x: rem * 1.125 + flag-at + rem * 0.625 + rem * 0.375;
+            y: rem + (content-h - info-h) / 2 + (name-h - rem * 1.25) / 2;
+            height: rem * 1.25;
+            // `DETAILS_LAST_USED`, `text-transform: uppercase`.
+            text: "SON KULLANILAN";
+            color: Web.bg;
+            font-family: Web.face;
+            font-size: rem * 0.65625;
+            font-weight: 800;
+            letter-spacing: rem * 0.65625 * 0.04;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        desc := Text {
+            visible: entry.description != "";
+            x: rem * 1.125;
+            y: rem + (content-h - info-h) / 2 + name-h + rem * 0.25;
+            width: info-w;
+            height: min(self.preferred-height, rem * 1.25 * 20);
+            text: entry.description;
+            color: Web.fg64;
+            font-family: "Plus Jakarta Sans Lh154";
+            font-size: rem * 0.8125;
             wrap: word-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
-        Text {
-            horizontal-stretch: 1;
-            text: entry.meta == "" ? entry.title : entry.title + "\n" + entry.meta;
-            color: Theme.text;
-            font-size: rem;
-            wrap: no-wrap;
-            overflow: elide;
-            vertical-alignment: center;
-        }
-        if focused: VerticalLayout {
-            alignment: center;
+        // `ProgressBar`: the foreground at 20 % under the accent.
+        if entry.progress > 0: Rectangle {
+            x: rem * 1.125;
+            y: rem + (content-h - info-h) / 2 + name-h + desc-h + rem * (0.25 + 0.5);
+            width: min(info-w, rem * 10);
+            height: rem * 0.25;
+            border-radius: rem * 0.25;
+            background: #ffffff2e;
+            clip: true;
+
             Rectangle {
-                width: rem * 3;
-                height: rem * 3;
-                border-radius: self.height / 2;
-                background: #22b365;
-                Path {
-                    x: parent.width * 0.36;
-                    y: parent.height * 0.3;
-                    width: parent.width * 0.36;
-                    height: parent.height * 0.4;
-                    viewbox-width: 9;
-                    viewbox-height: 10;
-                    commands: "M0 0L9 5L0 10z";
-                    fill: Theme.text;
-                }
+                x: 0;
+                width: parent.width * entry.progress;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                background: Web.accent;
+            }
+        }
+        Rectangle {
+            x: parent.width - rem * (0.875 + 2.625);
+            y: rem + (content-h - rem * 2.625) / 2;
+            width: rem * 2.625;
+            height: rem * 2.625;
+            border-radius: self.width / 2;
+            background: focused || entry.last-used ? Web.action : Web.surface;
+
+            animate background { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+
+            if !entry.external: Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: rem * 1.125;
+                height: rem * 1.125;
+                viewbox-width: 512;
+                viewbox-height: 512;
+                fill: Web.fg;
+                commands: "M396.097 246.1 164.194 85.5a13.5 13.5 0 0 0-4.787-2.08c-1.717-.37-3.492-.4-5.219-.07-1.728.3-3.377.97-4.852 1.91a13.4 13.4 0 0 0-3.743 3.64 13.7 13.7 0 0 0-2.4 7.61v321.4a13.3 13.3 0 0 0 1.029 5.1 13.2 13.2 0 0 0 2.909 4.32 13.4 13.4 0 0 0 4.347 2.89c1.624.65 3.363 1 5.116.98 2.723.03 5.382-.82 7.6-2.39l231.903-160.6c1.448-1 2.684-2.28 3.64-3.75a13.4 13.4 0 0 0 1.925-4.85c.316-1.72.287-3.51-.084-5.22a13.2 13.2 0 0 0-2.08-4.78 13.8 13.8 0 0 0-3.401-3.41z";
+            }
+            if entry.external: Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: rem * 1.125;
+                height: rem * 1.125;
+                viewbox-width: 512;
+                viewbox-height: 512;
+                stroke: Web.fg;
+                // 39.7 of its 512, round at the ends and the corners.
+                stroke-width: rem * 1.125 * 39.7 / 512;
+                stroke-line-cap: round;
+                commands: "M372.1 225.6v150.7c0 4.75-.92 9.45-2.75 13.86a35.9 35.9 0 0 1-7.85 11.74 36.1 36.1 0 0 1-11.73 7.85 36.3 36.3 0 0 1-13.87 2.75H118.8c-4.75 0-9.46-.93-13.86-2.75a36.23 36.23 0 0 1-19.59-19.6c-1.82-4.4-2.75-9.1-2.75-13.85V159.2c0-4.76.93-9.46 2.75-13.86 1.82-4.39 4.48-8.38 7.85-11.74 3.36-3.37 7.35-6.03 11.74-7.85 4.4-1.82 9.11-2.75 13.86-2.75h151.5M328.71 65.2H429.9v101.19M221.6 263.7 420.11 84.99";
             }
         }
     }
 
     if pointer-zone != "": PointerTarget {
-        radius: root.border-radius;
+        y: head;
+        height: box.height;
+        radius: box.border-radius;
         zone: root.pointer-zone;
         index: root.pointer-index;
     }
 }
 
-// The title's page.
-//
-// Two columns, the way the reference lays it out: the record down the left over
-// the backdrop, and the sources down the right as a column of this screen
-// rather than behind a button. Choosing where a film comes from is most of what
-// this screen is for.
+// The title's page, as stremio-web's details route draws it at this width:
+// the backdrop under its tint, the hero down the left -- logo at the top,
+// the facts, description, links and actions stacked from the bottom -- and
+// the streams in their panel on the right. Every measure is the page's own
+// (its stylesheet, read off the running page at 1920 x 1080, where its rem
+// is 15px: `html { font-size: 15px }` up to 2200px wide).
 export component Detail inherits Rectangle {
     in property <image> art-a;
     in property <image> art-b;
+    // The backdrop as the stream panel's filter shows it (`images::frosted`).
+    in property <image> art-frosted;
     in property <float> fade;
+    // The full record has come (stremio-web's `metaItem`): until then the
+    // hero is its placeholder.
+    in property <bool> record-loaded;
+    // The record names a backdrop: stremio-web puts its `<img>` in then, and
+    // its fade-in starts then -- a picture that comes later than the fade
+    // is shown as the fade has left it.
+    in property <bool> backdrop-on;
     in property <image> poster;
     in property <image> logo;
     // A logo is on its way: neither it nor the name is drawn meanwhile.
@@ -475,13 +851,13 @@ export component Detail inherits Rectangle {
 
     in property <string> title;
     in property <[string]> facts;
-    // Whether the rating on the end of `facts` is IMDb's, which is drawn as
-    // their badge rather than as a fourth word.
+    // Whether the rating on the end of `facts` is IMDb's, which is drawn
+    // with their mark rather than as another fact.
     in property <bool> imdb;
     in property <string> summary;
-    in property <[string]> genres;
-    in property <[string]> cast;
-    in property <[string]> directors;
+    in property <[LinkLine]> links;
+    // The links' label column, in rem.
+    in property <float> links-label;
 
     in property <[string]> actions;
     in property <[string]> marks;
@@ -492,6 +868,8 @@ export component Detail inherits Rectangle {
 
     in property <[SourceRow]> sources;
     in property <string> sources-note;
+    // An addon is still to answer: the loading line runs.
+    in property <bool> sources-pending;
     in property <[string]> providers;
     in property <int> provider;
     in property <bool> on-filter;
@@ -511,475 +889,717 @@ export component Detail inherits Rectangle {
     in property <bool> on-mark;
     in property <string> episode-heading;
 
-    // The measurements are the reference's own, read off a 4K screenshot of
-    // its detail page and kept as fractions of the panel: the source column
-    // runs from 76.5% of the width to the edge and from 7.7% of the height to
-    // the bottom; the record starts 7.6% down and 3.15% in.
-    property <length> column-x: root.width * 0.765;
-    property <length> column-w: root.width - column-x;
-    property <length> record-x: root.width * 0.0315;
-    property <length> record-w: column-x - record-x - root.width * 0.02;
-    property <length> panel-pad: Metrics.vh * 0.018;
+    property <length> rem: Metrics.rem;
 
-    // The interface's own background, as the reference's page has its own
-    // under a backdrop that has not loaded yet.
-    background: Theme.catalog-bg;
+    // The page coming in (`content-enter`): the content rises 0.75rem into
+    // place over 0.45s, cubic-bezier(0.33, 1, 0.68, 1); the backdrop does
+    // not move.
+    // Set by the application once a frame of this page has been put on
+    // the panel (`platform::on_drawn`), and cleared when a title is opened.
+    // A timer was used before: it can fire before the page's first frame
+    // when drawing waits for the panel's refresh, and the page was then
+    // made already "entered", with nothing to animate from.
+    in property <bool> entered;
+    property <length> rise: 0.75 * rem;
+    states [
+        shown when entered: {
+            rise: 0px;
+            in {
+                animate rise { duration: 450ms; easing: cubic-bezier(0.33, 1, 0.68, 1); }
+            }
+        }
+    ]
+    // `body`: linear-gradient(41deg, --background-color-primary,
+    // --background-color-secondary), under a backdrop that has not loaded.
+    background: @linear-gradient(41deg, Web.bg 0%, Web.bg2 100%);
     clip: true;
 
     // ---------------------------------------------------------- the backdrop
+    // `.background .image`: cover, right centre, at 62%; `background-fade-in`
+    // brings it from 0 over 0.6s ease-out from the moment the record names
+    // it (measured on the page: the fade runs whether or not the picture
+    // has come, and one that comes after it is there at once). `.tint` over
+    // it: three gradients of --background-color-primary, the first on top.
     //
-    // One veil over the whole frame and nothing else. Measured off the
-    // reference: its backdrop comes out at #5a5a64 where the wall behind the
-    // actors is white, which is a flat blue-black at 57% over the picture. The
-    // version this replaced darkened a band in the middle of the screen to 4%
-    // and left the column the text sits in completely unveiled, because the
-    // rectangle carrying the gradient had no x of its own and Slint centres a
-    // child that does not give one.
+    // A state, not an animated binding: a binding Slint has not read before
+    // the change (an Image with no picture yet) jumps to its new value.
+    // And only once the page's first frame is on the panel (`entered`): a record
+    // already at hand -- the board fetches one under a poster the remote
+    // rests on, and the worker answers it again from its cache in 0 ms --
+    // names the backdrop before the page is ever drawn, and a state that is
+    // already "shown" when its element is made has nothing to animate from.
+    // stremio-web's `background-fade-in` runs on every mount.
     Rectangle {
         x: 0;
         y: 0;
         width: 100%;
         height: 100%;
-        clip: true;
+        opacity: 0;
+        states [
+            shown when backdrop-on && root.entered: {
+                opacity: 0.62;
+                in { animate opacity { duration: 600ms; easing: ease-out; } }
+            }
+        ]
 
-        if fade < 0.999: Image {
+        Image {
             x: 0;
             y: 0;
             width: 100%;
             height: 100%;
             source: art-a;
             image-fit: cover;
-            opacity: 1.0 - fade;
-            animate opacity { duration: Theme.crossfade; easing: Theme.ease; }
+            horizontal-alignment: right;
+            opacity: fade < 0.5 ? 1.0 : 0.0;
         }
-        if fade > 0.001: Image {
+        Image {
             x: 0;
             y: 0;
             width: 100%;
             height: 100%;
             source: art-b;
             image-fit: cover;
-            opacity: fade;
-            animate opacity { duration: Theme.crossfade; easing: Theme.ease; }
-        }
-
-        Rectangle {
-            x: 0;
-            y: 0;
-            width: 100%;
-            height: 100%;
-            background: #070a1a9d;
-        }
-        // Enough under the action row to keep it off a bright frame, and no
-        // more: the reference's own footer shading.
-        Rectangle {
-            x: 0;
-            y: parent.height * 0.72;
-            width: 100%;
-            height: parent.height * 0.28;
-            background: @linear-gradient(180deg, #05070e00 0%, #05070e8c 100%);
+            horizontal-alignment: right;
+            opacity: fade >= 0.5 ? 1.0 : 0.0;
         }
     }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(180deg, #0c0b118c 0%, #0c0b1100 18%);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(0deg, #0c0b11e6 0%, #0c0b1166 26%, #0c0b1100 46%);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(90deg, #0c0b11f0 0%, #0c0b11db 22%, #0c0b1199 40%, #0c0b1133 58%, #0c0b1100 70%);
+    }
 
-    // The way back. The reference puts a chevron here and nothing else — no
-    // brand, no clock — and this screen is the film's, not the box's.
+    // The way back (`.back-button-container`): 3.5rem at 1rem, padded
+    // 0.75rem, its 2rem icon at 60%: a 512 chevron stroked 48 wide.
     Path {
-        x: root.width * 0.018;
-        y: root.height * 0.03;
-        width: Metrics.vh * 0.024;
-        height: Metrics.vh * 0.024;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: "M15.5 3.2L6.7 12l8.8 8.8";
-        stroke: detail-back.lit ? Theme.focus : Theme.text;
-        stroke-width: 2.1px;
+        x: rem * 1.75;
+        y: rem * 1.75;
+        width: rem * 2;
+        height: rem * 2;
+        viewbox-width: 512;
+        viewbox-height: 512;
+        commands: "M328 112 184 255.999l144 144";
+        stroke: detail-back.lit ? Web.fg : Web.fg;
+        stroke-width: rem * 2 * 48 / 512;
+        opacity: detail-back.lit ? 1.0 : 0.6;
     }
     // The chevron is the way back for a pointer too: a click on it is Back.
     detail-back := PointerTarget {
-        x: root.width * 0.018 - Metrics.vh * 0.02;
-        y: root.height * 0.03 - Metrics.vh * 0.02;
-        width: Metrics.vh * 0.064;
-        height: Metrics.vh * 0.064;
+        x: rem;
+        y: rem;
+        width: rem * 3.5;
+        height: rem * 3.5;
         zone: "back";
         index: 0;
-        radius: self.width / 2;
+        radius: rem * 0.75;
     }
 
-    // ------------------------------------------------------------ the record
-    VerticalLayout {
-        x: record-x;
-        y: root.height * 0.076;
-        width: record-w;
-        spacing: Metrics.vh * 0.019;
-        alignment: start;
+    // ------------------------------------------------------------- the hero
+    // `.hero`: from 3.5rem in and 7rem down, 50rem wide, its foot 3.5rem off
+    // the bottom; the logo at the top, the rest stacked up from the actions.
+    property <length> hero-x: rem * 3.5;
+    property <length> hero-w: rem * 50;
+    // The stack from the facts down to the actions: the facts' 2rem row,
+    // 1.5rem and what it is about, 1.75rem and the links, and the spacer's
+    // 2.5rem at the least.
+    property <length> stack-h: rem * 2 + (summary != "" ? rem * 1.5 + desc-h : 0px)
+        + (links.length > 0 ? rem * 1.75 + links-h : 0px) + rem * 2.5;
+    property <float> logo-ratio: logo.width > 0 ? logo.width / logo.height : 2.58;
+    property <length> logo-box-h: min(rem * 9, rem * 30 / logo-ratio, rem * 15.3 / sqrt(logo-ratio));
+    // `.hero-body`: at least the column's height less its 3.5rem reserve,
+    // the logo's `margin-bottom: auto` taking what is left over; when it is
+    // taller -- a narrow viewport, the zoom -- it runs on from the logo with
+    // the facts 2.25rem under it, and the actions go down.
+    property <length> actions-y: max(root.height - rem * 7, rem * 7 + logo-box-h + rem * 2.25 + stack-h);
+    property <length> links-h: link-list.preferred-height;
+    property <length> links-y: actions-y - rem * 2.5 - links-h;
+    property <length> desc-h: summary == "" ? 0px : min(description.preferred-height, rem * 0.9375 * 1.85 * 3);
+    property <length> desc-y: (links.length > 0 ? links-y - rem * 1.75 : actions-y - rem * 2.5) - desc-h;
+    property <length> facts-y: (summary != "" ? desc-y - rem * 1.5 : links.length > 0 ? links-y - rem * 1.75 : actions-y - rem * 2.5) - rem * 2;
 
-        // The title's own logo when the catalogue has one, and its name set
-        // large when it does not. The reference leads with the logo and it is
-        // the single thing that makes a page look like the film rather than
-        // like a database row.
-        // The reference's facts are centred 25.2% down, 1.9% further under the
-        // logo than the gap between the blocks under them.
-        VerticalLayout {
-            padding-bottom: Metrics.vh * 0.019;
-            if logo.width > 0: Image {
-                source: logo;
-                image-fit: contain;
-                horizontal-alignment: left;
-                height: Metrics.vh * 0.118;
-            }
-            if logo.width == 0 && logo-pending: Rectangle {
-                height: Metrics.vh * 0.118;
-            }
-            if logo.width == 0 && !logo-pending: Text {
-                text: title;
-                color: Theme.text;
-                font-size: Metrics.vh * 0.052;
-                font-weight: 800;
-                letter-spacing: -0.03 * Metrics.vh * 0.052;
-                wrap: word-wrap;
-                overflow: elide;
-                max-height: Metrics.vh * 0.12;
-            }
+    Rectangle {
+        x: 0;
+        y: rise;
+        width: 100%;
+        height: 100%;
+
+        // `.logo`: the logo cut to its ink, `--logo-height: min(9rem, 30rem /
+        // ratio, 15.3rem / sqrt(ratio))`, drawn in 0.2s ease-out once it is
+        // there; the name instead where there is no logo (`.name`: 2.75rem,
+        // 600, -0.02em, 1.12 lines).
+        property <float> ratio: logo.width > 0 ? logo.width / logo.height : 2.58;
+        property <length> logo-h: min(rem * 9, rem * 30 / ratio, rem * 15.3 / sqrt(ratio));
+        Image {
+            x: hero-x;
+            y: rem * 7;
+            height: logo-h;
+            width: logo-h * parent.ratio;
+            source: logo;
+            image-fit: contain;
+            visible: record-loaded;
+            opacity: 0;
+            states [
+                revealed when logo.width > 0 && root.entered: {
+                    opacity: 1;
+                    in { animate opacity { duration: 200ms; easing: ease-out; } }
+                }
+            ]
+        }
+        if record-loaded && logo.width == 0 && !logo-pending: Text {
+            x: hero-x;
+            y: rem * 7;
+            width: hero-w;
+            text: title;
+            color: Web.fg;
+            font-family: "Plus Jakarta Sans Lh112";
+            font-size: rem * 2.75;
+            font-weight: 600;
+            letter-spacing: rem * 2.75 * -0.02;
+            wrap: word-wrap;
         }
 
-        // How long, when, and what it scored — in the reference's order, with
-        // the rating wearing IMDb's badge rather than their name.
-        // Spread as the reference spreads them -- 100 min, 2011, 7.8 -- with
-        // IMDb's badge beside the rating rather than spaced off like a fact.
-        if facts.length > 0: HorizontalLayout {
-            height: Metrics.vh * 0.04;
-            spacing: Metrics.vw * 0.024;
+        // `.facts`: 1rem at 600 on 1.5rem lines, 2.5rem apart, in a 2rem row;
+        // the rating 0.625rem before IMDb's 3.5rem mark (margin -1rem -0.3rem).
+        if record-loaded && facts.length > 0: HorizontalLayout {
+            x: hero-x;
+            y: facts-y;
+            height: rem * 2;
+            spacing: rem * 2.5;
             alignment: start;
 
             for fact[i] in facts: HorizontalLayout {
-                spacing: Metrics.vw * 0.011;
+                spacing: 0px;
                 Text {
                     text: fact;
-                    color: Theme.text;
-                    font-size: Metrics.vw * 0.01;
-                    font-weight: 500;
+                    color: Web.fg;
+                    font-family: "Plus Jakarta Sans Tnum";
+                    font-size: rem;
+                    font-weight: 600;
                     vertical-alignment: center;
                     wrap: no-wrap;
                 }
-                // The reference's badge: 1.87% of the width by 1.62% of the height.
                 if imdb && i == facts.length - 1: Rectangle {
-                    width: Metrics.vw * 0.0187;
-                    height: Metrics.vh * 0.0162;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: Metrics.vh * 0.003;
-                    background: #f5c518;
-
-                    badge := Text {
-                        x: (parent.width - self.width) / 2;
+                    width: rem * (0.625 - 0.3 + 3.5 - 0.3);
+                    ImdbMark {
+                        x: rem * (0.625 - 0.3);
                         y: (parent.height - self.height) / 2;
-                        text: "IMDb";
-                        color: #0a0c10;
-                        font-size: Metrics.vh * 0.0098;
-                        font-weight: 800;
+                        size: rem * 3.5;
                     }
                 }
             }
         }
 
-        if genres.length > 0: ChipSection {
-            label: "TÜRÜ";
-            items: genres;
-        }
-        if cast.length > 0: ChipSection {
-            label: "OYUNCULAR";
-            items: cast;
-        }
-        if directors.length > 0: ChipSection {
-            label: "YÖNETMENLER";
-            items: directors;
+        // `.description`: 0.9375rem, 64%, 1.85 lines, three at most, 37.5rem
+        // at the widest.
+        description := Text {
+            visible: record-loaded && summary != "";
+            x: hero-x;
+            y: desc-y;
+            width: min(rem * 37.5, hero-w);
+            height: desc-h;
+            text: summary;
+            color: Web.fg64;
+            font-family: "Plus Jakarta Sans Lh185";
+            font-size: rem * 0.9375;
+            wrap: word-wrap;
+            overflow: elide;
         }
 
-        // The heading sits on its paragraph, as the reference's does.
-        if summary != "": VerticalLayout {
-            spacing: Metrics.vh * 0.006;
-            SectionLabel {
-                text: "ÖZET";
-            }
-            Text {
-                text: summary;
-                color: Theme.text;
-                font-size: Metrics.vw * 0.0078;
-                font-weight: 400;
-                wrap: word-wrap;
-                overflow: elide;
-                max-height: Metrics.vh * 0.1;
-            }
-        }
-    }
+        // `.links`: a grid of a label column as wide as the widest label and
+        // the pills 1.25rem after it, groups 1.125rem apart; the pills
+        // 0.625rem apart and wrapped (laid out in Rust, `link_lines`).
+        link-list := VerticalLayout {
+            visible: record-loaded;
+            x: hero-x;
+            y: links-y;
+            width: hero-w;
+            spacing: 0px;
+            alignment: start;
 
-    // The actions, along the bottom of the record.
-    HorizontalLayout {
-        x: record-x;
-        y: root.height - self.height - Metrics.vh * 0.04;
-        width: record-w;
-        height: Metrics.vh * 0.056;
-        spacing: Metrics.vw * 0.011;
-        alignment: start;
+            for line[i] in links: Rectangle {
+                property <length> gap: i == 0 ? 0px : line.label != "" ? rem * 1.125 : rem * 0.625;
+                height: gap + rem * 2.125;
 
-        // "Fragman" in words, then the library and watched marks together in
-        // one pill, as the reference groups them.
-        if actions.length > 0: Action {
-            label: actions[0];
-            mark: marks[0];
-            cut: cuts[0];
-            enabled: enabled[0];
-            // One focus on the panel: not while the remote is in the column.
-            focused: !on-sources && !on-episodes && focus-col == 0;
-            pointer-zone: "detail-actions";
-            pointer-index: 0;
-        }
-        if actions.length > 1: Rectangle {
-            width: self.height * (actions.length - 1);
-            border-radius: self.height / 2;
-            background: #ffffff14;
-            border-width: 1px;
-            border-color: #ffffff33;
-
-            HorizontalLayout {
-                for label[i] in actions: GroupStop {
-                    visible: label == "";
-                    width: label == "" ? self.height : 0px;
-                    mark: marks[i];
-                    cut: cuts[i];
-                    enabled: enabled[i];
-                    focused: !on-sources && !on-episodes && i == focus-col;
-                    pointer-zone: label == "" ? "detail-actions" : "";
-                    pointer-index: i;
+                if line.label != "": Text {
+                    x: 0;
+                    y: gap + (rem * (2.125 * line.span + 0.625 * (line.span - 1)) - rem * 1.125) / 2;
+                    width: rem * links-label;
+                    height: rem * 1.125;
+                    text: line.label;
+                    color: Web.fg46;
+                    font-family: Web.face;
+                    font-size: rem * 0.8125;
+                    font-weight: 700;
+                    letter-spacing: rem * 0.8125 * 0.04;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                HorizontalLayout {
+                    x: rem * (links-label + 1.25);
+                    y: gap;
+                    height: rem * 2.125;
+                    spacing: rem * 0.625;
+                    alignment: start;
+                    for pill in line.pills: Pill { text: pill; rem: root.rem; }
                 }
             }
         }
-    }
 
-    // ----------------------------------------------------------- the sources
-    // The reference's column: to the edge and the bottom, rounded only where
-    // it meets the picture, the backdrop darkened under it rather than a card
-    // laid over it.
-    Rectangle {
-        x: column-x;
-        y: root.height * 0.077;
-        width: column-w;
-        height: root.height - self.y;
-        border-top-left-radius: root.width * 0.009;
-        background: #00000073;
-        clip: true;
+        // `.actions`: 3.5rem high, 0.875rem apart -- the trailer, then the
+        // library and watched stops in one group.
+        HorizontalLayout {
+            visible: record-loaded;
+            x: hero-x;
+            y: actions-y;
+            height: rem * 3.5;
+            spacing: rem * 0.875;
+            alignment: start;
 
-        // The reference's first line over the streams: the way back and the
-        // episode's "S1E3 Title" where there is an episode, then the addon
-        // dropdown in the rest of the line.
-        property <length> rem: Metrics.vw / 128;
-        property <length> head-h: rem * 3;
-        property <length> title-w: episode-heading == "" ? 0px : (self.width - panel-pad * 2) * 0.5;
-
-        if !show-episodes && episode-heading != "": HorizontalLayout {
-            x: panel-pad;
-            y: panel-pad;
-            width: title-w;
-            height: head-h;
-            spacing: rem * 0.75;
-
-            VerticalLayout {
-                alignment: center;
-                Path {
-                    width: rem * 1.5;
-                    height: rem * 1.5;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: "M15 5L8 12l7 7";
-                    stroke: Theme.text;
-                    stroke-width: 2px;
-                }
+            if actions.length > 0: Action {
+                label: actions[0];
+                mark: marks[0];
+                enabled: enabled[0];
+                rem: root.rem;
+                // One focus on the panel: not while the remote is in the column.
+                focused: !on-sources && !on-episodes && focus-col == 0;
+                pointer-zone: "detail-actions";
+                pointer-index: 0;
             }
-            Text {
-                horizontal-stretch: 1;
-                text: episode-heading;
-                color: Theme.text;
-                font-size: rem;
-                vertical-alignment: center;
-                overflow: elide;
-                wrap: no-wrap;
-            }
-        }
-
-        Rectangle {
-            x: 0;
-            y: 0;
-            width: 100%;
-            height: 100%;
-            visible: !show-episodes;
-
-            // The addon dropdown. Walked with Left and Right, the way the
-            // reference's dropdown is opened and picked through.
-            select := Rectangle {
-                x: panel-pad + title-w + (title-w > 0 ? rem * 0.5 : 0px);
-                y: panel-pad;
-                width: parent.width - self.x - panel-pad;
-                height: head-h;
-                border-radius: self.height * 0.28;
-                background: (on-sources && on-filter) ? Theme.focus-fill : #ffffff0d;
-
-                animate background { duration: Theme.focus-in; easing: Theme.ease; }
-
-                PointerTarget {
-                    zone: "detail-filter";
-                    index: 0;
-                }
+            if actions.length > 1: Rectangle {
+                width: rem * 3.5 * (actions.length - 1);
+                border-radius: self.height / 2;
+                background: Web.surface;
 
                 HorizontalLayout {
-                    padding-left: rem;
-                    padding-right: rem;
-                    spacing: rem * 0.5;
-
-                    Text {
-                        text: providers[provider];
-                        color: (on-sources && on-filter) ? #0a0c10 : Theme.text;
-                        font-size: rem;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        wrap: no-wrap;
-                        horizontal-stretch: 1;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Path {
-                            width: rem * 0.7;
-                            height: rem * 0.42;
-                            viewbox-width: 10;
-                            viewbox-height: 6;
-                            commands: providers.length <= 1 ? "" : "M0 0L10 0L5 6z";
-                            fill: (on-sources && on-filter) ? #0a0c10 : Theme.text;
-                        }
-                    }
-                }
-            }
-
-            if sources-note != "": Text {
-                x: panel-pad;
-                y: panel-pad + head-h + rem * 0.6;
-                text: sources-note;
-                color: #ffffff8c;
-                font-size: Metrics.vh * 0.0135;
-                font-weight: 500;
-            }
-
-            list := Rectangle {
-                // Three lines of the addon's name at 1.1rem and the padding: the
-                // reference's row at its tallest, so no row is cut short.
-                property <length> row-h: rem * 5.2;
-                x: panel-pad;
-                y: panel-pad + head-h + (sources-note == "" ? rem : rem * 2.6);
-                width: parent.width - panel-pad * 2;
-                height: parent.height - self.y;
-                clip: true;
-                background: transparent;
-
-                // The focused row is kept on the panel and the list slides
-                // under it, which is what makes forty releases usable with
-                // five keys. A pointer's hand and wheel slide it on their own.
-                sources-pan := PanState {
-                    surface: "detail-sources";
-                    remote: clamp(source-focus * (list.row-h + rem * 0.5) - list.height * 0.4, 0px, self.limit);
-                    limit: max(0px, sources.length * (list.row-h + rem * 0.5) - list.height);
-                    remote-duration: Theme.glide;
-                }
-                PointerPanArea { surface: "detail-sources"; }
-
-                VerticalLayout {
-                    x: 0;
-                    y: -sources-pan.value;
-                    width: 100%;
-                    height: max(1px, sources.length * (list.row-h + rem * 0.5));
-                    spacing: rem * 0.5;
-                    alignment: start;
-
-                    animate y { duration: sources-pan.duration; easing: Theme.ease; }
-
-                    for source[i] in sources: SourceLine {
-                        entry: source;
-                        height: list.row-h;
-                        focused: on-sources && !on-filter && !filter-open && i == source-focus;
-                        pointer-zone: "detail-sources";
+                    for label[i] in actions: GroupStop {
+                        visible: label == "";
+                        width: label == "" ? rem * 3.5 : 0px;
+                        mark: marks[i];
+                        enabled: enabled[i];
+                        rem: root.rem;
+                        focused: !on-sources && !on-episodes && i == focus-col;
+                        pointer-zone: label == "" ? "detail-actions" : "";
                         pointer-index: i;
                     }
                 }
             }
+        }
 
-            // While the list is down nothing else is pointed at; a click off
-            // it is Back, which closes it.
-            if filter-open: PointerShield {
-                x: -parent.absolute-position.x;
-                y: -parent.absolute-position.y;
+        // The record still to come (`Placeholder`, variant "hero", read off
+        // the page at this size): a 22rem logo bone at the top; from the
+        // foot up, the actions (8.5rem, 7rem, 3.5rem, 3.5rem high, 0.875rem
+        // apart), 2.5rem, three rows of 2, 3 and 1 pills (6rem by 2.125rem,
+        // a 3.5rem label 0.625rem before them, rows 1.125rem apart), 2.15rem,
+        // two lines and a 60% one (0.9375rem high, 0.8rem apart, 37.5rem),
+        // 1.9rem, and three facts (4.25rem by 1.125rem, 2.5rem apart, in a
+        // 1.5rem row).
+        if !record-loaded: Rectangle {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            property <length> act-y: root.height - rem * 7;
+            property <length> links-top: act-y - rem * 2.5 - rem * (2.125 * 3 + 1.125 * 2);
+            property <length> lines-top: links-top - rem * 2.15 - rem * (0.9375 * 3 + 0.8 * 2);
+            property <length> facts-top: lines-top - rem * 1.9 - rem * 1.5;
+
+            Bone { x: hero-x; y: rem * 7; width: rem * 22; height: rem * 10.75; rem: root.rem; }
+            for i in 3: Bone { x: hero-x + i * rem * (4.25 + 2.5); y: facts-top + rem * (1.5 - 1.125) / 2; width: rem * 4.25; height: rem * 1.125; rem: root.rem; }
+            for i in 3: Bone { x: hero-x; y: lines-top + i * rem * (0.9375 + 0.8); width: min(rem * 37.5, hero-w) * (i == 2 ? 0.6 : 1); height: rem * 0.9375; rem: root.rem; }
+            for row[r] in [2, 3, 1]: Rectangle {
+                x: hero-x;
+                y: links-top + r * rem * (2.125 + 1.125);
+                width: hero-w;
+                height: rem * 2.125;
+                Bone { x: 0; y: (parent.height - self.height) / 2; width: rem * 3.5; height: rem * 0.8125; rem: root.rem; }
+                for i in row: Bone { x: rem * (3.5 + 0.625 + 0.625) + i * rem * (6 + 0.625); y: 0; width: rem * 6; height: rem * 2.125; rem: root.rem; round: true; }
+            }
+            Bone { x: hero-x; y: act-y; width: rem * 8.5; height: rem * 3.5; rem: root.rem; round: true; }
+            Bone { x: hero-x + rem * (8.5 + 0.875); y: act-y; width: rem * 7; height: rem * 3.5; rem: root.rem; round: true; }
+            Bone { x: hero-x + rem * (8.5 + 0.875 + 7 + 0.875); y: act-y; width: rem * 3.5; height: rem * 3.5; rem: root.rem; round: true; }
+        }
+
+        // ------------------------------------------------------- the streams
+        // `.panel`: 27.5rem wide, 2rem off the right and the bottom, 1rem
+        // under the 5.5rem bar, 1.5rem round, --overlay-background-color.
+        // (Its backdrop-filter blur(8px) saturate(1.2) has no Slint
+        // counterpart.)
+        Rectangle {
+            x: root.width - rem * (2 + 27.5);
+            y: rem * 6.5;
+            width: rem * 27.5;
+            height: root.height - self.y - rem * 2;
+            border-radius: rem * 1.5;
+            clip: true;
+
+            // What is behind the panel, through `backdrop-filter: blur(8px)
+            // saturate(1.2)`: the page's ground, the backdrop and its tint as
+            // they are drawn behind it, the backdrop blurred, all saturated
+            // (#0c0b11 and #1a173e saturate to #0c0b12 and #1a1645); then
+            // --overlay-background-color over it. Held still while the
+            // content rises.
+            Rectangle {
+                x: -parent.x;
+                y: -parent.y - rise;
                 width: root.width;
                 height: root.height;
-            }
-            if filter-open: Rectangle {
-                x: select.x;
-                y: panel-pad + head-h + rem * 0.3;
-                width: select.width;
-                height: providers.length * Metrics.vh * 0.052 + Metrics.vh * 0.012;
-                border-radius: Metrics.vh * 0.008;
-                background: #141a29;
-                border-width: 1px;
-                border-color: #ffffff1f;
+                background: @linear-gradient(41deg, #0c0b12 0%, #1a1645 100%);
 
-                PointerSwallow { }
-
-                VerticalLayout {
+                Image {
                     x: 0;
-                    y: Metrics.vh * 0.006;
+                    y: 0;
                     width: 100%;
-                    spacing: 0px;
-                    alignment: start;
+                    height: 100%;
+                    source: art-frosted;
+                    image-fit: cover;
+                    horizontal-alignment: right;
+                    opacity: 0;
+                    states [
+                        shown when backdrop-on && root.entered: {
+                            opacity: 0.62;
+                            in { animate opacity { duration: 600ms; easing: ease-out; } }
+                        }
+                    ]
+                }
+                Rectangle { background: @linear-gradient(180deg, #0c0b128c 0%, #0c0b1200 18%); }
+                Rectangle { background: @linear-gradient(0deg, #0c0b12e6 0%, #0c0b1266 26%, #0c0b1200 46%); }
+                Rectangle { background: @linear-gradient(90deg, #0c0b12f0 0%, #0c0b12db 22%, #0c0b1299 40%, #0c0b1233 58%, #0c0b1200 70%); }
+            }
+            Rectangle {
+                background: Web.overlay;
+            }
 
-                    for name[i] in providers: Rectangle {
-                        height: Metrics.vh * 0.052;
-                        background: i == filter-focus ? #ffffff1f : transparent;
+            property <length> rem: root.rem;
+            property <length> panel-pad: rem * 1.25;
+            // `.title-row` over an episode's streams: the way back (2.25rem
+            // round, 1rem icon) and the episode, 1rem at 600, 1.125rem above
+            // the dropdown.
+            property <length> title-h: episode-heading == "" ? 0px : rem * (2.25 + 1.125);
+            property <length> select-y: panel-pad + title-h;
 
-                        HorizontalLayout {
-                            x: 0;
-                            y: 0;
-                            width: 100%;
-                            height: 100%;
-                            padding-left: Metrics.vh * 0.016;
-                            padding-right: Metrics.vh * 0.016;
+            if !show-episodes && episode-heading != "": HorizontalLayout {
+                x: panel-pad - rem * 0.375;
+                y: panel-pad;
+                width: parent.width - panel-pad * 2 + rem * 0.375;
+                height: rem * 2.25;
+                spacing: rem * 0.5;
+
+                Rectangle {
+                    width: rem * 2.25;
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: rem;
+                        height: rem;
+                        viewbox-width: 512;
+                        viewbox-height: 512;
+                        commands: "M328 112 184 255.999l144 144";
+                        stroke: Web.fg;
+                        stroke-width: rem * 48 / 512;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: episode-heading;
+                    color: Web.fg;
+                    font-family: Web.face;
+                    font-size: rem;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    wrap: no-wrap;
+                }
+            }
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+                visible: !show-episodes;
+
+                // The addon dropdown (`.multiselect-menu`): 3rem high, round,
+                // the surface; its words 1rem at 600 1.125rem in, the caret
+                // 1rem at 60%, turned up while the list is down. Drawn only
+                // over more than one addon's streams ("Tümü" and two).
+                property <bool> select-shown: providers.length > 2;
+                select := Rectangle {
+                    visible: select-shown;
+                    x: panel-pad;
+                    y: select-y;
+                    width: parent.width - panel-pad * 2;
+                    height: select-shown ? rem * 3 : 0px;
+                    border-radius: self.height / 2;
+                    // The remote's, until the list is down: then it is on an
+                    // option.
+                    background: (on-sources && on-filter && !filter-open) ? Web.fg10 : Web.surface;
+                    border-width: (on-sources && on-filter && !filter-open) ? Web.outline : 0px;
+                    border-color: Web.fg;
+
+                    animate background { duration: 150ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+
+                    PointerTarget {
+                        zone: "detail-filter";
+                        index: 0;
+                    }
+
+                    Text {
+                        x: rem * 1.125;
+                        y: 0;
+                        width: parent.width - rem * 3.25;
+                        height: parent.height;
+                        text: providers[provider];
+                        color: Web.fg;
+                        font-family: Web.face;
+                        font-size: rem;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        wrap: no-wrap;
+                    }
+                    Path {
+                        x: parent.width - rem * 1.125 - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: rem;
+                        height: rem;
+                        viewbox-width: 512;
+                        viewbox-height: 512;
+                        fill: Web.fg;
+                        opacity: 0.6;
+                        commands: filter-open ? "M91.70 298.20 237.10 128.60C239.20 126.06 241.80 124.01 244.70 122.57C247.60 121.08 250.80 120.19 254.20 119.94C257.40 119.69 260.70 120.09 263.80 121.11C266.90 122.14 269.80 123.77 272.30 125.90C273.20 126.70 274.10 127.60 274.90 128.60L420.30 298.20C423.40 301.85 425.20 306.28 425.90 311.00C426.60 315.72 425.90 320.54 424.00 324.87C422.00 329.21 418.80 332.89 414.80 335.47C410.80 338.04 406.10 339.41 401.20 339.40H110.60C107.30 339.41 104.00 338.77 101.00 337.53C96.30 335.67 92.40 332.47 89.80 328.35C87.10 324.24 85.60 319.43 85.60 314.50C85.70 308.51 87.90 302.75 91.70 298.20" : "m91.7 213.799 145.4 169.6c2.1 2.536 4.7 4.592 7.6 6.031 2.9 1.487 6.1 2.381 9.5 2.633 3.2.251 6.5-.148 9.6-1.171 3.1-1.035 6-2.663 8.5-4.793.9-.797 1.8-1.703 2.6-2.7l145.4-169.6c3.1-3.647 4.9-8.083 5.6-12.8.7-4.719 0-9.539-1.9-13.869-2-4.344-5.2-8.023-9.2-10.599s-8.7-3.942-13.6-3.932H110.6c-3.3-.01-6.6.626-9.6 1.873-4.7 1.86-8.6 5.058-11.2 9.175-2.7 4.109-4.2 8.924-4.2 13.852.1 5.99 2.3 11.756 6.1 16.3";
+                    }
+                }
+
+                // `.loading-line`: 2px, 0.75rem under the dropdown and 0.25rem
+                // in from its ends, 6% of the foreground; while an addon is to
+                // answer, a 30% accent bar runs across it every 1.4s.
+                Rectangle {
+                    x: select.x + rem * 0.25;
+                    y: select-y + select.height + rem * 0.75;
+                    width: select.width - rem * 0.5;
+                    height: 2px;
+                    border-radius: 2px;
+                    background: Web.fg6;
+                    clip: true;
+                    opacity: sources-pending ? 1.0 : 0.0;
+                    animate opacity { duration: 300ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+
+                    if sources-pending: Rectangle {
+                        property <float> sweep: 0;
+                        init => { sweep = 1; }
+                        animate sweep { duration: 1400ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); iteration-count: -1; }
+                        x: parent.width * (-0.3 + 1.3 * sweep);
+                        y: 0;
+                        width: parent.width * 0.3;
+                        height: parent.height;
+                        border-radius: 2px;
+                        background: Web.accent;
+                    }
+                }
+
+                // `.body`: under the header (1.25rem, the dropdown and the
+                // line), padded 0.5rem 0.625rem 2rem.
+                property <length> body-y: select-y + select.height + rem * 0.75 + 2px;
+
+                // Nothing came (`.message`): padded 2rem 1.5rem, centred, its
+                // words 1rem at 500 on 1.5 lines, 64%, 24rem at the widest,
+                // rising 0.25rem into view over 0.35s. (stremio-web draws its
+                // mascot over the words; not drawn here.)
+                if sources-note != "": Text {
+                    property <float> shown: 0;
+                    init => { shown = 1; }
+                    animate shown { duration: 350ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+                    opacity: shown;
+                    x: (parent.width - self.width) / 2;
+                    y: body-y + rem * (0.5 + 2) + rem * 0.25 * (1 - shown);
+                    width: min(rem * 24, parent.width - rem * (0.625 * 2 + 1.5 * 2));
+                    text: sources-note;
+                    color: Web.fg64;
+                    font-family: Web.face;
+                    font-size: rem;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                // Addons still to answer and nothing yet (`Placeholder`,
+                // variant "streams"): a 5.5rem bar for the group's name, then
+                // six rows -- two bars, 60% and 40% of the words' width, and
+                // the play disc -- in --color-placeholder-background, a
+                // shimmer crossing each every 1.6s.
+                if sources.length == 0 && sources-pending && sources-note == "": skeleton := Rectangle {
+                    x: rem * 0.625;
+                    y: body-y + rem * (0.5 + 0.25);
+                    width: parent.width - rem * 0.625 * 2 - 10px;
+                    height: parent.height - self.y;
+                    clip: true;
+                    property <length> lines-w: self.width - rem * (1.125 + 0.875 + 1.125 + 2.625);
+
+                    Bone { x: rem * 1.125; y: rem * 0.875; width: rem * 5.5; height: rem * 0.75; rem: root.rem; }
+                    for i in 6: Rectangle {
+                        x: 0;
+                        y: rem * (0.875 + 0.75 + 0.5 + 0.25) + i * rem * (4.625 + 0.25);
+                        width: parent.width;
+                        height: rem * 4.625;
+                        Bone { x: rem * 1.125; y: rem; width: skeleton.lines-w * 0.6; height: rem * 0.9375; rem: root.rem; }
+                        Bone { x: rem * 1.125; y: rem * (1 + 0.9375 + 0.625); width: skeleton.lines-w * 0.4; height: rem * 0.8125; rem: root.rem; }
+                        Bone { x: parent.width - rem * (0.875 + 2.625); y: rem; width: rem * 2.625; height: rem * 2.625; rem: root.rem; round: true; }
+                    }
+                }
+
+                list := Rectangle {
+                    x: rem * 0.625;
+                    y: body-y;
+                    width: parent.width - rem * 0.625 * 2;
+                    height: parent.height - self.y;
+                    clip: true;
+
+                    // The row the remote is on, kept 40% down the panel as the
+                    // list slides under it. Rows are as tall as their words, so
+                    // where the focused one is comes from the row itself.
+                    property <length> lit-y;
+                    property <length> lit-h;
+                    property <length> content-h: rows.preferred-height + rem * (0.5 + 2);
+
+                    sources-pan := PanState {
+                        surface: "detail-sources";
+                        remote: clamp(lit-y + rem * 0.5 - list.height * 0.4, 0px, self.limit);
+                        limit: max(0px, list.content-h - list.height);
+                        item: rem * 6;
+                        remote-duration: Theme.glide;
+                    }
+                    PointerPanArea { surface: "detail-sources"; }
+
+                    rows := VerticalLayout {
+                        x: 0;
+                        y: rem * 0.5 - sources-pan.value;
+                        // `.groups` is 10px narrower than the body: the
+                        // scrollbar's place.
+                        width: parent.width - 10px;
+                        spacing: rem * 0.25;
+                        alignment: start;
+
+                        animate y { duration: sources-pan.duration; easing: Theme.ease; }
+
+                        for source[i] in sources: line := SourceLine {
+                            property <bool> here: on-sources && !on-filter && !filter-open && i == source-focus;
+                            function lift() {
+                                if here {
+                                    list.lit-y = line.y + line.box-y;
+                                    list.lit-h = line.box-h;
+                                }
+                            }
+                            init => { lift(); }
+                            changed here => { lift(); }
+                            changed y => { lift(); }
+                            changed box-h => { lift(); }
+                            entry: source;
+                            first: i == 0;
+                            rem: root.rem;
+                            focused: here;
+                            pointer-zone: "detail-sources";
+                            pointer-index: i;
+                        }
+                    }
+
+                }
+
+                // `::-webkit-scrollbar-thumb`: 6px of the surface, round, 2px
+                // off the panel's edge (measured on the page).
+                if list.content-h > list.height: Rectangle {
+                    x: parent.width - 8px;
+                    y: list.y + list.height * sources-pan.value / list.content-h;
+                    width: 6px;
+                    height: list.height * list.height / list.content-h;
+                    border-radius: 3px;
+                    background: Web.surface;
+                }
+
+                // While the list is down nothing else is pointed at; a click
+                // off it is Back, which closes it.
+                if filter-open: PointerShield {
+                    x: -parent.absolute-position.x;
+                    y: -parent.absolute-position.y;
+                    width: root.width;
+                    height: root.height;
+                }
+                // The list (`.dropdown` of `.multiselect-menu`): just under the
+                // dropdown, as wide, --modal-background-color, 0.75rem round,
+                // --outer-glow; options 3rem high, padded 1rem, 1rem at 400;
+                // the one shown marked with a 0.5rem --action-background-color
+                // dot; the remote's option on the surface, outlined.
+                if filter-open: Rectangle {
+                    x: select.x;
+                    y: select.y + select.height + rem * 0.25;
+                    width: select.width;
+                    height: providers.length * rem * 3;
+                    border-radius: rem * 0.75;
+                    background: #0f0d20;
+                    drop-shadow-blur: 15px;
+                    drop-shadow-color: #7b5bf55e;
+                    clip: true;
+
+                    PointerSwallow { }
+
+                    VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: 100%;
+                        spacing: 0px;
+                        alignment: start;
+
+                        for name[i] in providers: Rectangle {
+                            height: rem * 3;
+                            background: i == filter-focus ? Web.surface : transparent;
+                            border-width: i == filter-focus ? Web.outline : 0px;
+                            border-color: Web.fg;
 
                             Text {
+                                x: rem;
+                                y: 0;
+                                width: parent.width - rem * 2.5;
+                                height: parent.height;
                                 text: name;
-                                color: Theme.text;
-                                font-size: Metrics.vh * 0.018;
-                                font-weight: 500;
+                                color: Web.fg;
+                                font-family: Web.face;
+                                font-size: rem;
                                 vertical-alignment: center;
                                 overflow: elide;
                                 wrap: no-wrap;
-                                horizontal-stretch: 1;
                             }
                             // Which one the column is showing.
-                            Rectangle {
-                                width: Metrics.vh * 0.01;
-                                height: 100%;
-
-                                if i == provider: Rectangle {
-                                    x: 0;
-                                    y: (parent.height - self.height) / 2;
-                                    width: Metrics.vh * 0.01;
-                                    height: Metrics.vh * 0.01;
-                                    border-radius: self.height / 2;
-                                    background: #6fd97f;
-                                }
+                            if i == provider: Rectangle {
+                                x: parent.width - rem - self.width;
+                                y: (parent.height - self.height) / 2;
+                                width: rem * 0.5;
+                                height: rem * 0.5;
+                                border-radius: self.height / 2;
+                                background: Web.action;
                             }
-                        }
-                        PointerTarget {
-                            zone: "detail-providers";
-                            index: i;
+                            PointerTarget {
+                                zone: "detail-providers";
+                                index: i;
+                            }
                         }
                     }
                 }
             }
-        }
 
         // ------------------------------------------------------ the episodes
         if show-episodes: Rectangle {
@@ -992,7 +1612,7 @@ export component Detail inherits Rectangle {
             // caret, "Sonraki ›". Left and Right walk the seasons from the
             // season, which is where the remote stands.
             bar := Rectangle {
-                property <length> rem: Metrics.vw / 128;
+                property <length> rem: Metrics.rem;
                 property <bool> focused: on-episodes && on-seasons;
                 x: panel-pad;
                 y: panel-pad;
@@ -1110,21 +1730,21 @@ export component Detail inherits Rectangle {
             }
 
             episode-list := Rectangle {
-                property <length> row-h: Metrics.vw / 128 * 6;
-                property <length> gap: Metrics.vw / 128 * 0.5;
+                property <length> row-h: Metrics.rem * 6;
+                property <length> gap: Metrics.rem * 0.5;
                 x: panel-pad;
-                y: panel-pad + Metrics.vw / 128 * 3.75;
+                y: panel-pad + Metrics.rem * 3.75;
                 width: parent.width - panel-pad * 2;
                 height: parent.height - self.y;
                 clip: true;
 
                 if episodes.length == 0: Text {
                     x: 0;
-                    y: Metrics.vh * 0.01;
+                    y: Metrics.rem * 0.72;
                     width: parent.width;
                     text: sources-note != "" ? sources-note : "Bölümler yükleniyor…";
                     color: #ffffff8c;
-                    font-size: Metrics.vh * 0.0145;
+                    font-size: Metrics.rem * 1.044;
                     wrap: word-wrap;
                 }
 
@@ -1157,6 +1777,7 @@ export component Detail inherits Rectangle {
                     }
                 }
             }
+        }
         }
     }
 }

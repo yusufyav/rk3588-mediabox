@@ -59,6 +59,9 @@ tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt-
 # webpki-roots rather than the system store: the appliance need not carry one.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Shapes text with the faces the detail page draws in (ui/fonts), as
+# HarfBuzz does in stremio-web: where a row of pills wraps is measured.
+rustybuzz = "0.20"
 sha2 = "0.10"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }

@@ -221,8 +221,10 @@ fn previous_accounts_inflight_collection_must_not_replace_the_new_collection() {
     finish.send(()).unwrap();
     assert_eq!(old_query.join().unwrap()[0].id, "previous");
     let plan = adapter.home_catalogs(&[]).unwrap();
+    // `addonId` names the installation (`id#mark`): its manifest id first.
     assert_eq!(
-        plan[0]["addonId"], "current",
+        addon_base(&plan[0]["addonId"]),
+        "current",
         "a completed old collection contaminated the current plan"
     );
 }
@@ -889,9 +891,9 @@ fn previous_account_plan_must_not_survive_the_worker_http_route() {
     finish.send(()).unwrap();
     let old_response = old_query.join().unwrap();
     let plan = adapter.home_catalogs(&[]).unwrap();
-    assert_eq!(plan[0]["addonId"], "current");
+    assert_eq!(addon_base(&plan[0]["addonId"]), "current");
     assert_ne!(
-        old_response.json()["catalogs"][0]["addonId"],
+        addon_base(&old_response.json()["catalogs"][0]["addonId"]),
         "previous",
         "the delayed worker HTTP reply delivered the prior account's catalogue"
     );
@@ -1133,4 +1135,10 @@ fn nothing_of_the_account_is_cached_while_it_changes() {
     adapter.meta("movie", "tt1").unwrap();
     assert_eq!(counted.catalog.load(Ordering::SeqCst), catalogs + 1);
     assert_eq!(counted.meta.load(Ordering::SeqCst), metas + 1);
+}
+
+/// A row's `addonId` (`id#mark`, the installation) without its mark.
+fn addon_base(addon_id: &serde_json::Value) -> &str {
+    let text = addon_id.as_str().unwrap_or_default();
+    text.split_once('#').map_or(text, |(id, _)| id)
 }

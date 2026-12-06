@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod audio;
+pub mod content;
 pub mod cooling;
 pub mod ethernet;
 pub mod output;
@@ -21,6 +22,7 @@ pub mod power;
 pub mod search;
 pub mod settings;
 pub mod shelves;
+pub mod spot_picker;
 pub mod wireless;
 
 /// The clock a timed question counts by -- a trial's countdown and the

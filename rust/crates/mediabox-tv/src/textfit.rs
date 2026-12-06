@@ -85,3 +85,32 @@ mod tests {
         assert_eq!(lines[1], vec!["Maisy Stella".to_string()]);
     }
 }
+
+/// The faces stremio-web's detail page sets its pills and their labels in,
+/// as the interface draws them (ui/fonts: Plus Jakarta Sans at the weight
+/// stremio-web's CSS asks for, Turkish `i` as Chromium shapes it there).
+#[derive(Clone, Copy)]
+pub enum Face {
+    Medium,
+    Bold,
+}
+
+fn face_bytes(face: Face) -> &'static [u8] {
+    match face {
+        Face::Medium => include_bytes!("../ui/fonts/PlusJakartaSans-Medium.ttf"),
+        Face::Bold => include_bytes!("../ui/fonts/PlusJakartaSans-Bold.ttf"),
+    }
+}
+
+/// How wide `text` is in `face`, in ems: shaped, kerning included, as
+/// HarfBuzz shapes it for Chromium.
+pub fn shaped_em(text: &str, face: Face) -> f32 {
+    let Some(font) = rustybuzz::Face::from_slice(face_bytes(face), 0) else {
+        return em_width(text);
+    };
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    let shaped = rustybuzz::shape(&font, &[], buffer);
+    let advance: i32 = shaped.glyph_positions().iter().map(|p| p.x_advance).sum();
+    advance as f32 / font.units_per_em() as f32
+}

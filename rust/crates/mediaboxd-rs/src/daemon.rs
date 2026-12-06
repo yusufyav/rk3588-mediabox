@@ -527,6 +527,19 @@ impl AppState {
             Request::MediaAccount { action, change } => {
                 media_result(self.media.account(action.path(), change).await)
             }
+            Request::MediaContent => media_result(self.media.content().await),
+            Request::MediaContentChange { change } => {
+                media_result(self.media.content_change(change).await)
+            }
+            Request::MediaPresetCreate { change } => {
+                media_result(self.media.preset_create(change).await)
+            }
+            Request::MediaPresetSelect { id, uid } => {
+                media_result(self.media.preset_select(&id, uid.as_deref()).await)
+            }
+            Request::MediaPresetDelete { id, uid } => {
+                media_result(self.media.preset_delete(&id, uid.as_deref()).await)
+            }
             Request::MediaPolicy { url } => {
                 media_result(self.media.policy(&url, &self.here_audio()).await)
             }
@@ -973,6 +986,8 @@ impl AppState {
             return Response::failure("INVALID_REQUEST", "url veya stream alanı gerekli");
         }
         let starting = self.playback.begin_start();
+        // The source column's mark of the stream, kept once it plays.
+        let played = stream.as_ref().and_then(|stream| stream.get("playedKey")).cloned();
         // Whatever was playing is over, here or on Kodi.
         self.stop_here(crate::playback::Intent::Replace).await;
         self.stop_film_sessions().await;
@@ -1034,6 +1049,7 @@ impl AppState {
 
         let local = self.media.session_url(&session_id);
         let subtitle_watch = watch.clone();
+        let watch_kept = watch.clone();
         let playing = Playing {
             content: crate::player::Playback::Film { session_id: session_id.clone(), source: source.clone(), origin },
             title: title.filter(|title| !title.trim().is_empty()),
@@ -1061,6 +1077,12 @@ impl AppState {
             duration: duration_seconds,
             position: start_seconds,
         });
+        // It plays: the one last used of the title's video, in the order the
+        // supervisor numbered it (`film`).
+        if let (Some(played), Some(watch)) = (played, watch_kept.as_ref()) {
+            let account = session.get("account").cloned().unwrap_or(Value::Null);
+            tell_played(&self.media, watch.clone(), played, account, film);
+        }
         tokio::spawn(crate::playback::follow_mpv(
             Arc::clone(&self.playback),
             Arc::clone(&self.player),
@@ -1534,6 +1556,7 @@ impl AppState {
         }
         let _starting = self.playback.begin_start();
         self.stop_film_sessions().await;
+        let played = stream.as_ref().and_then(|stream| stream.get("playedKey")).cloned();
 
         // Resolving the stream and handing Kodi the display are independent
         // until the moment Kodi is asked to play, so they are done at the same
@@ -1620,7 +1643,14 @@ impl AppState {
         }
         match self.kodi.open(&playback_url, start_seconds).await {
             Ok(_) => {
-                self.follow_kodi(watch, kept, None, start_seconds);
+                let told = watch.clone();
+                let film = self.follow_kodi(watch, kept, None, start_seconds);
+                // Kodi has it: the one last used of the title's video, in the
+                // order the supervisor numbered it (`film`).
+                if let (Some(played), Some(watch)) = (played, told) {
+                    let account = session.get("account").cloned().unwrap_or(Value::Null);
+                    tell_played(&self.media, watch, played, account, film);
+                }
                 Response::success(json!({
                     "session": session,
                     "surface": surface,
@@ -1634,6 +1664,64 @@ impl AppState {
             }
         }
     }
+}
+
+/// Where the control plane counts its runs (`this_run`).
+const RUNS_FILE: &str = "/var/lib/mediabox/runs";
+
+/// This run of the control plane, as the media core orders plays by it: a
+/// number above every run's before it, counted on disk (and never below the
+/// clock's seconds), and a play of a later run is a later play
+/// (`tell_played`). Nothing when the count could not be kept: a number not
+/// on disk could be another run's too, and plays are then not told.
+fn this_run() -> Option<u64> {
+    static RUN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        let kept = || -> std::io::Result<u64> {
+            use std::io::Write;
+            // No count yet is the first run; a count that cannot be read is
+            // not taken for none.
+            let before = match std::fs::read_to_string(RUNS_FILE) {
+                Ok(text) => text.trim().parse::<u64>().map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                })?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            };
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let run = (before + 1).max(seconds);
+            // On disk before it is used: the file, its new name and the
+            // directory that holds it.
+            let partial = format!("{RUNS_FILE}.tmp");
+            let mut file = std::fs::File::create(&partial)?;
+            file.write_all(run.to_string().as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&partial, RUNS_FILE)?;
+            let directory = std::path::Path::new(RUNS_FILE).parent().unwrap_or(std::path::Path::new("/"));
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(run)
+        };
+        match kept() {
+            Ok(run) => Some(run),
+            Err(error) => {
+                eprintln!("mediaboxd-rs: this run's number was not kept, plays are not told: {error}");
+                None
+            }
+        }
+    })
+}
+
+/// A play accepted -- `film`, the supervisor's number for it, given as it
+/// was accepted -- told to the media core with its place in the order plays
+/// were accepted (this run, that number): told late, an earlier play does
+/// not take a later one's place.
+fn tell_played(media: &Arc<MediaClient>, watch: mediabox_core::WatchRef, played: Value, account: Value, film: u64) {
+    let Some(run) = this_run() else { return };
+    let media = Arc::clone(media);
+    let order = json!({"run": run, "film": film});
+    tokio::spawn(async move { media.stream_played(&watch, played, account, order).await });
 }
 
 /// Is this one of the media core's own session addresses?
@@ -1838,7 +1926,7 @@ impl AppState {
         session: Option<String>,
         duration: Option<u64>,
         position: u64,
-    ) {
+    ) -> u64 {
         let film = self.playback.begin(crate::playback::Start {
             player: crate::playback::PlayerKind::Kodi,
             content: crate::playback::Content::Film { watch, session },
@@ -1851,6 +1939,7 @@ impl AppState {
             self.kodi_events,
             film,
         ));
+        film
     }
 
     async fn stop_session(&self, id: &str) {

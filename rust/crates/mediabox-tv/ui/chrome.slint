@@ -32,44 +32,70 @@ export component Chrome inherits Rectangle {
     // and a search box over a settings page is a way off it nobody wants.
     in property <bool> search: true;
 
+    // The bars (components/NavBar, MainNavBars.less), in rem: across the
+    // top 5.5rem high -- the 6rem logo box, the search box and the buttons
+    // spread apart (`space-between`), 1rem from the right; down the left
+    // 6rem wide from under it, 1rem in from its top, a 4.8rem tab every
+    // 5.8rem. The buttons are the reference's fullscreen button, which a
+    // television has no use for and which is left empty, 0.5rem and the
+    // account's menu toggle.
+    property <length> rem: Metrics.rem;
+    property <length> bar-h: rem * 5.5;
+    property <length> col-w: rem * 6;
+    property <length> toggle-w: rem * (0.75 + 2 + 1 + 1 + 0.75);
+    property <length> buttons-w: rem * (3.5 + 0.5) + toggle-w;
+    property <length> search-w: rem * 30;
+    property <length> search-x: col-w + (root.width - col-w - search-w - buttons-w - rem) / 2;
+
     // ------------------------------------------------------- the search box
+    //
+    // `.search-bar-container`: 3.25rem high and round, the surface colour;
+    // the placeholder 2rem in at 500 and 0.6, the 1.7rem search mark 1.5rem
+    // from its end at 0.6. The remote on it draws the 2px outline inside.
     Rectangle {
         visible: root.search;
         property <bool> focused: on-search && AccountChip.focus == 0;
-        width: root.width * 0.2307;
-        height: root.height * 0.0389;
-        x: (root.width - self.width) / 2;
-        y: root.height * 0.0139;
+        width: root.search-w;
+        height: root.rem * 3.25;
+        x: root.search-x;
+        y: (root.bar-h - self.height) / 2;
         border-radius: self.height / 2;
-        background: focused ? Theme.focus-fill : #28253c;
-        animate background { duration: Theme.focus-in; easing: Theme.ease; }
+        background: #ffffff0d;
 
         Text {
-            x: parent.height * 0.62;
-            width: parent.width - parent.height * 1.8;
+            x: root.rem * 2;
+            width: parent.width - self.x - root.rem * (1.5 * 2 + 1.7) - root.rem * 0.5;
             height: 100%;
             // The reference's SEARCH_OR_PASTE_LINK.
             text: query == "" ? "Arayın ya da bağlantıyı yapıştırın" : query;
-            color: query != "" ? (parent.focused ? #0a0c10 : Theme.text)
-                : (parent.focused ? #3b4250 : #918f9b);
-            font-size: parent.height * 0.36;
+            color: #ffffffe6;
+            opacity: query == "" ? 0.6 : 1;
+            font-family: "Plus Jakarta Sans";
+            font-size: root.rem;
+            font-weight: 500;
             vertical-alignment: center;
+            overflow: elide;
         }
         // The reference's search mark; its box carries a cross once it has
         // a query.
         if query == "": ReferenceIcon {
-            x: parent.width - parent.height * 0.62 - self.width;
+            x: parent.width - root.rem * 1.5 - self.width;
             y: (parent.height - self.height) / 2;
             name: "search";
-            size: parent.height * 0.5;
-            ink: parent.focused ? #0a0c10 : #d9d8df;
+            size: root.rem * 1.7;
+            ink: #ffffff8a;
         }
         if query != "": Icon {
-            x: parent.width - parent.height * 0.62 - self.width;
+            x: parent.width - root.rem * 1.5 - self.width;
             y: (parent.height - self.height) / 2;
             name: "close";
-            size: parent.height * 0.44;
-            ink: parent.focused ? #0a0c10 : #d9d8df;
+            size: root.rem * 1.5;
+            ink: #ffffff8a;
+        }
+        if focused: Rectangle {
+            border-radius: parent.border-radius;
+            border-width: 2px;
+            border-color: #ffffffe6;
         }
         PointerTarget {
             zone: "frame-search";
@@ -79,15 +105,18 @@ export component Chrome inherits Rectangle {
 
     // ------------------------------------------------------ the places, left
     //
-    // The product's own mark at the top rather than the reference's: a play
-    // mark in the accent. While a pointer is in use it is the way back --
-    // the back arrow on the same mark -- and a click on it is Back, which
-    // leaves the catalogue's page as the remote's does.
+    // The product's own mark in the reference's logo box (`.logo`, 2.5rem
+    // centred in 6rem by 5.5rem) rather than the reference's: a play mark
+    // in the accent. While a pointer is in use it is the way out -- the
+    // arrow on the same mark -- and a click on it is the remote's Home: out
+    // of "Filmler ve Diziler" to the box's home screen at once, from any of
+    // its pages. The remote and the keyboard never reach it; their Back
+    // stays as it was.
     Rectangle {
-        x: root.width * 0.0206 - self.width / 2;
-        y: root.height * 0.0181;
-        width: root.width * 0.0169;
+        width: root.rem * 2.15;
         height: self.width;
+        x: (root.col-w - self.width) / 2;
+        y: (root.bar-h - self.height) / 2;
         border-radius: self.width * 0.28;
         background: Theme.film;
         // The arrow over it: a light edge, never the remote's white.
@@ -124,57 +153,61 @@ export component Chrome inherits Rectangle {
             y: -parent.height * 0.4;
             width: PointerHub.shown ? parent.width * 1.8 : 0px;
             height: parent.height * 1.8;
-            zone: "back";
+            zone: "go-home";
             index: 0;
             veil: false;
         }
     }
 
-    // Each place as the reference's tab button, off its stylesheet: a
-    // 4.8rem box, rounded 0.75rem, the mark 2.2rem with its name under it in
-    // 0.8rem. The name shows on the place the remote is on, over a faint
-    // fill; the page this is wears the accent.
+    // Each place as the reference's tab button (`.nav-tab-button`): 4.8rem
+    // square, rounded 0.75rem, its 2.2rem mark and its 0.8rem name at 500
+    // under it 0.5rem, centred in it. The page this is wears the accent;
+    // the others' marks are the foreground at 0.35. The remote on one draws
+    // the 2px outline inside and shows its name (at 0.6, or whole for the
+    // page this is).
     for mark[i] in places: Rectangle {
         property <bool> focused: on-places && i == place;
-        property <length> rem: root.width / 128;
-        // The measured centre of the mark: 2.06% in, 9.86% down, one every
-        // 7.05%. The box is laid out around it, name and all.
-        property <length> mark-y: root.height * (0.0986 + 0.0705 * i);
-        width: rem * 4.8;
-        height: rem * 4.8;
-        x: root.width * 0.0206 - self.width / 2;
-        y: mark-y - rem * 1.67;
-        border-radius: rem * 0.75;
-        background: focused ? #ffffff14 : transparent;
-        animate background { duration: Theme.focus-in; easing: Theme.ease; }
+        width: root.rem * 4.8;
+        height: root.rem * 4.8;
+        x: root.rem * 0.6;
+        y: root.bar-h + root.rem + i * root.rem * 5.8;
+        border-radius: root.rem * 0.75;
 
         // The reference's own marks: filled for the page this is, outlined
-        // for the others, as its tab buttons draw them. Sized off a 4K
-        // capture of its board: the house 1.43% of the width across.
-        // An outlined mark measured 4% smaller than the reference's at the
-        // same size -- its line's outer edge -- so it is drawn 4% larger.
+        // for the others, as its tab buttons draw them. An outlined mark
+        // measured 4% smaller than the reference's at the same size -- its
+        // line's outer edge -- so it is drawn 4% larger.
+        property <length> top: (self.height - root.rem * (2.2 + 0.5 + 0.8 * 1.26)) / 2;
         ReferenceIcon {
             x: (parent.width - self.width) / 2;
-            y: parent.rem * 0.57 + (parent.rem * 2.2 - self.size) / 2;
+            y: parent.top + (root.rem * 2.2 - self.size) / 2;
             name: i == current ? mark : mark + "-outline";
-            size: parent.rem * (i == current ? 2.0 : 2.08);
-            // The board is where this is; the others are where it could go.
-            ink: i == current ? Theme.film : #60606a;
+            size: root.rem * (i == current ? 2.0 : 2.08);
+            ink: i == current ? Theme.film : #ffffff52;
         }
         if focused: Text {
-            x: 0;
-            y: parent.rem * (0.57 + 2.2 + 0.5);
-            width: parent.width;
+            x: root.rem * 0.5;
+            y: parent.top + root.rem * (2.2 + 0.5);
+            width: parent.width - root.rem;
             text: mark == "home" ? "Pano"
                 : mark == "discover" ? "Keşfet"
                 : mark == "library" ? "Kitaplık"
                 : mark == "settings" ? "Ayarlar"
                 : "";
-            color: i == current ? Theme.film : #ffffff99;
-            font-size: parent.rem * 0.8;
+            color: i == current ? Theme.film : #ffffffe6;
+            opacity: i == current ? 1 : 0.6;
+            font-family: "Plus Jakarta Sans";
+            font-size: root.rem * 0.8;
             font-weight: 500;
+            letter-spacing: root.rem * 0.01;
             horizontal-alignment: center;
+            overflow: elide;
             wrap: no-wrap;
+        }
+        if focused: Rectangle {
+            border-radius: parent.border-radius;
+            border-width: 2px;
+            border-color: #ffffffe6;
         }
 
         PointerTarget {
@@ -185,59 +218,75 @@ export component Chrome inherits Rectangle {
 
     // ------------------------------------------------------ the account, right
     //
-    // The reference's profile mark, measured off a 4K capture of its board:
-    // 1.35% of the width across, centred 96.7% across and 3.33% down, in a
-    // ring of the accent, its caret at 98.5%. Anonymous, it is a grey figure; signed in, the figure
-    // on the accent. The remote reaches it with Right from the search box,
-    // and on it the reference's menu drops down: who is signed in -- or
-    // "İsimsiz kullanıcı" -- and the one button, its LOG_OUT or its
-    // "LOG_IN / SIGN_UP".
-    property <length> chip-rem: root.width / 128;
-    account-mark := Rectangle {
+    // `.menu-toggle`: 0.75rem in, the 2rem avatar in its 2px ring of the
+    // accent and the 1rem caret 1rem after it at 0.6, rounded 0.75rem, 1rem
+    // from the right and down. Anonymous, a grey figure; signed in, the
+    // figure on the accent or the account's picture. The remote on it puts
+    // the surface behind it and its 2px outline inside; Right from the
+    // search box reaches it, and Ok drops the reference's menu: who is
+    // signed in -- or "İsimsiz kullanıcı" -- and the one button, its LOG_OUT
+    // or its "LOG_IN / SIGN_UP".
+    property <length> chip-rem: root.rem;
+    toggle := Rectangle {
         visible: root.search;
         property <bool> focused: on-search && AccountChip.focus == 1;
+        width: root.toggle-w;
+        height: root.rem * 3.5;
+        x: root.width - root.rem - self.width;
+        y: (root.bar-h - self.height) / 2;
+        border-radius: root.rem * 0.75;
+        background: focused || (on-search && AccountChip.focus > 0) ? #ffffff0d : transparent;
         // A click on the mark drops its menu, as Right and Ok from the
         // search box do; passing over it does not.
         PointerTarget {
             zone: "frame-account";
             index: 1;
         }
-        width: root.width * 0.0135;
-        height: self.width;
-        x: root.width * 0.967 - self.width / 2;
-        y: root.height * 0.0333 - self.height / 2;
-        border-radius: self.width / 2;
-        background: AccountChip.signed ? Theme.film : #ffffff2e;
-        border-width: max(2px, chip-rem * 0.15);
-        border-color: focused ? Theme.focus-ring : Theme.film;
+        account-mark := Rectangle {
+            x: root.rem * 0.75;
+            y: root.rem * 0.75;
+            width: root.rem * 2;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: AccountChip.signed ? Theme.film : #ffffff2e;
+            border-width: 2px;
+            border-color: Theme.film;
+            clip: true;
 
-        clip: true;
-
-        if AccountChip.avatar.width == 0: ReferenceIcon {
-            x: (parent.width - self.width) / 2;
+            if AccountChip.avatar.width == 0: ReferenceIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "person";
+                size: parent.width * 0.62;
+                ink: AccountChip.signed ? #ffffff : #d9d8df;
+            }
+            // The account's own picture, as the reference shows it.
+            if AccountChip.avatar.width > 0: Image {
+                width: 100%;
+                height: 100%;
+                source: AccountChip.avatar;
+                image-fit: cover;
+            }
+        }
+        Path {
+            x: root.rem * (0.75 + 2 + 1) + root.rem * 0.2;
             y: (parent.height - self.height) / 2;
-            name: "person";
-            size: parent.width * 0.62;
-            ink: AccountChip.signed ? #ffffff : #d9d8df;
+            width: root.rem * 0.6;
+            height: root.rem * 0.35;
+            viewbox-width: 10;
+            viewbox-height: 6;
+            commands: "M1 1L5 5L9 1";
+            stroke: #ffffffe6;
+            stroke-width: root.rem * 0.12;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            opacity: on-search && AccountChip.focus > 0 ? 1 : 0.6;
         }
-        // The account's own picture, as the reference shows it.
-        if AccountChip.avatar.width > 0: Image {
-            width: 100%;
-            height: 100%;
-            source: AccountChip.avatar;
-            image-fit: cover;
+        if focused: Rectangle {
+            border-radius: parent.border-radius;
+            border-width: 2px;
+            border-color: #ffffffe6;
         }
-    }
-    Path {
-        visible: root.search;
-        x: root.width * 0.985 - self.width / 2;
-        y: root.height * 0.0333 - self.height / 2;
-        width: root.width * 0.0057;
-        height: self.width * 0.55;
-        viewbox-width: 10;
-        viewbox-height: 6;
-        commands: "M0 0L10 0L5 6z";
-        fill: #ffffffb0;
     }
 
     // While the account's menu is down, nothing under it is pointed at; a
@@ -250,7 +299,7 @@ export component Chrome inherits Rectangle {
         width: chip-rem * 22;
         height: chip-rem * 7;
         x: root.width - self.width - chip-rem * 1.2;
-        y: account-mark.y + account-mark.height + chip-rem;
+        y: toggle.y + toggle.height + chip-rem * 0.5;
         border-radius: chip-rem * 0.75;
         background: #1e1c2f;
         border-width: 1px;

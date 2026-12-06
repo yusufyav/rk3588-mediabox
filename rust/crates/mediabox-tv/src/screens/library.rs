@@ -136,6 +136,9 @@ impl Act {
 }
 
 pub struct Library {
+    /// Posters across a row of the grid: the viewport's (`Metrics`),
+    /// `COLUMNS` until it has said.
+    pub columns: usize,
     pub sections: Vec<Section>,
     /// Which section is open.
     pub tab: usize,
@@ -156,6 +159,7 @@ pub struct Library {
 impl Library {
     pub fn new() -> Self {
         Self {
+            columns: COLUMNS,
             sections: Vec::new(),
             tab: 0,
             zone: Zone::Filters,
@@ -549,9 +553,9 @@ impl Library {
             return true;
         }
         let index = self.index();
-        let column = index % COLUMNS;
+        let column = index % self.columns;
 
-        if dy < 0 && index < COLUMNS {
+        if dy < 0 && index < self.columns {
             // Up from the first row is the filters, the one thing above it.
             self.zone = Zone::Filters;
             return true;
@@ -560,11 +564,11 @@ impl Library {
             return self.to_places();
         }
         let row_start = index - column;
-        let width = COLUMNS.min(items - row_start);
+        let width = self.columns.min(items - row_start);
         let next = if dy == 0 {
             row_start + (column as i32 + dx).clamp(0, width as i32 - 1) as usize
         } else {
-            let candidate = index as i32 + dy * COLUMNS as i32;
+            let candidate = index as i32 + dy * self.columns as i32;
             if candidate < 0 {
                 return false;
             }
@@ -572,7 +576,7 @@ impl Library {
             // The last row is usually short; stepping down onto it lands on its
             // last title rather than nowhere.
             if candidate >= items {
-                if dy > 0 && index / COLUMNS < (items - 1) / COLUMNS {
+                if dy > 0 && index / self.columns < (items - 1) / self.columns {
                     items - 1
                 } else {
                     return false;

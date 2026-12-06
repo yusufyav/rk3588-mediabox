@@ -46,7 +46,7 @@ export component Account inherits Rectangle {
 
     // Ten columns; the grid's own width, so the column under it matches.
     property <length> keys-w: Metrics.key-w * 10 + Metrics.key-gap * 9;
-    property <length> col-w: max(keys-w, Metrics.vw * 0.30);
+    property <length> col-w: max(keys-w, Metrics.rem * 38.4);
     property <length> col-x: (root.width - col-w) / 2;
     property <length> field-h: Metrics.root-font * 2.9;
 

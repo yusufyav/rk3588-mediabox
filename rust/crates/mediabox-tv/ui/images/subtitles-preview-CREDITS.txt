@@ -1,0 +1,8 @@
+subtitles-preview.jpg
+
+A still from "Big Buck Bunny", (c) copyright 2008, Blender Foundation,
+www.bigbuckbunny.org, licensed under the Creative Commons Attribution 3.0
+licence (https://creativecommons.org/licenses/by/3.0/).
+
+The same still, at 1280x720, that stremio-web shows behind its subtitle
+preview (https://web.stremio.com/images/subtitles_preview.jpg).

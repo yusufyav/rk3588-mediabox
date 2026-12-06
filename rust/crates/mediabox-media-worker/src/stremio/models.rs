@@ -55,6 +55,9 @@ pub struct Addon {
     pub name: String,
     pub version: Option<String>,
     pub description: Option<String>,
+    /// The manifest's `logo`: the addon's picture where its catalogues and
+    /// streams are listed in the settings.
+    pub logo: Option<String>,
     pub resources: Vec<String>,
     pub types: Vec<String>,
     pub id_prefixes: Vec<String>,
@@ -261,6 +264,10 @@ pub struct Stream {
     pub addon_name: Option<String>,
     /// Where that addon sits in the person's collection, from zero.
     pub addon_order: Option<i64>,
+    /// Which installation of an addon sent it, the same whatever the
+    /// collection's order or the name the account gives the addon: its
+    /// address's mark (`adapter::address_mark`).
+    pub addon_key: Option<String>,
     pub name: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
@@ -322,6 +329,7 @@ impl Stream {
             "addonId": self.addon_id,
             "addonName": self.addon_name,
             "addonOrder": self.addon_order,
+            "addonKey": self.addon_key,
             "name": self.name,
             "title": self.title,
             "description": self.description,

@@ -130,6 +130,21 @@ struct Scanout {
 /// it -- removing the framebuffer on a primary plane switches the CRTC off.
 static KEEP_SCANOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The catalogue's interface zoom ("Arayüzü yakınlaştır"), as the bits of
+/// an `f32`: 1.0 everywhere else. It multiplies the panel's scale, which is
+/// what the reference's CSS zoom is -- everything drawn that much larger,
+/// laid out against a viewport that much narrower.
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Zoom the interface by `zoom` from the next frame.
+pub fn set_zoom(zoom: f32) {
+    ZOOM.store(zoom.clamp(0.5, 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn zoom() -> f32 {
+    f32::from_bits(ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Drop for Scanout {
     fn drop(&mut self) {
         if KEEP_SCANOUT.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1694,13 +1709,13 @@ impl SplitDisplay {
             .and_then(|value| value.trim().parse::<f32>().ok())
             .filter(|value| *value > 0.0)
         {
-            return forced;
+            return forced * zoom();
         }
         let (width, height) = self.mode.get().size();
         let fit = (f32::from(width) / DESIGN.0).min(f32::from(height) / DESIGN.1);
         // Rounded up rather than down: on a panel between two whole scales the
         // tighter one is the television-shaped answer.
-        (fit - 1e-6).ceil().clamp(1.0, 4.0)
+        (fit - 1e-6).ceil().clamp(1.0, 4.0) * zoom()
     }
 
     /// Until the interface's last frame handed over is on the panel (its
@@ -3401,12 +3416,19 @@ impl Told {
     /// The scale first, then the size in the logical pixels that scale
     /// defines; neither when it is what Slint was last told.
     fn follow(&self, window: &slint::Window, size: slint::PhysicalSize, scale: f32) {
-        if (window.scale_factor() - scale).abs() > f32::EPSILON {
+        // A new scale on the same panel is a new logical size as well.
+        let rescaled = (window.scale_factor() - scale).abs() > f32::EPSILON;
+        if rescaled {
             window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
         }
-        if self.0.replace(size) != size {
+        if self.0.replace(size) != size || rescaled {
             window.dispatch_event(WindowEvent::Resized {
                 size: size.to_logical(window.scale_factor()),
+            });
+            ON_RESIZED.with(|cell| {
+                if let Some(told) = cell.borrow().as_ref() {
+                    told();
+                }
             });
         }
     }
@@ -3418,6 +3440,14 @@ impl Told {
 
 thread_local! {
     static ON_DRAWN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static ON_RESIZED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Called once Slint has been told a new logical size (a new mode, scale or
+/// interface zoom): what the application laid out against the old one --
+/// in rem, from the window's width -- is laid out again.
+pub fn on_resized(told: impl Fn() + 'static) {
+    ON_RESIZED.with(|cell| *cell.borrow_mut() = Some(Box::new(told)));
 }
 
 /// Called after every frame is drawn, before it is presented. Slint's own
@@ -4232,6 +4262,19 @@ impl Platform for SplitPlatform {
             {
                 self.window.display.report();
             }
+            // The interface zoom the pass just set (`apply_zoom`, entering or
+            // leaving "Filmler ve Diziler") is Slint's before it draws: told
+            // after, the screen's first frame was laid out at the zoom of the
+            // one before it and jumped to its own on the next.
+            if self.window.display.switch.borrow().is_none()
+                && (self.window.window.scale_factor() - self.window.display.scale_factor()).abs() > f32::EPSILON
+            {
+                self.window.sync_size();
+                // What the application lays out against the new size
+                // (`on_resized`: the spotlight's backdrop cut to the hero in
+                // the new viewport and rem) goes into the same frame.
+                slint::platform::update_timers_and_animations();
+            }
             let before_render = mediabox_core::timeline::now_ns();
             self.window.render_if_needed()?;
             let rendered = mediabox_core::timeline::now_ns();
@@ -4250,8 +4293,10 @@ impl Platform for SplitPlatform {
                 }
             }
             // A switch the kernel refused has put the old size back.
+            // And the interface zoom, changed or put back.
             if self.window.display.switch.borrow().is_none()
-                && !self.window.told.is(self.window.size())
+                && (!self.window.told.is(self.window.size())
+                    || (self.window.window.scale_factor() - self.window.display.scale_factor()).abs() > f32::EPSILON)
             {
                 self.window.sync_size();
             }

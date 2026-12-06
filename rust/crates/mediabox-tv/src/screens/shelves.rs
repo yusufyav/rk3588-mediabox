@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use slint::{Model, ModelRc, VecModel};
 
+use crate::board_gate::Reach;
 use crate::images::{ImageManager, Key};
 use crate::state::{Item, POSTER_WIDTH, Shelf};
 use crate::{PosterItem, RailModel};
@@ -77,6 +78,57 @@ impl Shelves {
         !at_top
     }
 
+    /// The posters of the shelves' first screen: the shelf the remote is on
+    /// and the two under it, from a poster before each one's place to the
+    /// panel's edge -- and as many shelves down and posters along as the
+    /// keys already pressed for it will take the remote, each way (`reach`).
+    pub fn first_screen(&self, reach: Reach) -> impl Iterator<Item = &str> {
+        self.first_window(reach).flat_map(move |(_, shelf, skip, take)| {
+            shelf.items.iter().skip(skip).take(take).filter_map(|item| item.poster.as_deref())
+        })
+    }
+
+    /// The shelves and posters `first_screen` covers: (row, shelf, first
+    /// poster, how many). A board scrolled to its end shows the shelves
+    /// above the remote's (as many as fill the panel, `FIRST_ROWS`), and a
+    /// shelf scrolled to its end the posters before its place (`FIRST_POSTERS`).
+    fn first_window(&self, reach: Reach) -> impl Iterator<Item = (usize, &Shelf, usize, usize)> {
+        let top = self.row.saturating_sub(reach.up).min(self.shelves.len().saturating_sub(FIRST_ROWS));
+        let rows = (self.row - top) + FIRST_ROWS + reach.down;
+        self.shelves.iter().enumerate().skip(top).take(rows).map(move |(index, shelf)| {
+            let column = self.columns.get(index).copied().unwrap_or(0);
+            // The rail parks the remote's poster first, and stops at its
+            // end (`Rail`'s `remote`): from a poster before it, or from the
+            // last screenful's first.
+            // Lefts kept take the place back as far: a poster before that.
+            let skip = column
+                .saturating_sub(1 + reach.left)
+                .min(shelf.items.len().saturating_sub(FIRST_POSTERS));
+            (index, shelf, skip, (column - skip) + FIRST_POSTERS + reach.right)
+        })
+    }
+
+    /// What the shelves of `first_screen` are (`shelf_key`).
+    pub fn first_screen_shelves(&self, reach: Reach) -> Vec<String> {
+        self.first_window(reach).map(|(_, shelf, _, _)| shelf_key(shelf)).collect()
+    }
+
+    /// `first_screen`'s tiles whose model has no picture: (shelf, column, poster).
+    pub fn first_screen_empty(&self, reach: Reach) -> Vec<(usize, usize, String)> {
+        let mut empty = Vec::new();
+        for (index, shelf, skip, take) in self.first_window(reach) {
+            let Some(tiles) = self.tiles.get(index) else { continue };
+            for (at, item) in shelf.items.iter().enumerate().skip(skip).take(take) {
+                if let Some(url) = item.poster.as_deref()
+                    && tiles.row_data(at).is_some_and(|tile| tile.art.size().width == 0)
+                {
+                    empty.push((index, at, url.to_string()));
+                }
+            }
+        }
+        empty
+    }
+
     /// Every shelf's own remembered column, for each to be scrolled to its
     /// own: the one its artwork is loaded around.
     pub fn columns(&self) -> Vec<i32> {
@@ -104,6 +156,18 @@ impl Shelves {
     /// The poster at `row`, `column`, wherever the remote is.
     pub fn item_at(&self, row: usize, column: usize) -> Option<&Item> {
         self.shelves.get(row)?.items.get(column)
+    }
+
+    /// What is at a shelf's place, whatever row it is on now: the shelf
+    /// (`shelf_key`) and its title there, or its "Tümünü Gör" past them.
+    pub fn identity(&self, row: usize, column: usize) -> Option<String> {
+        let shelf = self.shelves.get(row)?;
+        let at = match shelf.items.get(column) {
+            Some(item) => item.id.as_str(),
+            None if column == shelf.items.len() && shelf.more.is_some() => "\u{1f}more",
+            None => return None,
+        };
+        Some(format!("{}\u{1f}{at}", shelf_key(shelf)))
     }
 
     /// The first shelf with anything on it.
@@ -468,6 +532,44 @@ impl Shelves {
     }
 }
 
+/// The most shelves the board's first screen shows at any interface zoom
+/// (3 at 75 and 100 %, fewer above), and the most posters along a shelf
+/// (`Metrics.row-items`: 10 at 75 %).
+pub const FIRST_ROWS: usize = 3;
+pub const FIRST_POSTERS: usize = 10;
+
+/// The shelves a load brings while the board is on the panel, as they go
+/// on it: the shelves in front of the viewer and above them -- `shown` up to
+/// `through` -- stay in their places, each with what the load has for it (or
+/// as it was, if the load left it off); a shelf the load puts before or
+/// among them is not put there now; after them, the board is as the load
+/// has it. What is held back is there the next time the board is opened.
+/// A shelf in front that the load left off keeps its place and none of its
+/// titles: they are no longer the shelf's, and are not there to be opened.
+pub fn hold_viewport(shown: &[Shelf], next: Vec<Shelf>, through: usize) -> Vec<Shelf> {
+    let head: Vec<String> = shown.iter().take(through + 1).map(shelf_key).collect();
+    // A load with nothing yet (`App::show_board` holds only while it is on):
+    // the shelves in front keep their places, and none of their titles.
+    if next.is_empty() {
+        return shown.iter().take(through + 1).map(|was| Shelf { items: Vec::new(), ..was.clone() }).collect();
+    }
+    let Some(last) = next.iter().rposition(|shelf| head.contains(&shelf_key(shelf))) else {
+        return next;
+    };
+    let mut held: Vec<Shelf> = head
+        .iter()
+        .zip(shown)
+        .map(|(key, was)| {
+            next.iter().find(|shelf| shelf_key(shelf) == *key).cloned().unwrap_or_else(|| Shelf {
+                items: Vec::new(),
+                ..was.clone()
+            })
+        })
+        .collect();
+    held.extend(next.into_iter().skip(last + 1).filter(|shelf| !head.contains(&shelf_key(shelf))));
+    held
+}
+
 fn tile(item: &Item) -> PosterItem {
     PosterItem {
         id: item.id.clone().into(),
@@ -478,14 +580,17 @@ fn tile(item: &Item) -> PosterItem {
         hue: item.hue,
         progress: item.progress,
         local: item.local,
-        watched: item.record.as_ref().is_some_and(|r| r.times_watched > 0),
+        // A board row's titles carry no watched badge: the reference's
+        // catalogue previews have none, and its continuing ones (`LibItem`)
+        // do not pass theirs on.
+        watched: false,
         dismissable: item.continuing,
     }
 }
 
 /// What a shelf is, whatever row it is on: its catalogue, "İzlemeye devam
 /// edin", or its title.
-fn shelf_key(shelf: &Shelf) -> String {
+pub fn shelf_key(shelf: &Shelf) -> String {
     match &shelf.more {
         Some(crate::state::More::Catalogue { addon_id, kind, id }) => {
             format!("catalogue\n{addon_id}\n{kind}\n{id}")
@@ -513,6 +618,92 @@ pub mod tests {
 
     fn picture() -> slint::Image {
         slint::Image::from_rgba8(slint::SharedPixelBuffer::new(1, 1))
+    }
+
+    fn titles(shelves: &[Shelf]) -> Vec<&str> {
+        shelves.iter().map(|shelf| shelf.title.as_str()).collect()
+    }
+
+    /// A board on the panel: a shelf answering late above the ones in front
+    /// of the viewer ("İzlemeye devam edin") is held back, one of them ending
+    /// empty stays, and below them the board is as the load has it.
+    #[test]
+    fn the_shelves_in_front_of_the_viewer_keep_their_places() {
+        let shown = vec![shelf("a", 3), shelf("b", 0), shelf("c", 2), shelf("d", 2), shelf("e", 1), shelf("f", 1)];
+        // "cw" comes before them, "b" ends empty and is left off, "f" is left
+        // off below them, "g" comes after them; "a" answers anew.
+        let next = vec![shelf("cw", 2), shelf("a", 4), shelf("c", 2), shelf("d", 2), shelf("e", 1), shelf("g", 1)];
+        let held = hold_viewport(&shown, next, 3);
+        assert_eq!(titles(&held), ["a", "b", "c", "d", "e", "g"]);
+        assert_eq!(held[0].items.len(), 4, "a shelf in front keeps what the load brings it");
+        assert_eq!(held[1].items.len(), 0, "one the load left off keeps its place, until the board is opened again");
+    }
+
+    /// The first screen of a board scrolled to its end: the shelves above
+    /// the remote's that fill the panel, and the posters before its place
+    /// on a shelf scrolled to its end, are covered as well as the ones
+    /// after it; nowhere near an end, it is the remote's shelf on.
+    #[test]
+    fn the_first_screen_covers_what_a_board_at_its_end_shows() {
+        let mut shelves = Shelves::new();
+        shelves.set(vec![shelf("a", 20), shelf("b", 20), shelf("c", 20), shelf("d", 20), shelf("e", 100)]);
+        let window = |shelves: &Shelves, down| -> Vec<(usize, usize, usize)> {
+            shelves.first_window(Reach { down, ..Reach::default() }).map(|(row, _, skip, take)| (row, skip, take)).collect()
+        };
+        // On "b", column 4: from "b" down, from a poster before the place
+        // through the screenful the rail parks at it (4 to 13).
+        shelves.row = 1;
+        shelves.columns[1] = 4;
+        assert_eq!(window(&shelves, 0), [(1, 3, 11), (2, 0, 10), (3, 0, 10)]);
+        // A Down kept for the board: one shelf more.
+        assert_eq!(window(&shelves, 1).len(), 4);
+        // Two Lefts and an Up kept: back to column 2, a poster before it,
+        // and the shelf above.
+        let back: Vec<(usize, usize, usize)> = shelves
+            .first_window(Reach { up: 1, left: 2, ..Reach::default() })
+            .map(|(row, _, skip, take)| (row, skip, take))
+            .collect();
+        assert_eq!(back[0], (0, 0, 10));
+        assert_eq!(back[1], (1, 1, 13));
+        // On the last shelf, at its "Tümünü Gör": the two shelves above it
+        // are on the panel, and its last ten posters.
+        shelves.row = 4;
+        shelves.columns[4] = 100;
+        assert_eq!(window(&shelves, 0), [(2, 0, 10), (3, 0, 10), (4, 90, 20)]);
+    }
+
+    /// A load with nothing for now while it is still on (the library has
+    /// emptied "İzlemeye devam edin", the catalogue has not answered): the
+    /// shelves in front keep their places and none of their titles.
+    #[test]
+    fn a_load_with_nothing_yet_keeps_the_places_in_front_empty() {
+        let shown = vec![shelf("cw", 3), shelf("a", 2)];
+        let held = hold_viewport(&shown, Vec::new(), 3);
+        assert_eq!(titles(&held), ["cw", "a"]);
+        assert!(held.iter().all(|shelf| shelf.items.is_empty()));
+    }
+
+    /// "İzlemeye devam edin" in front of the viewer, emptied by a late
+    /// library answer while the catalogues stay: its place stays, and none
+    /// of the titles it no longer has can be opened from it.
+    #[test]
+    fn a_shelf_in_front_the_load_left_off_keeps_its_place_and_not_its_titles() {
+        let shown = vec![shelf("cw", 3), shelf("a", 2), shelf("b", 2)];
+        let next = vec![shelf("a", 2), shelf("b", 2)];
+        let held = hold_viewport(&shown, next, 3);
+        assert_eq!(titles(&held), ["cw", "a", "b"]);
+        assert!(held[0].items.is_empty(), "{:?}", held[0].items.len());
+        assert_eq!(held[1].items.len(), 2);
+    }
+
+    /// Nothing on the panel yet, or none of it in the load (another account):
+    /// the load's shelves as they are.
+    #[test]
+    fn with_nothing_to_hold_the_load_is_the_board() {
+        let next = vec![shelf("cw", 1), shelf("a", 1)];
+        assert_eq!(titles(&hold_viewport(&[], next.clone(), 3)), ["cw", "a"]);
+        assert!(hold_viewport(&[], Vec::new(), 3).is_empty());
+        assert_eq!(titles(&hold_viewport(&[shelf("x", 1)], next, 3)), ["cw", "a"]);
     }
 
     #[test]

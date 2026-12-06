@@ -65,6 +65,7 @@ const LOGGER: &str = "media.api";
 /// not answered with what it gathered.
 const ACCOUNT_READS: &[&str] = &[
     "home", "library", "search", "discover", "suggest", "catalog", "meta", "state", "streams",
+    "content",
 ];
 
 /// Whether a GET is one of the account's reads: `ACCOUNT_READS`, and the
@@ -686,20 +687,15 @@ impl MediaCore {
             ("status", 1) => Ok(json_response(200, &self.status()?)),
             ("capabilities", 1) => Ok(json_response(200, &self.profile.as_json())),
             ("home", 2) if parts[1] == "catalogs" => {
-                let mut types = split_csv(values(params, "type"));
-                if types.is_empty() {
-                    types = vec!["movie".into(), "series".into()];
-                }
+                // Every type, as the board has them, unless some are asked.
+                let types = split_csv(values(params, "type"));
                 Ok(json_response(
                     200,
                     &json!({"catalogs": self.stremio.home_catalogs(&types)?}),
                 ))
             }
             ("home", 1) => {
-                let mut types = split_csv(values(params, "type"));
-                if types.is_empty() {
-                    types = vec!["movie".into(), "series".into()];
-                }
+                let types = split_csv(values(params, "type"));
                 let mut rows: Vec<Value> = self
                     .stremio
                     .home(&types)?
@@ -775,6 +771,10 @@ impl MediaCore {
                 200,
                 &json!({"catalogs": self.stremio.discover_catalogs()?}),
             )),
+            ("content", 1) => {
+                let listing = self.stremio.content_listing()?;
+                Ok(json_response(200, &listing))
+            }
             ("suggest", 1) => {
                 let query = one(params, "q").unwrap_or("");
                 Ok(json_response(
@@ -809,6 +809,8 @@ impl MediaCore {
                 &json!({"state": self.stremio.watch_state(parts[1], parts[2])?}),
             )),
             ("streams", 3) => {
+                // The account the column is read under (`playedKey`).
+                let account = self.stremio.account_token();
                 let listing = self.stremio.stream_query(
                     parts[1],
                     parts[2],
@@ -816,10 +818,37 @@ impl MediaCore {
                     one(params, "query"),
                 )?;
                 let streams = &listing.streams;
+                // stremio-core-web's `lastUsed` and the videos behind its
+                // `progress` (`serialize_meta_details`).
+                let (keys, last, used_for) =
+                    self.stremio
+                        .last_used_marks(parts[1], parts[2], one(params, "videoId"), streams);
+                let described: Vec<Value> = streams
+                    .iter()
+                    .enumerate()
+                    .map(|(at, stream)| {
+                        let mut described = stream.as_json();
+                        // Handed back when it is played (`/media/played`).
+                        if let Some(key) = keys.get(at).and_then(Option::as_ref) {
+                            let mut played = key.as_json();
+                            // Whose column it is: played under another
+                            // account, it is not kept.
+                            played["account"] = json!(account);
+                            described["playedKey"] = played;
+                        }
+                        if last == Some(at) {
+                            described["lastUsed"] = Value::Bool(true);
+                        }
+                        if let Some(videos) = used_for.get(at).filter(|videos| !videos.is_empty()) {
+                            described["usedFor"] = json!(videos);
+                        }
+                        described
+                    })
+                    .collect();
                 Ok(json_response(
                     200,
                     &json!({
-                        "streams": streams.iter().map(|stream| stream.as_json()).collect::<Vec<_>>(),
+                        "streams": described,
                         "playable": streams.iter().filter(|stream| stream.is_playable()).count(),
                         "loading": listing.loading,
                         "addons": listing.addons,
@@ -989,6 +1018,100 @@ impl MediaCore {
                 Ok(json_response(200, &self.plan(&url, language, body)?))
             }
             ("rank", 1) => Ok(json_response(200, &self.rank(body)?)),
+            ("content", 1) => {
+                use crate::stremio::adapter::ContentChange;
+                let Some(key) = body.get("key").and_then(Value::as_str) else {
+                    return Err(MediaError::invalid_request("key is required"));
+                };
+                // One change a request: a place, a visibility, or a title
+                // (null takes the title back to the catalogue's own).
+                let change = if let Some(position) = body.get("position") {
+                    let Some(position) = position.as_u64().and_then(|p| usize::try_from(p).ok())
+                    else {
+                        return Err(MediaError::invalid_request("position is a place from zero"));
+                    };
+                    ContentChange::Position(position)
+                } else if let Some(visible) = body.get("visible") {
+                    let Some(visible) = visible.as_bool() else {
+                        return Err(MediaError::invalid_request("visible is true or false"));
+                    };
+                    ContentChange::Visible(visible)
+                } else if let Some(title) = body.get("title") {
+                    match title {
+                        Value::Null => ContentChange::Title(None),
+                        Value::String(title) => ContentChange::Title(Some(title.clone())),
+                        _ => return Err(MediaError::invalid_request("title is text or null")),
+                    }
+                } else {
+                    return Err(MediaError::invalid_request(
+                        "one of position, visible and title is required",
+                    ));
+                };
+                let expect = account_expected(body)?;
+                Ok(json_response(200, &self.stremio.change_content(key, change, expect)?))
+            }
+            ("presets", 1) => {
+                use crate::stremio::adapter::PresetChange;
+                let words = |name: &str| -> Result<Vec<String>, MediaError> {
+                    match body.get(name) {
+                        None | Some(Value::Null) => Ok(Vec::new()),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|item| {
+                                item.as_str().map(str::to_string).ok_or_else(|| {
+                                    MediaError::invalid_request(format!("{name} is a list of words"))
+                                })
+                            })
+                            .collect(),
+                        Some(_) => Err(MediaError::invalid_request(format!(
+                            "{name} is a list of words"
+                        ))),
+                    }
+                };
+                let Some(name) = body.get("name").and_then(Value::as_str) else {
+                    return Err(MediaError::invalid_request("name is required"));
+                };
+                let change = PresetChange::Create {
+                    name: name.to_string(),
+                    include: words("include")?,
+                    exclude: words("exclude")?,
+                };
+                let expect = account_expected(body)?;
+                Ok(json_response(200, &self.stremio.change_presets(change, expect)?))
+            }
+            // A preset turned over, or removed: its id in the body, as an id
+            // may be anything a name was (`.` too, which no path keeps).
+            ("presets", 2) if parts[1] == "select" || parts[1] == "delete" => {
+                use crate::stremio::adapter::PresetChange;
+                let Some(id) = body.get("id").and_then(Value::as_str) else {
+                    return Err(MediaError::invalid_request("id is required"));
+                };
+                let change = if parts[1] == "select" {
+                    PresetChange::Select(id.to_string())
+                } else {
+                    PresetChange::Delete(id.to_string())
+                };
+                let expect = account_expected(body)?;
+                Ok(json_response(200, &self.stremio.change_presets(change, expect)?))
+            }
+            // A stream the viewer started is playing: the one last used of
+            // its title's video, under the account the session was made for.
+            ("played", 1) => {
+                let order = body.get("order");
+                let (Some(Value::Object(watch)), Some(Value::Object(played)), Some(account), Some(run), Some(film)) = (
+                    body.get("watch"),
+                    body.get("played"),
+                    body.get("account").and_then(Value::as_str),
+                    order.and_then(|order| order.get("run")).and_then(Value::as_u64),
+                    order.and_then(|order| order.get("film")).and_then(Value::as_u64),
+                ) else {
+                    return Err(MediaError::invalid_request("watch, played, account and order are required"));
+                };
+                // Its place in the order plays were accepted (`order`): told
+                // late, an earlier play does not take a later one's place.
+                let kept = self.stremio.record_stream_played(watch, played, account, (run, film));
+                Ok(json_response(200, &json!({"kept": kept})))
+            }
             ("session", 1) => {
                 let (session, created) = self.create_session(body)?;
                 Ok(json_response(if created { 201 } else { 200 }, &session))
@@ -1167,6 +1290,9 @@ impl MediaCore {
     }
 
     fn create_session(&self, body: &Map<String, Value>) -> Result<(Value, bool), MediaError> {
+        // The account the play begins under: what it plays is kept as the
+        // one last used only under the same (`/media/played`).
+        let account = self.stremio.account_token();
         let answer_by = match body.get("answerBy") {
             None | Some(Value::Null) => None,
             Some(Value::Number(number)) => number.as_f64(),
@@ -1263,6 +1389,7 @@ impl MediaCore {
         }
         let preview = decide_preview(&info, &self.profile);
         let mut payload = session.as_json();
+        payload["account"] = json!(account);
         payload["media"] = info.as_json();
         payload["playback"] = decision.as_json();
         payload["preview"] = preview.as_json();
@@ -1336,6 +1463,15 @@ fn split_csv(values: &[String]) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// The account a change to the content settings was made in (`uid`, as the
+/// listing it was made on names it): a change says whose settings it is for.
+fn account_expected(body: &Map<String, Value>) -> Result<&str, MediaError> {
+    body.get("uid")
+        .and_then(Value::as_str)
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| MediaError::invalid_request("uid is required: the account the change was made in"))
 }
 
 fn int_param(params: &Params, key: &str) -> Result<Option<usize>, MediaError> {

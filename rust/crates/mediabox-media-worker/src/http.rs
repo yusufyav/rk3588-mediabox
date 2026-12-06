@@ -521,8 +521,22 @@ async fn place_for(
     wait: Duration,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, MediaError> {
     let origin = origin_of(target)?;
+    let asked = std::time::Instant::now();
     match tokio::time::timeout(wait, origin_gate(&origin).acquire_owned()).await {
-        Ok(Ok(place)) => Ok(place),
+        Ok(Ok(place)) => {
+            let took = asked.elapsed();
+            if took >= Duration::from_millis(50) {
+                log::info(
+                    LOGGER,
+                    &format!(
+                        "{} waited {} ms behind {ACTIVE_PER_ORIGIN} requests under way",
+                        redact(target),
+                        took.as_millis()
+                    ),
+                );
+            }
+            Ok(place)
+        }
         Ok(Err(_)) => Err(MediaError::internal()),
         Err(_) => Err(MediaError::upstream(format!(
             "{} had {ACTIVE_PER_ORIGIN} requests under way for {:.1} s",
@@ -829,11 +843,15 @@ pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError>
     Ok(answered)
 }
 
-/// The race of a hedged request: `primary` alone until it has answered or
-/// `HEDGE_AFTER` has passed, then `duplicate` beside it. The first attempt
-/// whose whole answer `json_answer` takes settles it, and the other is
-/// dropped with its connection. When neither does, the original's answer is
-/// the one returned, as it would have been without a hedge.
+/// The race of a hedged request: `primary` alone until it has ended or
+/// `HEDGE_AFTER` has passed, then `duplicate` beside it. An original that
+/// ended in time is the answer, whatever it was: a refused connection, a
+/// certificate the provider does not have or an error status is final, as
+/// it is to stremio-web, which never asks twice (asked again, a provider
+/// with a bad certificate held a title's sources for 2-3 s). Once raced, the
+/// first attempt whose whole answer `json_answer` takes settles it, and the
+/// other is dropped with its connection. When neither does, the original's
+/// answer is the one returned, as it would have been without a hedge.
 async fn hedge(
     target: &str,
     primary: impl Future<Output = Result<HttpResponse, MediaError>>,
@@ -845,30 +863,20 @@ async fn hedge(
             .is_ok_and(|response| json_answer(target, response).is_ok())
     };
     tokio::pin!(primary);
-    let early = tokio::select! {
-        answered = &mut primary => {
-            if settles(&answered) {
-                return answered;
-            }
-            Some(answered)
-        }
-        () = tokio::time::sleep(HEDGE_AFTER) => None,
-    };
+    tokio::select! {
+        answered = &mut primary => return answered,
+        () = tokio::time::sleep(HEDGE_AFTER) => {}
+    }
     log::info(
         LOGGER,
         &format!(
-            "{} had not {} within {} ms; asked again on a new connection",
+            "{} had not answered within {} ms; asked again on a new connection",
             redact(target),
-            if early.is_some() {
-                "answered acceptably"
-            } else {
-                "begun to answer"
-            },
             HEDGE_AFTER.as_millis()
         ),
     );
     tokio::pin!(duplicate);
-    let (mut first_answer, mut second_answer) = (early, None);
+    let (mut first_answer, mut second_answer) = (None, None);
     loop {
         tokio::select! {
             answered = &mut primary, if first_answer.is_none() => {

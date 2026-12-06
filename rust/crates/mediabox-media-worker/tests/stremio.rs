@@ -631,7 +631,7 @@ fn test_a_network_failure_is_asked_again_next_film() {
 // ------------------------------------------------------------ AdapterTests
 
 #[test]
-fn test_streams_are_merged_across_addons_and_deduplicated() {
+fn test_streams_are_listed_addon_by_addon_as_each_sent_them() {
     let shared = stream(json!({"url": "https://cdn/x.mkv"}), None);
     let only_b = stream(json!({"infoHash": "f".repeat(40)}), None);
     let (adapter, _) = adapter_with(
@@ -648,7 +648,16 @@ fn test_streams_are_merged_across_addons_and_deduplicated() {
             ..FakeAddons::default()
         },
     );
-    assert_eq!(adapter.streams("movie", "tt1", None).unwrap().len(), 2);
+    // As stremio-web shows them: the stream both sent, under each.
+    let found = adapter.streams("movie", "tt1", None).unwrap();
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        found
+            .iter()
+            .map(|s| s.addon_name.clone().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["A", "B", "B"]
+    );
 }
 
 #[test]
@@ -853,6 +862,13 @@ fn three_stream_adapter(gate: Arc<Gate>) -> (HeadlessStremio, Arc<FakeAddons>) {
 fn test_a_query_never_asks_an_addon_that_answered_again_and_never_shrinks() {
     let gate = Arc::new(Gate::default());
     let (adapter, fake) = three_stream_adapter(gate.clone());
+    // The first reply goes out with the first addon that has sources; by
+    // the next one both that answered at once are in it.
+    let first = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert!(!first.streams.is_empty());
+    std::thread::sleep(Duration::from_millis(20));
     for _ in 0..10 {
         let listing = adapter
             .stream_query("movie", "tt1", None, Some("q1"))
@@ -867,6 +883,22 @@ fn test_a_query_never_asks_an_addon_that_answered_again_and_never_shrinks() {
     assert_eq!(fake.called("stream", "b", "movie", "tt1"), 1);
     assert_eq!(fake.called("stream", "c", "movie", "tt1"), 1);
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+    gate.set();
+}
+
+#[test]
+fn test_a_named_query_answers_first_with_the_first_addon_that_has_sources() {
+    let gate = Arc::new(Gate::default());
+    let (mut adapter, _) = slow_stream_adapter(gate.clone());
+    with_stream_deadline(&mut adapter, 5.0);
+    let began = Instant::now();
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    // Not held for the slow addon until the first reply's limit.
+    assert!(began.elapsed() < Duration::from_secs(1));
+    assert_eq!(stream_urls(&listing.streams), ["https://cdn/b.mkv"]);
+    assert_eq!(listing.loading, ["a"]);
     gate.set();
 }
 
@@ -916,6 +948,12 @@ fn test_a_later_ask_answers_as_soon_as_the_late_addon_does() {
     adapter
         .stream_query("movie", "tt1", None, Some("q1"))
         .unwrap();
+    // The first reply goes out with the first addon that has sources; the
+    // other quick one is in by the next.
+    std::thread::sleep(Duration::from_millis(20));
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
     let opener = gate.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
@@ -933,13 +971,37 @@ fn test_a_later_ask_answers_as_soon_as_the_late_addon_does() {
 fn test_a_new_query_asks_afresh_but_shares_a_request_in_flight() {
     let gate = Arc::new(Gate::default());
     let (adapter, fake) = three_stream_adapter(gate.clone());
-    adapter
+    // The first query, until only "a" is still being asked: its first reply
+    // goes out with the first quick addon, the other one is in by a later
+    // read.
+    let began = Instant::now();
+    while adapter
         .stream_query("movie", "tt1", None, Some("q1"))
-        .unwrap();
-    // The title opened again while "a" is still being asked.
-    let listing = adapter
+        .unwrap()
+        .loading
+        != ["a"]
+        && began.elapsed() < Duration::from_secs(2)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The title opened again while "a" is still being asked: "b" and "c"
+    // are asked afresh and answer at once, "a" is shared.
+    adapter
         .stream_query("movie", "tt1", None, Some("q2"))
         .unwrap();
+    // The first reply goes out with the first quick addon that answers;
+    // the other one is in by a later read -- waited for, not assumed to be
+    // within a fixed few milliseconds.
+    let began = Instant::now();
+    let listing = loop {
+        let listing = adapter
+            .stream_query("movie", "tt1", None, Some("q2"))
+            .unwrap();
+        if listing.loading == ["a"] || began.elapsed() > Duration::from_secs(2) {
+            break listing;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(listing.loading, ["a"]);
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
     assert_eq!(fake.called("stream", "b", "movie", "tt1"), 2);
@@ -998,6 +1060,9 @@ fn test_an_addon_still_loading_past_the_budget_times_out() {
             .unwrap()
             .complete
     );
+    // "b" and "c" answer at once; the first reply may have gone out with
+    // only the first of them.
+    std::thread::sleep(Duration::from_millis(20));
     *now.lock().unwrap() += STREAM_QUERY_BUDGET;
     let began = Instant::now();
     let listing = adapter
@@ -1490,7 +1555,8 @@ fn test_the_board_plan_keeps_order_and_leaves_no_catalogue_out() {
         .map(|c| c["catalogId"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["slow", "fast"]);
-    assert_eq!(plan[0]["addonId"], "a");
+    // `addonId` names the installation: `id#mark`.
+    assert!(plan[0]["addonId"].as_str().unwrap().starts_with("a#"));
     assert_eq!(plan[0]["name"], "Slow");
 }
 

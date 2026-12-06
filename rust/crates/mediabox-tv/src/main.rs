@@ -13,8 +13,10 @@
 mod textfit;
 mod actions;
 mod appearance;
+mod board_gate;
 mod detail;
 mod fdstore;
+mod gamepad;
 #[cfg(feature = "gl-count")]
 mod glcount;
 #[cfg(test)]
@@ -35,6 +37,7 @@ mod route;
 mod rpc;
 mod screens;
 mod session;
+mod spotlight;
 mod spatial;
 mod state;
 mod video;
@@ -133,6 +136,33 @@ fn prefs_file() -> std::path::PathBuf {
         Some(path) => path.into(),
         None => std::path::Path::new(&state_file()).with_file_name("media-preferences.json"),
     }
+}
+
+/// An episode's still as stremio-web hides it (`Video.less`, `.blurred`):
+/// `filter: blur(0.5rem)` -- 7.5px on the still's 8rem of 120px at 1920 --
+/// kept per picture in `kept`.
+fn spoiler_art(
+    kept: &mut std::collections::HashMap<String, slint::Image>,
+    url: &str,
+    art: &slint::Image,
+) -> slint::Image {
+    if let Some(blurred) = kept.get(url) {
+        return blurred.clone();
+    }
+    let Some(buffer) = art.to_rgba8() else {
+        return art.clone();
+    };
+    let blurred = slint::Image::from_rgba8(images::blurred(&buffer, 0.5 * 15.0, 8.0 * 15.0));
+    if kept.len() >= 128 {
+        kept.clear();
+    }
+    kept.insert(url.to_string(), blurred.clone());
+    blurred
+}
+
+/// The catalogue's "Arayüz" settings, beside its other preferences.
+fn interface_prefs_file() -> std::path::PathBuf {
+    prefs_file().with_file_name("media-interface.json")
 }
 
 /// Which face the home screen and the settings wear (`layout.rs`), beside
@@ -248,6 +278,10 @@ struct App {
     /// lights nothing, and the arrow may still be over the same target when
     /// the wheel comes.
     pointer_over: Option<(pointer::Zone, usize)>,
+    /// What the main button went down on, by what it is rather than where
+    /// (`pointer_identity`): a release or a hold over a place that a load
+    /// has given to another title since is no click and no hold.
+    pointer_pressed_on: Option<String>,
     /// Where a list drawn as a window of rows starts while a pointer is in
     /// use, apart from the remote's focus.
     windows: pointer::Windows,
@@ -279,6 +313,57 @@ struct App {
     /// What that screen keeps for itself: the player a source opens in,
     /// where a film left part-way starts, how the subtitle looks.
     prefs: prefs::MediaPreferences,
+    /// The catalogue's "Arayüz" page (`prefs::InterfacePreferences`).
+    ui_prefs: prefs::InterfacePreferences,
+    /// A spoiler-blurred episode still, by its picture's address.
+    spoilers: std::collections::HashMap<String, slint::Image>,
+    /// The spotlight's backdrops as `.art` shows them, by address and size,
+    /// and its logos cut to their ink.
+    spot_art: std::collections::HashMap<(String, u32, u32), slint::Image>,
+    spot_logos: std::collections::HashMap<String, (slint::Image, slint::Image, f32)>,
+    /// Titles whose account record the spotlight has asked for.
+    spot_asked: std::collections::HashSet<String>,
+    /// The spotlight's catalogue picker, while it is open over "Arayüz".
+    spot_picker: Option<screens::spot_picker::SpotPicker>,
+    /// "Ayarlar > İçerik": the account's content settings as the media core
+    /// last listed them, and where the remote is on the page.
+    content: Option<screens::content::Listing>,
+    content_page: screens::content::ContentPage,
+    /// A change sent and not answered yet: no other is sent meanwhile.
+    content_busy: bool,
+    /// The list's lines, one model for as long as the interface runs, so a
+    /// line that moves glides; and whether its lines glide on this paint.
+    content_items: Rc<slint::VecModel<CtItem>>,
+    content_items_bound: bool,
+    content_glide: bool,
+    /// The state of the settings shown (`Listing::instance`, `revision`).
+    content_instance: Option<String>,
+    content_revision: u64,
+    /// What is shown came from another run of the media core than the one
+    /// before it: the number of the read asked since, whose answer (or a
+    /// later one's) says what the running one holds.
+    content_unsure: Option<u64>,
+    /// What was shown when a dropped line was sent: the drop's own move is
+    /// made at its end only if nothing newer has been shown since.
+    content_drop_shown: (Option<String>, u64),
+    /// The listing as it was when the change under way was sent, and which
+    /// state it was: put back if the change is not known to be kept and
+    /// nothing newer has been shown since.
+    content_before: Option<(screens::content::Listing, (Option<String>, u64))>,
+    /// Whether the change a drop sent has been answered since the drop.
+    content_drop_answered: bool,
+    /// The detail's source lines, one model for as long as the interface
+    /// runs: a line under a pressed button keeps its `TouchArea`, so the
+    /// release reaches it, as later addons' sources come in.
+    detail_source_rows: Rc<slint::VecModel<SourceRow>>,
+    detail_source_rows_bound: bool,
+    /// Which source each of those lines is (the stream as the media core
+    /// sent it): a line may look the same and be another addon's.
+    detail_source_ids: Vec<Value>,
+    /// Its tray's status said louder, and whether for the last catalogue
+    /// (`nudge`, 2.4s).
+    spot_nudge: Option<(bool, Instant)>,
+    spot_nudge_timer: slint::Timer,
     /// The face of the home screen and the settings, and where it is kept.
     layout: layout::Layout,
     interface: std::path::PathBuf,
@@ -408,6 +493,12 @@ struct App {
     /// And the account's record of those titles, for Discover's library and
     /// watched buttons.
     hero_state: std::collections::HashMap<String, model::TitleState>,
+    /// The spotlight title whose library button was pressed before the
+    /// account's word on it came.
+    spot_library_pending: Option<String>,
+    /// "Günün Seçimi"'s slides, kept from paint to paint.
+    spot_model: std::rc::Rc<slint::VecModel<SpotSlide>>,
+    spot_model_bound: bool,
     /// The account's library as the media core last listed it, all of it: the
     /// library screen is built from this, not from the shelves, which carry
     /// only the first few titles of it.
@@ -416,11 +507,32 @@ struct App {
     /// last answered, and the load they belong to (`spawn_loader`).
     board: Vec<model::CatalogRow>,
     board_load: u64,
+    /// The load whose plan of catalogues has come, and the one whose library
+    /// has answered or failed: "not yet" is not "empty".
+    board_planned_load: u64,
+    library_done_load: u64,
+    /// The board asked for from the home screen and not on the panel yet:
+    /// since when (`board_settle`). The keys pressed meanwhile are the
+    /// board's, played on it once it is up.
+    board_gate: board_gate::Gate,
+    board_wait_timer: slint::Timer,
+    /// When the board last went up from the home screen: its first second
+    /// is on the timeline (`board-tiles`).
+    board_up_at: Option<Instant>,
+    /// The board was loaded once the home screen was up.
+    board_prewarmed: bool,
+    /// How each of `board` has answered in this load.
+    board_answered: Vec<spotlight::Answer>,
+    /// The (load, row) whose page "Günün Seçimi" has asked for since.
+    spot_widened: std::collections::HashSet<(u64, usize)>,
     /// The board's load is under way: catalogues that have not answered
     /// keep their empty place (`state::shelves_from`).
     board_pending: bool,
 
     detail_backdrop: Option<String>,
+    /// The title's logo cut to its ink (`images::ink`), and the address it
+    /// was cut from: cut once, not on every paint.
+    detail_logo: Option<(String, slint::Image)>,
     /// When the line along the bottom stops being true. See `say`.
     notice_until: Option<Instant>,
     /// When the Bluetooth glyph goes away.
@@ -428,6 +540,9 @@ struct App {
     /// The volume indicator: until when it is up, and what it shows.
     volume_osd: Option<VolumeOsd>,
     detail_fade: f32,
+    /// A title was opened and its page has not been on the panel yet: the
+    /// next frame drawn lets its entrance run (`detail-entered`).
+    detail_entering: bool,
     /// Bumped every time a detail screen is opened, so an answer for a title
     /// the viewer has already left is dropped instead of overwriting the one
     /// they are looking at.
@@ -487,6 +602,26 @@ impl App {
         {
             self.act_on_live(action);
             return;
+        }
+        // The board asked for and not up yet: its keys wait for it, Back
+        // stays here, anything else is no longer waiting for it.
+        let waiting = self.board_gate.waiting();
+        match self.board_gate.press(action) {
+            board_gate::Press::Held => {
+                mediabox_core::timeline!("board-key", "held={action:?}");
+                return;
+            }
+            board_gate::Press::Cancelled => {
+                self.board_wait_timer.stop();
+                eprintln!("mediabox-tv.board opening cancelled");
+                return;
+            }
+            board_gate::Press::Pass => {
+                if waiting && !self.board_gate.waiting() {
+                    self.board_wait_timer.stop();
+                    eprintln!("mediabox-tv.board opening cancelled");
+                }
+            }
         }
         let intent = actions::intent_for(self.route(), self.modal(), action);
 
@@ -627,6 +762,18 @@ impl App {
                     self.act(InputAction::Back);
                 }
             }
+            // A letter off a field of "İçerik".
+            Route::MediaSettings if self.content_typing() => {
+                if self.content_page.typed('\u{8}') {
+                    self.paint();
+                }
+            }
+            // A letter off the spotlight picker's search.
+            Route::MediaSettings if self.spot_picker.as_ref().is_some_and(|picker| picker.editing) => {
+                if self.spot_picker.as_mut().is_some_and(|picker| picker.typed('\u{8}')) {
+                    self.paint();
+                }
+            }
             // A digit off a wired port's number pad.
             Route::Settings if self.settings.typing_ethernet() => {
                 if self.settings.ethernet.backspace() {
@@ -656,6 +803,28 @@ impl App {
             return;
         }
         match self.route() {
+            // A field of "İçerik": Enter is the field's own -- a name kept,
+            // a tag added.
+            Route::MediaSettings if self.content_typing() => {
+                if c == '\r' || c == '\n' {
+                    if let Some(listing) = self.content.clone() {
+                        let act = self.content_page.select(&listing);
+                        self.content_act(act);
+                    }
+                } else if self.content_page.typed(c) {
+                    self.paint();
+                }
+            }
+            // The spotlight picker's search: Enter is done typing.
+            Route::MediaSettings if self.spot_picker.as_ref().is_some_and(|picker| picker.editing) => {
+                let picker = self.spot_picker.as_mut().expect("open");
+                if c == '\r' || c == '\n' {
+                    picker.editing = false;
+                    self.paint();
+                } else if picker.typed(c) {
+                    self.paint();
+                }
+            }
             Route::Search => {
                 if self.search.typed(c) == screens::search::Press::Edited {
                     self.suggest_soon();
@@ -852,7 +1021,8 @@ impl App {
                 Route::Media => self.media.modal(),
                 Route::Discover => self.discover.modal(),
                 Route::Library => self.library.modal(),
-                Route::MediaSettings => self.media_settings.modal(),
+                // A control's list, or the spotlight's catalogue picker.
+                Route::MediaSettings => self.media_settings.modal() || self.spot_picker.is_some(),
                 Route::Detail => self
                     .detail
                     .as_ref()
@@ -1229,7 +1399,7 @@ impl App {
             (Route::Search, pointer::Zone::Shelves) => self.sync_search_artwork(),
             (Route::Discover, pointer::Zone::Grid) => {
                 if let Ok(row) = usize::try_from(first)
-                    && let Some(page) = self.discover.more_near(row * screens::discover::COLUMNS, 4)
+                    && let Some(page) = self.discover.more_near(row * self.discover.columns, 4)
                 {
                     spawn_discover_page(page);
                 }
@@ -1416,7 +1586,7 @@ impl App {
     fn pointer_point(&mut self, zone: pointer::Zone, index: usize) -> pointer::Aim {
         use pointer::Zone;
         use screens::settings::EditorTarget;
-        let (row, col) = pointer::cell(index);
+        let (row, col) = pointer::cell_in(zone, index);
         match zone {
             Zone::HomeApps | Zone::QuietHome => self.home.point_at(index),
             // Quiet OS keeps the categories on screen under a page; a click
@@ -1477,6 +1647,46 @@ impl App {
                 self.search
                     .point(screens::CatalogTarget::SearchBox, None, Some(index))
             }
+            // The stop's row comes forward; the click takes the stop.
+            Zone::MsStops => {
+                use screens::media_settings::MsTarget;
+                let category = self.media_settings.current();
+                let rows = self
+                    .with_media_context(|context| screens::media_settings::rows(category, context));
+                self.media_settings.point(MsTarget::Control(index / 10), &rows)
+            }
+            // The picker's targets are where the remote goes; the click is
+            // its Ok.
+            Zone::SpotPicker => {
+                use screens::spot_picker::Target;
+                let (entries, picks, _) = self.spot_entries();
+                let Some(picker) = self.spot_picker.as_mut() else {
+                    return pointer::Aim::Refused;
+                };
+                let wanted = match index {
+                    0 => Target::Reset,
+                    1 => Target::Close,
+                    2 => Target::Search,
+                    100..=999 => Target::Remove(index - 100),
+                    _ => Target::Card(index.saturating_sub(1000)),
+                };
+                let rows = picker.rows(&entries, picks.len());
+                let Some((row, column)) = rows.iter().enumerate().find_map(|(r, line)| {
+                    line.iter().position(|t| *t == wanted).map(|c| (r, c))
+                }) else {
+                    return pointer::Aim::Refused;
+                };
+                if picker.editing && wanted != Target::Search {
+                    picker.editing = false;
+                }
+                if (picker.row, picker.column) == (row, column) {
+                    pointer::Aim::Here
+                } else {
+                    picker.row = row;
+                    picker.column = column;
+                    pointer::Aim::Moved
+                }
+            }
             Zone::MsCategories | Zone::MsControls | Zone::MsOptions => {
                 use screens::media_settings::MsTarget;
                 let category = self.media_settings.current();
@@ -1514,6 +1724,21 @@ impl App {
             // The modal's ground takes no focus; its click is Back.
             Zone::Shield => pointer::Aim::Here,
             Zone::MediaMenu => self.media.point_menu(index),
+            Zone::MsContent => self.content_point(index),
+            Zone::SpotButtons => {
+                use screens::media::SpotButton;
+                let button = match index {
+                    0 => SpotButton::Title,
+                    1 => SpotButton::Watch,
+                    2 => SpotButton::Library,
+                    3 => SpotButton::Trailer,
+                    4 => SpotButton::Previous,
+                    5 => SpotButton::Next,
+                    6 => SpotButton::Pause,
+                    slide => SpotButton::Segment(slide.saturating_sub(100)),
+                };
+                self.media.point_spot(button)
+            }
             Zone::PosterDismiss | Zone::PosterMenu => {
                 self.catalog_point(screens::CatalogTarget::Shelf(row, col))
             }
@@ -1807,10 +2032,15 @@ impl App {
             return;
         };
         if !down {
-            let step = self.gesture.target_up(zone, index, context);
+            let mut step = self.gesture.target_up(zone, index, context);
+            let pressed_on = self.pointer_pressed_on.take();
+            if matches!(step, pointer::Step::Click(..)) && self.pointer_identity(zone, index) != pressed_on {
+                step = pointer::Step::Nothing;
+            }
             self.pointer_step(step);
             return;
         }
+        self.pointer_pressed_on = self.pointer_identity(zone, index);
         let step = self.gesture.hit(pointer::Hit::Target(zone, index), context);
         self.pointer_step(step);
         if zone.holds() {
@@ -1841,10 +2071,16 @@ impl App {
         let Some((zone, index)) = self.gesture.holding(id) else {
             return;
         };
+        // The place went to another title while it was held: no hold, and
+        // its release is no click.
+        if self.pointer_identity(zone, index) != self.pointer_pressed_on {
+            self.gesture.cancel();
+            return;
+        }
         // Where it can be told from the target alone, a hold that would mean
         // nothing moves no focus either: the press stays a candidate for a
         // click or a drag, which must leave the focus where it is.
-        let (row, col) = pointer::cell(index);
+        let (row, col) = pointer::cell_in(zone, index);
         let means = match (self.route(), zone) {
             _ if self.here.is_some() => false,
             (Route::Media, pointer::Zone::Shelves) => {
@@ -1876,6 +2112,20 @@ impl App {
         }
     }
 
+    /// What a target is, where a load can give its place to another while a
+    /// press is on it: a board shelf's title (or its "Tümünü Gör") and a
+    /// library title. Elsewhere a place is what it is, and this is nothing.
+    fn pointer_identity(&self, zone: pointer::Zone, index: usize) -> Option<String> {
+        match (self.route(), zone) {
+            (Route::Media, pointer::Zone::Shelves | pointer::Zone::PosterDismiss | pointer::Zone::PosterMenu) => {
+                let (row, column) = pointer::cell_in(zone, index);
+                self.media.identity(row, column)
+            }
+            (Route::Library, pointer::Zone::Grid) => self.library.item_at(index).map(|item| item.id.clone()),
+            _ => None,
+        }
+    }
+
     /// A poster's menu is placed by the focus: the shelf it opens over goes
     /// back to where the focus keeps it.
     fn pointer_menu_lane(&mut self, zone: pointer::Zone, index: usize) {
@@ -1892,6 +2142,13 @@ impl App {
     /// that cannot take the focus is not pressed, and neither is whatever
     /// had the focus.
     fn pointer_click(&mut self, zone: pointer::Zone, index: usize) {
+        // The board asked for and not up yet: a click is on the screen it
+        // lands on, not a key kept for the board. The wait ends here, so
+        // what the click activates is its own target, and only that.
+        if self.board_gate.cancel() {
+            self.board_wait_timer.stop();
+            eprintln!("mediabox-tv.board opening cancelled");
+        }
         match self.pointer_point(zone, index) {
             pointer::Aim::Refused => return,
             // Discover's poster that was not the selected one is selected:
@@ -1943,6 +2200,17 @@ impl App {
                         .accept(InputAction::Ok, input::Origin::Keyboard)
                     {
                         self.act(action);
+                    }
+                }
+            }
+            pointer::Activation::Stop => {
+                let category = self.media_settings.current();
+                let rows = self
+                    .with_media_context(|context| screens::media_settings::rows(category, context));
+                if let Some(row) = rows.get(index / 10) {
+                    let stop = index % 10;
+                    if stop < row.choices.len() && stop != row.selected {
+                        self.pick_media_setting(row.control, stop);
                     }
                 }
             }
@@ -2042,7 +2310,7 @@ impl App {
         match action {
             // The catalogue is not on this screen. It is what this tile is
             // for.
-            state::AppAction::Shelves => self.open_media(),
+            state::AppAction::Shelves => self.open_media_from_home(),
             state::AppAction::Screen(nav) => self.open_screen(nav),
             state::AppAction::LiveTv => self.open_live(),
             // The control plane stops this unit as part of starting the other
@@ -2432,16 +2700,202 @@ impl App {
     /// is in, and the answer replaces it without a word: the remote stays on
     /// the title it was on.
     fn open_media(&mut self) {
-        self.media.set_shelves(self.shelves.clone());
+        self.prepare_media();
+        self.open(Route::Media);
+    }
+
+    fn prepare_media(&mut self) {
+        // Composed afresh: "İzlemeye devam edin" held back while the board
+        // was last on the panel is in its place from the start.
+        self.media.unpresent();
+        if !self.board.is_empty() {
+            self.shelves = self.compose_shelves();
+        }
+        self.media.set_shelves(self.board_shelves());
         self.media.arrive();
         if let Some(window) = self.window.upgrade() {
             window.set_media_rails(slint::ModelRc::from(self.media.rails()));
         }
-        self.open(Route::Media);
         if !self.loading {
             self.loading = true;
-            spawn_loader();
+            spawn_loader(self.ui_prefs.spotlight.clone());
         }
+    }
+
+    /// The board from the home screen's tile. It goes up whole: until its
+    /// first screen -- the shelves on it, "İzlemeye devam edin" there or
+    /// known not to be, their posters that are on disk, "Günün Seçimi" --
+    /// is in, the home screen stays, and never longer than `board_gate::WAIT`. What
+    /// has to come over the network goes up as it comes, in its place.
+    fn open_media_from_home(&mut self) {
+        let at = Instant::now();
+        self.prepare_media();
+        let prepared = at.elapsed();
+        let ready = self.board_first_screen();
+        let checked = at.elapsed();
+        if ready {
+            self.board_art_state("open");
+            self.board_up_at = Some(Instant::now());
+            self.open(Route::Media);
+            mediabox_core::timeline!(
+                "board-open",
+                "ready=1 prepare_us={} check_us={} paint_us={}",
+                prepared.as_micros(),
+                (checked - prepared).as_micros(),
+                (at.elapsed() - checked).as_micros()
+            );
+            return;
+        }
+        mediabox_core::timeline!("board-open", "ready=0 prepare_us={} check_us={}", prepared.as_micros(), (checked - prepared).as_micros());
+        self.board_gate.begin(Instant::now());
+        self.board_wait_timer.start(slint::TimerMode::SingleShot, board_gate::WAIT, || {
+            with_app(|app| {
+                app.board_settle(true);
+            })
+        });
+        self.board_want_art();
+    }
+
+    /// The board, once its first screen is in or the wait is over: put up,
+    /// and the keys pressed meanwhile played on it. True when it went up.
+    fn board_settle(&mut self, deadline: bool) -> bool {
+        if !self.board_gate.waiting() {
+            return false;
+        }
+        let home = matches!(self.route(), Route::Home | Route::Boot);
+        let ready = home && self.board_first_screen();
+        match self.board_gate.settle(ready, deadline, home) {
+            board_gate::Settle::Idle => false,
+            board_gate::Settle::Wait => {
+                self.board_want_art();
+                false
+            }
+            board_gate::Settle::Cancelled => {
+                self.board_wait_timer.stop();
+                eprintln!("mediabox-tv.board opening cancelled");
+                false
+            }
+            board_gate::Settle::Up { ready, waited, keys } => {
+                self.board_wait_timer.stop();
+                eprintln!("mediabox-tv.board up ready={ready} waited_ms={} keys={}", waited.as_millis(), keys.len());
+                self.board_art_state("up");
+                self.board_up_at = Some(Instant::now());
+                self.open(Route::Media);
+                for key in keys {
+                    self.act(key);
+                }
+                true
+            }
+        }
+    }
+
+    /// Where each picture of the board's first screen is, on the timeline:
+    /// held (decoded, in memory), pending (asked for), disk (on disk, not
+    /// asked for), absent (to be downloaded) or failed.
+    fn board_art_state(&self, at: &str) {
+        if !mediabox_core::timeline::enabled() {
+            return;
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for key in self.board_first_posters() {
+            *counts.entry(self.images.state(&key)).or_insert(0u32) += 1;
+        }
+        mediabox_core::timeline!("board-art", "at={at} row={} {:?}", self.media.row(), counts);
+    }
+
+    /// Asks for what the board's first screen shows while it is not up:
+    /// its posters (`sync_artwork`) and "Günün Seçimi"'s pictures.
+    fn board_want_art(&mut self) {
+        self.media.sync_artwork(&mut self.images, &self.views);
+        // Where the keys pressed meanwhile will take the remote is past the
+        // window around where it is now: asked for too.
+        for key in self.board_first_posters() {
+            self.images.want(&key);
+        }
+        if let Some(window) = self.window.upgrade() {
+            self.paint_spotlight(&window);
+        }
+    }
+
+    /// Whether the board's first screen can go up as it will stay.
+    fn board_first_screen(&self) -> bool {
+        use spotlight::Answer;
+        let planned = !self.board.is_empty() || (self.board_planned_load != 0 && self.board_planned_load == self.board_load);
+        let library = self.library_listing.is_some()
+            || (self.library_done_load != 0 && self.library_done_load == self.board_load);
+        if !planned || !library {
+            return false;
+        }
+        let plan = state::plan_catalogues(&self.board);
+        let answered = self.plan_answered();
+        // A catalogue has its say when it has answered, or still has what
+        // it showed before (it is shown until it answers again).
+        let settled = |row: &usize| {
+            answered.get(*row).is_some_and(|answer| *answer != Answer::Waiting)
+                || plan.get(*row).is_some_and(|shelf| !shelf.items.is_empty())
+        };
+        let prefs = &self.ui_prefs.spotlight;
+        let picks = if prefs.enabled { spotlight::picks(&plan, prefs) } else { Vec::new() };
+        let hidden = spotlight::hidden_rows(&plan, &picks, &answered, prefs);
+        // The shelves the first screen shows, as the posters are looked at
+        // (`first_window`: where the remote is kept, the keys kept): their
+        // catalogues. Before the board has shelves, the first ones laid
+        // out -- one that answered with nothing is not one of them
+        // (`state::laid_out`) -- as many more as the Downs kept take it.
+        let reach = self.board_gate.reach();
+        let shown = self.media.first_screen_shelves(reach);
+        let laid: Vec<usize> = (0..plan.len())
+            .filter(|row| {
+                !hidden.contains(row)
+                    && !(plan[*row].items.is_empty()
+                        && answered.get(*row).is_some_and(|answer| *answer != Answer::Waiting))
+            })
+            .collect();
+        let first: Vec<usize> = if shown.is_empty() {
+            laid.into_iter().take(screens::shelves::FIRST_ROWS + reach.down).collect()
+        } else {
+            laid.into_iter().filter(|row| shown.contains(&screens::shelves::shelf_key(&plan[*row]))).collect()
+        };
+        let catalogues: Vec<bool> = picks.iter().copied().chain(first).map(|row| settled(&row)).collect();
+        // "Günün Seçimi"'s first slide: its backdrop and its logo.
+        let slides = self.spotlight_slides();
+        let index = self.media.spot.as_ref().map_or(0, |spot| spot.index);
+        let slide: Vec<images::Key> = slides
+            .get(index)
+            .or(slides.first())
+            .map(|item| {
+                let backdrop = item.background.as_deref().map(|url| images::Key::new(url, state::BACKDROP_WIDTH));
+                let logo = item.logo.as_deref().map(|url| images::Key::new(url, LOGO_WIDTH));
+                backdrop.into_iter().chain(logo).collect()
+            })
+            .unwrap_or_default();
+        let screen = board_gate::FirstScreen { planned, library, catalogues: &catalogues };
+        board_gate::ready(
+            &screen,
+            self.board_first_posters().iter().chain(&slide).map(|key| self.images.settled(key)),
+        )
+    }
+
+    /// The posters of the board's first screen, as the keys pressed while it
+    /// comes will leave it.
+    fn board_first_posters(&self) -> Vec<images::Key> {
+        let reach = self.board_gate.reach();
+        self.media
+            .first_screen_posters(reach)
+            .map(|url| images::Key::new(url, state::POSTER_WIDTH))
+            .collect()
+    }
+
+    /// Once the home screen is up, the board is loaded as opening it would
+    /// load it, so that it is in when it is opened. Once per run.
+    fn prewarm_board(&mut self) {
+        if self.board_prewarmed || self.loading || !self.board.is_empty() {
+            return;
+        }
+        self.board_prewarmed = true;
+        eprintln!("mediabox-tv.board loading behind the home screen");
+        self.loading = true;
+        spawn_loader(self.ui_prefs.spotlight.clone());
     }
 
     fn act_on_media(&mut self, intent: Intent) {
@@ -2471,6 +2925,7 @@ impl App {
                             }
                         }
                     },
+                    Zone::Spotlight => self.press_spotlight(),
                     Zone::Shelves => {
                         if let Some(more) = self.media.focused_more().cloned() {
                             self.see_all(more);
@@ -2493,6 +2948,334 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The board's shelves: every one, but -- with "Günün Seçimi" on and its
+    /// rows switched off -- not those of the catalogues it shows titles from
+    /// (`spotlight_hides_row`).
+    fn board_shelves(&self) -> Vec<state::Shelf> {
+        let plan = state::plan_catalogues(&self.board);
+        let picks = spotlight::picks(&plan, &self.ui_prefs.spotlight);
+        let places = self.plan_to_shelves();
+        let hidden: Vec<usize> = spotlight::hidden_rows(&plan, &picks, &self.plan_answered(), &self.ui_prefs.spotlight)
+            .into_iter()
+            .filter_map(|row| places[row])
+            .collect();
+        self.shelves
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !hidden.contains(at))
+            .map(|(_, shelf)| shelf.clone())
+            .collect()
+    }
+
+    /// The catalogues "Günün Seçimi" now takes its titles from, asked again
+    /// for a whole page where the board has only a shelf of them (they were
+    /// not its choice when the board was loaded): answered as the board's
+    /// own rows are, and only if this load is still the board's.
+    fn widen_spotlight_rows(&mut self) {
+        if !self.ui_prefs.spotlight.enabled {
+            return;
+        }
+        let plan = state::plan_catalogues(&self.board);
+        let rows: Vec<usize> = self
+            .board
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.addon_id != model::LIBRARY_ADDON_ID)
+            .map(|(at, _)| at)
+            .collect();
+        let load = self.board_load;
+        for pick in spotlight::picks(&plan, &self.ui_prefs.spotlight) {
+            let Some(&index) = rows.get(pick) else { continue };
+            let row = self.board[index].clone();
+            // Exactly a shelf's worth: the answer may have been cut there.
+            // Fewer is the whole answer; more, a page already. Asked once a
+            // load: a page of exactly a shelf's worth is asked no more.
+            if row.items.len() != state::RAIL_LIMIT || !self.spot_widened.insert((load, index)) {
+                continue;
+            }
+            detached("mediabox-tv-spotlight-row", async move {
+                let client = rpc::Client::new(socket_path());
+                let Ok(found) = client.catalog_row(&row.kind, &row.catalog_id, &row.addon_id, SPOTLIGHT_PAGE).await
+                else {
+                    // What the board has stands.
+                    return;
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| {
+                        let same = app.board.get(index).is_some_and(|held| {
+                            held.addon_id == row.addon_id && held.kind == row.kind && held.catalog_id == row.catalog_id
+                        });
+                        if same && found.items.len() > row.items.len() {
+                            app.board_row(load, index, Ok(found.items));
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    /// How each of `state::plan_catalogues(&self.board)` has answered in
+    /// this load; once it is over, every one not failed has.
+    fn plan_answered(&self) -> Vec<spotlight::Answer> {
+        use spotlight::Answer;
+        self.board
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.addon_id != model::LIBRARY_ADDON_ID)
+            .map(|(at, _)| match self.board_answered.get(at).copied().unwrap_or(Answer::Waiting) {
+                Answer::Waiting if !self.board_pending => Answer::Ready,
+                answer => answer,
+            })
+            .collect()
+    }
+
+    /// The places in `self.shelves` of `state::plan_catalogues(&self.board)`,
+    /// row by row (the plan names each by its installation, the shelves by
+    /// the media core's `addonId`).
+    fn plan_to_shelves(&self) -> Vec<Option<usize>> {
+        state::plan_rows(&self.board)
+            .map(|row| {
+                let key = Some(prefs::CatalogKey {
+                    addon: row.addon_id.clone(),
+                    kind: row.kind.clone(),
+                    id: row.catalog_id.clone(),
+                });
+                self.shelves.iter().position(|shelf| spotlight::key(shelf) == key)
+            })
+            .collect()
+    }
+
+    /// The spotlight's titles, while it is on and has any: from the
+    /// catalogues chosen on the board's plan, each as its catalogue answered
+    /// it -- all of the answer, not only the shelf's first titles.
+    fn spotlight_slides(&self) -> Vec<state::Item> {
+        if !self.ui_prefs.spotlight.enabled {
+            return Vec::new();
+        }
+        let plan = state::plan_catalogues(&self.board);
+        spotlight::slides(&plan, &spotlight::picks(&plan, &self.ui_prefs.spotlight), &self.plan_answered())
+            .into_iter()
+            .map(|(row, at)| plan[row].items[at].clone())
+            .collect()
+    }
+
+    /// "Günün Seçimi" on the board: each title as its `Slide` shows it, and
+    /// the buttons of the one on.
+    fn paint_spotlight(&mut self, window: &MediaBoxWindow) {
+        use screens::media::SpotButton;
+        let items = self.spotlight_slides();
+        let index = self.media.spot.as_ref().map_or(0, |spot| spot.index).min(items.len().saturating_sub(1));
+        let mut buttons = vec![SpotButton::Title, SpotButton::Watch, SpotButton::Library];
+        if items.get(index).is_some_and(|item| item.trailer.is_some()) {
+            buttons.push(SpotButton::Trailer);
+        }
+        buttons.push(SpotButton::Previous);
+        buttons.extend((0..items.len()).map(SpotButton::Segment));
+        buttons.extend([SpotButton::Next, SpotButton::Pause]);
+        self.media.set_spotlight(items.len(), buttons);
+
+        // The hero's size in the window's logical pixels (@hero-height), and
+        // its backdrops made at half that.
+        let size = window.window().size().to_logical(window.window().scale_factor());
+        let (vw, vh) = (size.width, size.height);
+        let metrics = window.global::<Metrics>();
+        let rem = metrics.get_rem();
+        let hero_h = (vh * 0.62).min(vw * 0.56).clamp(rem * 38.0, rem * 56.0);
+        // Half the panel's own pixels, zoomed or not: under the zoom the
+        // logical hero is smaller but drawn as large.
+        let half = metrics.get_zoom() / 2.0;
+        let hero_w = vw - metrics.get_scrollbar();
+        let (art_w, art_h) = ((hero_w * half).round() as u32, (hero_h * half).round() as u32);
+
+        let mut model = Vec::with_capacity(items.len());
+        for (k, item) in items.iter().enumerate() {
+            let mut slide = SpotSlide {
+                name: item.title.clone().into(),
+                year: item.year.clone().unwrap_or_default().into(),
+                runtime: item.runtime.clone().unwrap_or_default().into(),
+                rating: item.rating.clone().unwrap_or_default().into(),
+                // `t(label)`: the genres in the interface's language.
+                genres: item.genres.iter().map(|g| detail::genre_in_turkish(g)).collect::<Vec<_>>().join(", ").into(),
+                description: item.summary.clone().unwrap_or_default().into(),
+                ..Default::default()
+            };
+            // The one on and the next are what `useCarousel` has loaded.
+            let near = k == index || k == (index + 1) % items.len().max(1);
+            if let Some(url) = item.background.as_deref().filter(|_| near) {
+                let kept = (url.to_string(), art_w, art_h);
+                if let Some(art) = self.spot_art.get(&kept) {
+                    slide.art = art.clone();
+                } else {
+                    let key = images::Key::new(url, state::BACKDROP_WIDTH);
+                    self.images.want(&key);
+                    if let Some(buffer) = self.images.get(&key).and_then(|art| art.to_rgba8()) {
+                        let art = slint::Image::from_rgba8(images::spotlight_art(
+                            &buffer,
+                            art_w,
+                            art_h,
+                            5.5 * rem * half,
+                            rem * half,
+                        ));
+                        if self.spot_art.len() >= 12 {
+                            self.spot_art.clear();
+                        }
+                        self.spot_art.insert(kept, art.clone());
+                        slide.art = art;
+                    }
+                }
+            }
+            if let Some(url) = item.logo.as_deref().filter(|url| near && !url.is_empty()) {
+                // Its shadow's blur is in the viewport's pixels, so it is
+                // made again for another rem.
+                let kept = format!("{url}#{}", (rem * 8.0).round());
+                if let Some((logo, shadow, pad)) = self.spot_logos.get(&kept) {
+                    slide.logo = logo.clone();
+                    slide.shadow = shadow.clone();
+                    slide.shadow_pad = *pad;
+                } else {
+                    let key = images::Key::new(url, LOGO_WIDTH);
+                    self.images.want(&key);
+                    if let Some(buffer) = self.images.get(&key).and_then(|logo| logo.to_rgba8()) {
+                        let ink = images::ink(&buffer).unwrap_or(buffer);
+                        // `--logo-height` (Slide.less): min(7.5rem, 26rem /
+                        // ratio, 13.2rem / sqrt(ratio)); the shadow's 14px
+                        // blur, a deviation of 7px, at that height.
+                        let (w, h) = (ink.width() as f32, ink.height().max(1) as f32);
+                        let ratio = (w / h).max(0.01);
+                        let logo_h = (rem * 7.5).min(rem * 26.0 / ratio).min(rem * 13.2 / ratio.sqrt());
+                        let (shadow, pad) = images::logo_shadow(&ink, 7.0 * h / logo_h.max(1.0));
+                        let entry =
+                            (slint::Image::from_rgba8(ink), slint::Image::from_rgba8(shadow), pad as f32 / h);
+                        if self.spot_logos.len() >= 24 {
+                            self.spot_logos.clear();
+                        }
+                        self.spot_logos.insert(kept, entry.clone());
+                        (slide.logo, slide.shadow, slide.shadow_pad) = entry;
+                    }
+                }
+            }
+            if k == index {
+                match self.hero_state.get(&item.id) {
+                    Some(state) => {
+                        slide.library =
+                            if state.in_library { "remove-from-library" } else { "add-to-library" }.into();
+                    }
+                    None if !item.local && self.spot_asked.insert(item.id.clone()) => {
+                        spawn_hero(item.kind.clone(), item.id.clone(), true);
+                    }
+                    None => {}
+                }
+            }
+            model.push(slide);
+        }
+        let spot = self.media.spot.clone().unwrap_or_default();
+        let name = |button: SpotButton| match button {
+            SpotButton::Title => "title".to_string(),
+            SpotButton::Watch => "watch".to_string(),
+            SpotButton::Library => "library".to_string(),
+            SpotButton::Trailer => "trailer".to_string(),
+            SpotButton::Previous => "previous".to_string(),
+            SpotButton::Segment(k) => format!("seg{k}"),
+            SpotButton::Next => "next".to_string(),
+            SpotButton::Pause => "pause".to_string(),
+        };
+        // One model for as long as the interface runs, its rows changed in
+        // place: a new model is new slides to Slint, made afresh in the state
+        // they end in, and none of the crossfade, the zoom or the slide's
+        // own coming in would play.
+        use slint::Model as _;
+        let slides_model = self.spot_model.clone();
+        if slides_model.row_count() == model.len() {
+            for (row, slide) in model.into_iter().enumerate() {
+                if slides_model.row_data(row).as_ref() != Some(&slide) {
+                    slides_model.set_row_data(row, slide);
+                }
+            }
+        } else {
+            slides_model.set_vec(model);
+        }
+        if !self.spot_model_bound {
+            self.spot_model_bound = true;
+            window.set_media_spot_slides(slint::ModelRc::from(slides_model));
+        }
+        window.set_media_spot_index(spot.index as i32);
+        // `stopped`: paused, or the board not the screen on.
+        window.set_media_spot_stopped(spot.paused || self.route() != Route::Media);
+        // The slide's actions, as its row draws them; the title and the
+        // pager are drawn where they are.
+        window.set_media_spot_buttons(strings(
+            spot.buttons
+                .iter()
+                .filter(|b| matches!(b, SpotButton::Watch | SpotButton::Library | SpotButton::Trailer))
+                .map(|button| name(*button)),
+        ));
+        window.set_media_spot_at(self.media.spot_button().map(name).unwrap_or_default().into());
+    }
+
+    /// Ok on a button of the spotlight: the title's page (where it is
+    /// watched from, as `İzle` leads to its streams), the library, its
+    /// trailer, or the pager's.
+    fn press_spotlight(&mut self) {
+        use screens::media::SpotButton;
+        let slides = self.spotlight_slides();
+        let Some(button) = self.media.spot_button() else {
+            return;
+        };
+        let index = self.media.spot.as_ref().map_or(0, |spot| spot.index);
+        let Some(item) = slides.get(index).cloned() else {
+            return;
+        };
+        match button {
+            // `getMetaDetailsHref` and `metaDetailsStreams` /
+            // `metaDetailsVideos`: the title's page, where its streams or
+            // its episodes are.
+            SpotButton::Title | SpotButton::Watch => self.open_detail_for(&item),
+            SpotButton::Segment(slide) => {
+                if self.media.show_slide(slide) {
+                    self.paint();
+                }
+            }
+            SpotButton::Library => {
+                let Some(state) = self.hero_state.get(&item.id) else {
+                    // The account has not said yet: ask, and toggle when it
+                    // answers.
+                    self.spot_library_pending = Some(item.id.clone());
+                    if !item.local {
+                        spawn_hero(item.kind.clone(), item.id.clone(), true);
+                    }
+                    return;
+                };
+                let change = serde_json::json!({
+                    "type": item.kind,
+                    "id": item.id,
+                    "name": item.title,
+                    "poster": item.poster,
+                    "inLibrary": !state.in_library,
+                });
+                spawn_preview_change("library", item.id.clone(), change);
+            }
+            SpotButton::Trailer => {
+                if let Some(id) = item.trailer.clone() {
+                    spawn_open(format!("https://www.youtube.com/tv#/watch?v={id}"));
+                }
+            }
+            SpotButton::Previous => {
+                self.media.turn(-1, true);
+                self.paint();
+            }
+            SpotButton::Next => {
+                self.media.turn(1, true);
+                self.paint();
+            }
+            SpotButton::Pause => {
+                if let Some(spot) = self.media.spot.as_mut() {
+                    spot.paused = !spot.paused;
+                }
+                self.paint();
+            }
         }
     }
 
@@ -2551,13 +3334,25 @@ impl App {
         }
         if let Some(state) = state {
             self.hero_state.insert(meta.id.clone(), state);
+            // "Kitaplığa Ekle" pressed in the spotlight before the account
+            // had said where the title stands: done now.
+            if self.spot_library_pending.as_deref() == Some(meta.id.as_str()) {
+                self.spot_library_pending = None;
+                if self.route() == Route::Media && self.media.spot_button() == Some(screens::media::SpotButton::Library) {
+                    self.hero_meta.insert(meta.id.clone(), meta);
+                    self.press_spotlight();
+                    return;
+                }
+            }
         }
         let focused = match self.route() {
             Route::Library => self.library.focused(),
             Route::Discover => self.discover.focused(),
             _ => None,
         }
-        .is_some_and(|item| item.id == meta.id);
+        .is_some_and(|item| item.id == meta.id)
+            // The spotlight's title on: its library button waits for it.
+            || (self.route() == Route::Media && self.spot_asked.contains(&meta.id));
         self.hero_meta.insert(meta.id.clone(), meta);
         if focused {
             self.paint();
@@ -2594,7 +3389,7 @@ impl App {
                                 shelf.items.retain(|other| other.id != item.id);
                             }
                         }
-                        self.media.set_shelves(self.shelves.clone());
+                        self.media.set_shelves(self.board_shelves());
                         if let Some(window) = self.window.upgrade() {
                             window.set_media_rails(slint::ModelRc::from(self.media.rails()));
                         }
@@ -2624,11 +3419,34 @@ impl App {
             Zone::Shelves => 0,
             Zone::Places => 1,
             Zone::Search => 2,
+            Zone::Spotlight => 3,
         });
+        self.paint_spotlight(window);
         window.set_media_place(self.media.place as i32);
         window.set_media_places(strings(PLACES.iter().map(|p| p.icon().to_string())));
         window.set_media_menu(strings(screens::media::MENU.iter().map(|act| act.label().to_string())));
         window.set_media_menu_line(self.media.menu.map(|line| line as i32).unwrap_or(-1));
+        // The board's first second from the home screen, on the timeline:
+        // which of its first screen's tiles have no picture, and why.
+        if mediabox_core::timeline::enabled()
+            && self.board_up_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            let mut why = std::collections::BTreeMap::new();
+            let empty = self.media.first_screen_empty(board_gate::Reach::default());
+            for (_, _, url) in &empty {
+                *why.entry(self.images.state(&images::Key::new(url, state::POSTER_WIDTH))).or_insert(0u32) += 1;
+            }
+            mediabox_core::timeline!(
+                "board-tiles",
+                "presented={} row={} empty={} rows={:?} {:?}",
+                self.media.presented(),
+                self.media.row(),
+                empty.len(),
+                empty.iter().map(|(row, ..)| *row).collect::<std::collections::BTreeSet<_>>(),
+                why
+            );
+        }
+        self.media.present();
     }
 
     // ------------------------------------------------------------- the search
@@ -2837,7 +3655,7 @@ impl App {
             }
             Err(why) => self.say(format!("Stremio hesabına yazılamadı — {why}")),
         }
-        if self.route() == Route::Discover {
+        if matches!(self.route(), Route::Discover | Route::Media) {
             self.paint();
         }
     }
@@ -2912,7 +3730,7 @@ impl App {
         window.set_discover_button(discover.button as i32);
         window.set_discover_picker(discover.picker.map(|p| p as i32).unwrap_or(-1));
         window.set_discover_index(discover.index as i32);
-        window.set_discover_columns(screens::discover::COLUMNS as i32);
+        window.set_discover_columns(self.discover.columns as i32);
         window.set_discover_loading(discover.loading);
         window.set_discover_ended(discover.ended);
         let note = match (&discover.error, discover.ended, discover.items.is_empty()) {
@@ -2920,17 +3738,37 @@ impl App {
             (Some(why), _, false) => format!("Sonraki sayfa yüklenemedi — {why}"),
             (None, true, true) => "Bu filtrede başlık yok. Başka bir tür ya da katalog seçin.".into(),
             (None, true, false) => String::new(),
+            // No catalogue to show: stremio-web's `NO_CATALOG_SELECTED`.
+            _ if discover.catalogs.is_empty() && discover.catalogs_known => "Seçilen katalog yok!".into(),
             _ if discover.catalogs.is_empty() => "Kataloglar yükleniyor…".into(),
             _ => String::new(),
         };
         window.set_discover_note(note.into());
-        let anchor = self.grid_anchor(self.discover.index, screens::discover::COLUMNS);
+        let anchor = self.grid_anchor(self.discover.index, self.discover.columns);
         let tiles = grid_posters(
             &mut self.images,
             &self.discover.items,
             anchor,
-            screens::discover::COLUMNS,
+            self.discover.columns,
+            true,
         );
+        // `metaItem.watched`: the account's library says which of a
+        // catalogue's titles were watched.
+        let watched: std::collections::HashSet<&str> = self
+            .library
+            .sections
+            .iter()
+            .flat_map(|section| section.items.iter())
+            .filter(|item| item.record.as_ref().is_some_and(|r| r.times_watched > 0))
+            .map(|item| item.id.as_str())
+            .collect();
+        let tiles: Vec<PosterItem> = tiles
+            .into_iter()
+            .map(|mut tile| {
+                tile.watched = tile.watched || watched.contains(tile.id.as_str());
+                tile
+            })
+            .collect();
         window.set_discover_items(slint::ModelRc::new(slint::VecModel::from(tiles)));
 
         // The record: the grid's focused title, or the one the remote was last
@@ -2952,27 +3790,26 @@ impl App {
         // cast, then both. The account's record only sets the buttons.
         let state = self.hero_state.get(&item.id).cloned();
         window.set_discover_title(item.title.clone().into());
+        // `Facts`: the year, the runtime, then the rating by IMDb's mark.
         let mut facts: Vec<String> = Vec::new();
-        if let Some(runtime) = item.runtime.clone() {
-            facts.push(runtime);
-        }
         if let Some(year) = item.year.clone() {
             facts.push(year);
+        }
+        if let Some(runtime) = item.runtime.clone() {
+            facts.push(runtime);
         }
         if let Some(rating) = item.rating.clone() {
             facts.push(rating);
         }
         window.set_discover_facts(strings(facts.into_iter()));
         window.set_discover_imdb(item.rating.is_some());
-        // Set as the reference sets them, in fractions of the width: the
-        // record is 16.4% wide inside its padding, the summary 0.68% high a
-        // line, the chips 0.69% with 1.57% of padding, 0.4% apart.
+        // Set as the reference sets them, in its rem: the record 23.5rem wide
+        // inside its padding, what it is about 1rem a letter, the chips 1rem
+        // with 1.25rem either side, 0.75rem apart.
         let summary = item.summary.clone().unwrap_or_default();
-        window.set_discover_summary(strings(
-            textfit::wrap_words(&summary, 0.164 / 0.0068, 6).into_iter(),
-        ));
+        window.set_discover_summary(strings(textfit::wrap_words(&summary, 23.5, 5).into_iter()));
         let chips = |items: Vec<String>| {
-            let lines = textfit::chip_lines(&items, 0.164 / 0.0069, 0.0157 / 0.0069, 0.004 / 0.0069);
+            let lines = textfit::chip_lines(&items, 23.5, 2.5, 0.75);
             let rows: Vec<slint::ModelRc<slint::SharedString>> =
                 lines.into_iter().map(|line| strings(line.into_iter())).collect();
             slint::ModelRc::new(slint::VecModel::from(rows))
@@ -3179,8 +4016,11 @@ impl App {
             window.set_detail_art_a(blank.clone());
             window.set_detail_art_b(blank.clone());
             window.set_detail_poster(blank.clone());
-            window.set_detail_logo(blank);
+            window.set_detail_logo(blank.clone());
+            window.set_detail_art_frosted(blank);
+            window.set_detail_entered(false);
         }
+        self.detail_entering = true;
         self.open(Route::Detail);
         spawn_detail_load(self.epoch, kind, id);
     }
@@ -3348,7 +4188,20 @@ impl App {
                 // Addons still loading are asked again, as Stremio waits on
                 // each addon rather than on the slowest: for as long as any is
                 // loading, within the interface's bound.
-                if sources_owed(&listing.loading, started.elapsed()) {
+                let owed = sources_owed(&listing.loading, started.elapsed());
+                // When the column changes, and how far it has come: the
+                // opening's sources against stremio-web's, read off the
+                // journal (ms since the discovery's first ask; the frame
+                // that draws it follows within one refresh).
+                eprintln!(
+                    "mediabox-tv.detail sources {} {} {} at {} ms, {} loading",
+                    detail.kind,
+                    episode.as_deref().unwrap_or(&detail.id),
+                    listing.streams.len(),
+                    started.elapsed().as_millis(),
+                    listing.loading.len()
+                );
+                if owed {
                     spawn_sources(
                         self.epoch,
                         panel,
@@ -3365,10 +4218,17 @@ impl App {
                         listing.loading.join(", ")
                     );
                 }
-                if !detail.sources_answered {
+                let changed = if !detail.sources_answered {
                     detail.sources_answered = true;
                     detail.take_streams(*listing, raw);
-                } else if !detail.take_late_streams(*listing, raw) {
+                    true
+                } else {
+                    detail.take_late_streams(*listing, raw)
+                };
+                // The loading line stops with the last addon, or with the
+                // interface's bound.
+                detail.pending &= owed;
+                if !changed {
                     // The source the buttons are about is the same one: its
                     // plan stands.
                     self.paint();
@@ -3414,7 +4274,12 @@ impl App {
             Ok(DetailAnswer::Watch(watch)) => detail.take_watch(*watch),
             // The record did not come. The seed stays on the panel, which is
             // the point of having one.
-            Err(why) => eprintln!("mediabox-tv.detail record unavailable: {why}"),
+            Err(why) => {
+                eprintln!("mediabox-tv.detail record unavailable: {why}");
+                // The page stands on what the catalogue said rather than
+                // on its placeholder for good.
+                detail.record_loaded = true;
+            }
         }
 
         self.analyse();
@@ -3653,7 +4518,8 @@ impl App {
         if let Some(window) = self.window.upgrade() {
             window.set_detail_note("Oynatılıyor…".into());
         }
-        spawn_play_here(url, raw, name, runtime, start, watch, opening);
+        let panel = self.detail.as_ref().map_or(0, |detail| detail.panel);
+        spawn_play_here(url, raw, name, runtime, start, watch, opening, panel);
         // The film covers the panel — the video window sits above the primary —
         // so the screen behind it is the one a remote should already be on when
         // it comes back.
@@ -5472,6 +6338,9 @@ impl App {
         self.media_settings.enter();
         self.open(Route::MediaSettings);
         spawn_subtitle_preferences(self.subtitle_generation);
+        // What the account keeps of its content, read afresh: another
+        // device may have changed it.
+        spawn_content(None, None);
     }
 
     /// The subtitle settings the control plane keeps, as it answered. An
@@ -5493,8 +6362,13 @@ impl App {
         let audio = self.audio_status();
         let output = self.output_status();
         let session = screens::account::Session::from_status(self.status.as_ref());
+        let plan = state::plan_catalogues(&self.board);
+        let picks = spotlight::picks(&plan, &self.ui_prefs.spotlight);
         f(&screens::media_settings::Context {
             prefs: &self.prefs,
+            ui: &self.ui_prefs,
+            spotlight_value: spotlight::value(&plan, &picks),
+            spotlight_many: picks.len() > 1,
             audio: audio.as_ref(),
             output: output.as_ref(),
             subtitle_language: self.now.subtitle_preference.as_deref(),
@@ -5508,7 +6382,14 @@ impl App {
 
     fn act_on_media_settings(&mut self, intent: Intent) {
         use screens::media_settings::Step;
+        if self.spot_picker.is_some() {
+            self.act_on_spot_picker(intent);
+            return;
+        }
         let category = self.media_settings.current();
+        if category == screens::media_settings::Category::Content && self.act_on_content(intent) {
+            return;
+        }
         let rows = self.with_media_context(|context| screens::media_settings::rows(category, context));
         let step = match intent {
             Intent::Move(dx, dy) => self.media_settings.step(dx, dy, &rows),
@@ -5556,6 +6437,23 @@ impl App {
             return;
         }
         match control {
+            Control::Language => {
+                if let Some((code, _)) = prefs::LANGUAGES.get(index) {
+                    if self.ui_prefs.language != *code {
+                        self.ui_prefs.language = code.to_string();
+                        self.apply_language();
+                        self.keep_ui_prefs();
+                    }
+                }
+            }
+            Control::Zoom => {
+                if let Some(scale) = prefs::INTERFACE_SCALES.get(index).copied() {
+                    if self.ui_prefs.scale != scale {
+                        self.ui_prefs.scale = scale;
+                        self.keep_ui_prefs();
+                    }
+                }
+            }
             Control::SubtitleLanguage => {
                 let language = language_pick(index);
                 if language != self.now.subtitle_preference {
@@ -5595,6 +6493,24 @@ impl App {
             }
             Control::AutoSync => self.toggle_subtitle_auto_sync(),
             Control::ShowIncompatible => self.toggle_subtitle_show_incompatible(),
+            Control::Spotlight => {
+                self.ui_prefs.spotlight.enabled = !self.ui_prefs.spotlight.enabled;
+                self.keep_ui_prefs();
+                self.widen_spotlight_rows();
+            }
+            Control::SpotlightRows => {
+                self.ui_prefs.spotlight.show_rows = !self.ui_prefs.spotlight.show_rows;
+                self.keep_ui_prefs();
+            }
+            Control::HideSpoilers => {
+                self.ui_prefs.hide_spoilers = !self.ui_prefs.hide_spoilers;
+                self.keep_ui_prefs();
+            }
+            Control::Gamepad => {
+                self.ui_prefs.gamepad = !self.ui_prefs.gamepad;
+                self.keep_ui_prefs();
+            }
+            Control::SpotlightCatalogs | Control::SpotlightPreview => self.open_spotlight_picker(),
             Control::SignIn => self.run(Action::OpenAccount),
             Control::SignOut => self.open_sheet(Sheet::confirm(Action::SignOut, Action::SignOut.question())),
             other => {
@@ -5604,6 +6520,312 @@ impl App {
                 }
             }
         }
+    }
+
+    /// What the spotlight's preview card shows (`PreviewCard`): its first
+    /// title's backdrop and logo, how many titles there are, and the chosen
+    /// catalogues' names.
+    fn spotlight_preview(&mut self) -> MsPreview {
+        let plan = state::plan_catalogues(&self.board);
+        let picks = spotlight::picks(&plan, &self.ui_prefs.spotlight);
+        let slides = spotlight::slides(&plan, &picks, &self.plan_answered());
+        let mut preview = MsPreview {
+            empty: !plan.is_empty() && picks.is_empty(),
+            loaded: !picks.is_empty() && !self.loading,
+            count: slides.len() as i32,
+            titles: picks.iter().map(|at| plan[*at].title.clone()).collect::<Vec<_>>().join(", ").into(),
+            addon: match picks.as_slice() {
+                [one] => plan[*one].source.clone().into(),
+                _ => "".into(),
+            },
+            ..Default::default()
+        };
+        if let Some((row, at)) = slides.first().copied() {
+            let item = plan[row].items[at].clone();
+            preview.name = item.title.clone().into();
+            if let Some(url) = item.background.as_deref() {
+                let key = images::Key::new(url, state::BACKDROP_WIDTH);
+                self.images.want(&key);
+                preview.art = self.images.get(&key).unwrap_or_default();
+            }
+            if let Some(url) = item.logo.as_deref().filter(|url| !url.is_empty()) {
+                let key = images::Key::new(url, LOGO_WIDTH);
+                self.images.want(&key);
+                preview.logo = self.images.get(&key).unwrap_or_default();
+            }
+        }
+        preview
+    }
+
+    /// The board's catalogues as the picker lists them, and which of them
+    /// are in force and which are the defaults (places in the list).
+    /// `Entry::shelf` is a place in `state::plan_catalogues`.
+    fn spot_entries(&self) -> (Vec<screens::spot_picker::Entry>, Vec<usize>, Vec<usize>) {
+        let plan = state::plan_catalogues(&self.board);
+        let defaults = spotlight::defaults(&plan);
+        let entries: Vec<screens::spot_picker::Entry> = plan
+            .iter()
+            .enumerate()
+            .filter_map(|(at, shelf)| {
+                spotlight::key(shelf).map(|key| screens::spot_picker::Entry {
+                    key,
+                    title: shelf.title.clone(),
+                    addon: shelf.source.clone(),
+                    shelf: at,
+                    default: defaults.contains(&at),
+                })
+            })
+            .collect();
+        let place = |shelf: usize| entries.iter().position(|entry| entry.shelf == shelf);
+        let picks = spotlight::picks(&plan, &self.ui_prefs.spotlight).into_iter().filter_map(place).collect();
+        let defaults = defaults.into_iter().filter_map(place).collect();
+        (entries, picks, defaults)
+    }
+
+    fn open_spotlight_picker(&mut self) {
+        let (entries, picks, _) = self.spot_entries();
+        self.spot_picker = Some(screens::spot_picker::SpotPicker::open(&entries, picks.len()));
+        self.paint();
+    }
+
+    /// A press while the picker is open.
+    fn act_on_spot_picker(&mut self, intent: Intent) {
+        use screens::spot_picker::Act;
+        let (entries, picks, defaults) = self.spot_entries();
+        let Some(picker) = self.spot_picker.as_mut() else {
+            return;
+        };
+        let act = match intent {
+            Intent::Move(dx, dy) => picker.step(dx, dy, &entries, picks.len()),
+            Intent::Select => picker.select(&entries, &picks, &defaults),
+            Intent::Dismiss => picker.back(),
+            _ => Act::Unchanged,
+        };
+        match act {
+            Act::Unchanged => {}
+            Act::Moved => self.paint(),
+            Act::Close => {
+                self.spot_picker = None;
+                self.paint();
+            }
+            Act::Keep(keys) => {
+                self.spot_nudge = None;
+                self.ui_prefs.spotlight.catalogs = keys;
+                let (entries, picks, _) = self.spot_entries();
+                if let Some(picker) = self.spot_picker.as_mut() {
+                    picker.settle(&entries, picks.len());
+                }
+                self.media.set_shelves(self.board_shelves());
+                self.keep_ui_prefs();
+                self.widen_spotlight_rows();
+            }
+            Act::Nudge(last) => {
+                self.spot_nudge = Some((last, Instant::now()));
+                self.paint();
+                // `NUDGE_DURATION`: the status goes back after 2.4s.
+                self.spot_nudge_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(2400), || {
+                    with_app(|app| {
+                        app.spot_nudge = None;
+                        app.paint();
+                    })
+                });
+            }
+        }
+    }
+
+    /// The picker on the panel.
+    fn paint_spot_picker(&mut self, window: &MediaBoxWindow) {
+        use screens::spot_picker::Target;
+        let Some(picker) = self.spot_picker.clone() else {
+            window.set_ms_pk_open(false);
+            return;
+        };
+        let (entries, picks, defaults) = self.spot_entries();
+        let plan = state::plan_catalogues(&self.board);
+        let target = picker.target(&entries, picks.len());
+        let (placed, body_h) = picker.place(&entries);
+        let full = picks.len() >= prefs::SPOTLIGHT_MAX;
+        let mut focus_y = -1.0;
+        let mut items = Vec::with_capacity(placed.len());
+        for at in placed {
+            if let Some((addon, count)) = at.heading {
+                items.push(PkItem {
+                    heading: true,
+                    addon: addon.into(),
+                    count: format!("{count} katalog").into(),
+                    y: at.y,
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(index) = at.entry else { continue };
+            let entry = &entries[index];
+            let shelf = &plan[entry.shelf];
+            let first = shelf.items.iter().find(|item| item.background.as_deref().is_some_and(|url| !url.is_empty()));
+            let count = shelf
+                .items
+                .iter()
+                .filter(|item| item.background.as_deref().is_some_and(|url| !url.is_empty()))
+                .count()
+                .min(spotlight::ITEMS);
+            let focused = target == Some(Target::Card(index));
+            if focused {
+                focus_y = at.y;
+            }
+            let check = picks.iter().position(|pick| *pick == index).map_or(0, |place| place as i32 + 1);
+            let mut item = PkItem {
+                entry: index as i32,
+                x: at.x,
+                y: at.y,
+                title: entry.title.clone().into(),
+                meta: if shelf.items.is_empty() {
+                    "".into()
+                } else if count > 0 {
+                    format!("{count} başlık").into()
+                } else {
+                    "Poster yok".into()
+                },
+                name: first.map(|item| item.title.clone()).unwrap_or_default().into(),
+                default: entry.default,
+                check,
+                dimmed: full && check == 0,
+                focused,
+                ..Default::default()
+            };
+            if let Some(first) = first {
+                if let Some(url) = first.background.as_deref() {
+                    let key = images::Key::new(url, state::THUMBNAIL_WIDTH);
+                    self.images.want(&key);
+                    item.art = self.images.get(&key).unwrap_or_default();
+                }
+                if let Some(url) = first.logo.as_deref().filter(|url| !url.is_empty()) {
+                    let key = images::Key::new(url, LOGO_WIDTH);
+                    self.images.want(&key);
+                    item.logo = self.images.get(&key).unwrap_or_default();
+                }
+            }
+            items.push(item);
+        }
+        let picked = format!("{} / {}", picks.len(), prefs::SPOTLIGHT_MAX);
+        let status = match self.spot_nudge {
+            Some((true, _)) => "Keep at least one catalog".to_string(),
+            _ if full => format!("{picked} · Başka bir tane eklemek için birini kaldır"),
+            _ => picked,
+        };
+        window.set_ms_pk_open(true);
+        window.set_ms_pk_reset(picks != defaults);
+        let (at, at_index) = match target {
+            Some(Target::Reset) => ("reset", 0),
+            Some(Target::Close) => ("close", 0),
+            Some(Target::Search) => ("search", 0),
+            Some(Target::Remove(k)) => ("remove", k as i32),
+            Some(Target::Card(k)) => ("card", k as i32),
+            None => ("", 0),
+        };
+        window.set_ms_pk_at(if picker.editing { "" } else { at }.into());
+        window.set_ms_pk_at_index(at_index);
+        window.set_ms_pk_query(picker.query.clone().into());
+        window.set_ms_pk_editing(picker.editing);
+        window.set_ms_pk_tray(strings(picks.iter().map(|at| entries[*at].title.clone())));
+        window.set_ms_pk_status(status.into());
+        window.set_ms_pk_nudge(self.spot_nudge.is_some());
+        window.set_ms_pk_items(slint::ModelRc::new(slint::VecModel::from(items)));
+        window.set_ms_pk_body_h(body_h);
+        window.set_ms_pk_focus_y(focus_y);
+    }
+
+    /// A game controller's press, as stremio-web reads one: A chooses, B
+    /// goes back, the left stick (and the pad) moves, LB and RB step through
+    /// the places (`useVerticalNavGamepadNavigation`), and on a film X is
+    /// play and pause and the right stick seeks and sets the volume
+    /// (`Player.onGamepadSeekAndVol`). Nothing while the setting is off.
+    fn gamepad(&mut self, pad: gamepad::Pad) {
+        use gamepad::Pad;
+        if !self.ui_prefs.gamepad {
+            return;
+        }
+        let on_film = self.here.is_some();
+        let action = match pad {
+            Pad::A => Some(InputAction::Ok),
+            Pad::B => Some(InputAction::Back),
+            Pad::X if on_film => Some(InputAction::PlayPause),
+            Pad::Move(dx, dy) => Some(match (dx, dy) {
+                (d, _) if d < 0 => InputAction::Left,
+                (d, _) if d > 0 => InputAction::Right,
+                (_, d) if d < 0 => InputAction::Up,
+                _ => InputAction::Down,
+            }),
+            Pad::Right(dx, dy) if on_film => Some(match (dx, dy) {
+                (d, _) if d < 0 => InputAction::SeekBackward,
+                (d, _) if d > 0 => InputAction::SeekForward,
+                (_, d) if d < 0 => InputAction::VolumeUp,
+                _ => InputAction::VolumeDown,
+            }),
+            Pad::Lb | Pad::Rb if !on_film && self.sheet.is_none() => {
+                // stremio-web's order, less what this catalogue has not:
+                // search, board, discover, library, settings.
+                const TABS: [Route; 5] =
+                    [Route::Search, Route::Media, Route::Discover, Route::Library, Route::MediaSettings];
+                if let Some(at) = TABS.iter().position(|tab| *tab == self.route()) {
+                    let next = if pad == Pad::Rb { (at + 1).min(TABS.len() - 1) } else { at.saturating_sub(1) };
+                    if next != at {
+                        self.hide_pointer();
+                        if TABS[next] == Route::Search {
+                            self.open_tab(Route::Media);
+                            self.open_screen(state::Nav::Search);
+                        } else {
+                            self.open_tab(TABS[next]);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.hide_pointer();
+            if let Some(action) = self.dispatcher.accept(action, input::Origin::Gamepad) {
+                self.act(action);
+            }
+        }
+    }
+
+    /// The interface's strings in the language chosen: its catalogue from the
+    /// bundle (build.rs).
+    fn apply_language(&self) {
+        if let Err(error) = slint::select_bundled_translation(&self.ui_prefs.language) {
+            eprintln!("mediabox-tv.language {}: {error:?}", self.ui_prefs.language);
+        }
+    }
+
+    /// The "Arayüz" settings kept, and in force from the next frame.
+    fn keep_ui_prefs(&mut self) {
+        prefs::write_interface(interface_prefs_file(), self.ui_prefs.clone());
+        self.paint();
+    }
+
+    /// "Arayüzü yakınlaştır" on every screen of "Filmler ve Diziler" -- the
+    /// film playing from it too, as the reference's zoom is on its whole
+    /// page, player and all -- and none anywhere else on the box.
+    fn apply_zoom(&mut self, window: &MediaBoxWindow) {
+        let catalogue = matches!(
+            self.route(),
+            Route::Media
+                | Route::Search
+                | Route::Discover
+                | Route::Library
+                | Route::Detail
+                | Route::MediaSettings
+                | Route::Account
+                | Route::NowPlaying
+        );
+        let zoom = if catalogue { prefs::zoom(self.ui_prefs.scale) } else { 1.0 };
+        platform::set_zoom(zoom);
+        let metrics = window.global::<Metrics>();
+        metrics.set_zoom(zoom);
+        // The grids are as many across as the viewport the zoom leaves.
+        self.discover.columns = metrics.get_grid_columns().max(1) as usize;
+        self.library.columns = metrics.get_library_columns().max(1) as usize;
     }
 
     /// The subtitle's look, as the catalogue's settings keep it, on the one
@@ -5627,26 +6849,578 @@ impl App {
         style.set_lift(caption.position.lift());
     }
 
+    /// The media core's answer about the content settings: as they are now.
+    /// A change to the board's or the search's catalogues makes the board
+    /// again, as the account now arranges it.
+    /// An answer showing an older state of the settings than the one shown
+    /// (`revision`: a read that reached the media core before a change that
+    /// was answered first) is not shown; what it says of the change is.
+    ///
+    /// Two runs of the media core count their revisions apart, and which of
+    /// two runs is the later cannot be told from an answer: one from another
+    /// run than the one shown is shown, and the settings read again at once
+    /// -- a run that is gone answers nothing asked from now on, so what is
+    /// shown comes to rest on the one running.
+    ///
+    /// `asked`: the request's number. The settings are known to be the
+    /// running one's only from the answer to a read asked once another
+    /// run's had been shown (`content_unsure`), or one asked after it.
+    fn content_answered(&mut self, asked: u64, change: Option<screens::content::Change>, answer: Result<Value, String>) {
+        use screens::content::{Change, Listing};
+        // What was shown when the change was sent, if nothing newer has
+        // been shown since.
+        let before = if change.is_some() {
+            self.content_busy = false;
+            self.content_drop_answered = true;
+            self.content_before
+                .take()
+                .filter(|(_, shown)| *shown == (self.content_instance.clone(), self.content_revision))
+                .map(|(listing, _)| listing)
+        } else {
+            None
+        };
+        match answer {
+            Ok(value) => {
+                let listing = Listing::parse(&value);
+                if listing.synced == Some(false) {
+                    // The media core did not keep it.
+                    eprintln!("mediabox-tv.content the account did not take the change");
+                    self.say("Değişiklik hesaba kaydedilemedi".to_string());
+                }
+                let same_run = listing.instance == self.content_instance;
+                let older = same_run && listing.revision.is_some_and(|revision| revision < self.content_revision);
+                if !older {
+                    // Shown, and read again until the run that is up has
+                    // answered.
+                    if !same_run && self.content_instance.is_some() {
+                        self.content_unsure = Some(spawn_content(None, None));
+                    } else if self.content_unsure.is_some_and(|reread| asked >= reread) {
+                        self.content_unsure = None;
+                    }
+                    self.content_instance = listing.instance.clone();
+                    self.content_revision = listing.revision.unwrap_or(0);
+                    self.media_settings.set_content(listing.arranging || listing.presets_on);
+                    self.content_page.settle(&listing);
+                    self.content = Some(listing.clone());
+                } else if listing.synced == Some(false) {
+                    // Refused, and what is shown may hold it (moved here
+                    // ahead of the answer): what was there before it if
+                    // nothing has been shown since, else the settings read
+                    // again.
+                    match before {
+                        Some(before) => {
+                            self.content_page.settle(&before);
+                            self.content = Some(before);
+                        }
+                        None => {
+                            spawn_content(None, None);
+                        }
+                    }
+                }
+                let arranged = match &change {
+                    Some(Change::Position { key, .. } | Change::Visible { key, .. } | Change::Title { key, .. }) => {
+                        key.starts_with("Board|") || key.starts_with("Search|")
+                    }
+                    _ => false,
+                };
+                if arranged && listing.synced == Some(true) {
+                    spawn_home_reload(self.ui_prefs.spotlight.clone());
+                }
+            }
+            Err(_) if change.is_none() && self.content_unsure.is_some_and(|reread| asked >= reread) => {
+                // The read after another run's answer failed: asked again
+                // in a moment, until a run answers it.
+                // While the settings are open: they are read again on
+                // opening anyway.
+                slint::Timer::single_shot(std::time::Duration::from_secs(1), || {
+                    with_app(|app| {
+                        if app.content_unsure.is_some() && app.route() == Route::MediaSettings {
+                            app.content_unsure = Some(spawn_content(None, None));
+                        }
+                    });
+                });
+            }
+            Err(_) => {
+                // Not known to be kept: what was there before it, and read
+                // again.
+                if change.is_some() {
+                    self.say("Değişiklik hesaba kaydedilemedi".to_string());
+                    if let Some(before) = before {
+                        self.content_page.settle(&before);
+                        self.content = Some(before);
+                    }
+                    spawn_content(None, None);
+                }
+            }
+        }
+        self.paint();
+    }
+
+    /// The remote onto what a pointer is over on "İçerik" (`ms-content`):
+    /// a tab (0..), a catalogue's part (100 + its line in view * 10 + the
+    /// part), a preset or its "Sil" (1000 + its place * 10 + 0 or 1), "Yeni
+    /// Ön Ayar Oluştur" (2000), or a part of the form (3000 + 0 the name, 1
+    /// and 2 "Dahil Et" and its check, 3 and 4 "Hariç Tut" and its, 5 and 6
+    /// "İptal" and "Oluştur"; 3100 + k and 3200 + k a tag).
+    fn content_point(&mut self, index: usize) -> pointer::Aim {
+        use screens::content::{Field, Focus, Part};
+        let Some(listing) = self.content.clone() else {
+            return pointer::Aim::Refused;
+        };
+        let focus = match index {
+            0..=99 => Focus::Tab(index),
+            100..=999 => {
+                // A line drawn only while one is dragged is not pointed at.
+                if self.content_page.drag.is_some() || (index - 100) / 10 >= screens::content::LIST_ROWS {
+                    return pointer::Aim::Refused;
+                }
+                let row = self.content_page.first + (index - 100) / 10;
+                let part = match (index - 100) % 10 {
+                    0 => Part::Handle,
+                    1 => Part::Label,
+                    2 => Part::Toggle,
+                    3 => Part::Input,
+                    4 => Part::Reset,
+                    5 => Part::Confirm,
+                    _ => return pointer::Aim::Refused,
+                };
+                Focus::Item(row, part)
+            }
+            1000..=1999 => Focus::Preset((index - 1000) / 10, (index - 1000) % 10 == 1),
+            2000 => Focus::CreateButton,
+            3000 => Focus::Form(Field::Name),
+            3001 => Focus::Form(Field::IncludeInput),
+            3002 => Focus::Form(Field::IncludeAdd),
+            3003 => Focus::Form(Field::ExcludeInput),
+            3004 => Focus::Form(Field::ExcludeAdd),
+            3005 => Focus::Form(Field::Cancel),
+            3006 => Focus::Form(Field::Create),
+            3100..=3199 => Focus::Form(Field::IncludeTag(index - 3100)),
+            3200..=3299 => Focus::Form(Field::ExcludeTag(index - 3200)),
+            _ => return pointer::Aim::Refused,
+        };
+        let before = (self.media_settings.zone, self.content_page.focus);
+        if !self.content_page.point(focus, &listing) {
+            return pointer::Aim::Refused;
+        }
+        self.media_settings.enter_page();
+        if before == (self.media_settings.zone, self.content_page.focus) {
+            pointer::Aim::Here
+        } else {
+            pointer::Aim::Moved
+        }
+    }
+
+    /// A catalogue's handle pressed with a pointer, `y` rem under the list's
+    /// top: taken up, as dnd-kit's `PointerSensor` takes it.
+    fn content_take(&mut self, line: i32, y: f32) {
+        let Some(listing) = self.content.clone() else {
+            return;
+        };
+        if self.content_busy || line < 0 {
+            return;
+        }
+        let row = self.content_page.first + line as usize;
+        if self.content_page.drag_take(row, y, &listing) {
+            self.media_settings.enter_page();
+            self.paint();
+        }
+    }
+
+    /// The arrow, pressed, at `y` rem from the list's top: the line follows.
+    fn content_drag(&mut self, y: f32) {
+        let Some(count) = self.content_page.drag.as_ref().map(|drag| drag.order.len()) else {
+            return;
+        };
+        let list_h = count.min(screens::content::LIST_ROWS) as f32 * 3.5;
+        if self.content_page.drag_move(y, list_h) {
+            self.paint();
+        }
+    }
+
+    /// Let go: the line glides into its place (250ms), and is sent there.
+    fn content_put(&mut self) {
+        if self.content_page.drag.as_ref().is_none_or(|drag| drag.dropping) {
+            return;
+        }
+        let change = self.content_page.drag_drop();
+        self.paint();
+        self.content_drop_answered = false;
+        self.content_drop_shown = (self.content_instance.clone(), self.content_revision);
+        if let Some(change) = change {
+            self.content_busy = true;
+            self.content_before = self.content.clone().map(|listing| (listing, (self.content_instance.clone(), self.content_revision)));
+            spawn_content(Some(change), self.content.as_ref().and_then(|listing| listing.uid.clone()));
+        }
+        slint::Timer::single_shot(std::time::Duration::from_millis(260), || {
+            with_app(|app| app.content_dropped());
+        });
+    }
+
+    /// In its place: the list takes the new order at once -- each line
+    /// already where it is drawn -- and lines glide again from the next paint.
+    /// Where the media core has answered meanwhile, its answer is the order
+    /// (the move taken, or put back where the account refused it).
+    fn content_dropped(&mut self) {
+        let Some((key, position)) = self.content_page.drag_end() else {
+            return;
+        };
+        let shown = (self.content_instance.clone(), self.content_revision);
+        if !self.content_drop_answered
+            && shown == self.content_drop_shown
+            && let Some(listing) = self.content.as_mut()
+        {
+            listing.move_key(&key, position);
+        }
+        self.content_glide = false;
+        self.paint();
+        self.content_glide = true;
+    }
+
+    /// Whether a key's letter goes into a field of "İçerik".
+    fn content_typing(&self) -> bool {
+        self.spot_picker.is_none()
+            && self.media_settings.current() == screens::media_settings::Category::Content
+            && self.media_settings.zone == screens::media_settings::Zone::Controls
+            && self.content_page.typing()
+    }
+
+    /// Intents on "İçerik"; false when the page has nothing to do with it.
+    fn act_on_content(&mut self, intent: Intent) -> bool {
+        use screens::content::Act;
+        use screens::media_settings::Zone;
+        let Some(listing) = self.content.clone() else {
+            return false;
+        };
+        match self.media_settings.zone {
+            Zone::Categories => {
+                let into = matches!(intent, Intent::Select) || matches!(intent, Intent::Move(dx, _) if dx > 0);
+                if into && self.content_page.enter(&listing) {
+                    self.media_settings.enter_page();
+                    self.paint();
+                    return true;
+                }
+                false
+            }
+            Zone::Controls => {
+                let act = match intent {
+                    Intent::Move(dx, dy) => self.content_page.step(dx, dy, &listing),
+                    Intent::Select => self.content_page.select(&listing),
+                    Intent::Dismiss => {
+                        if !self.content_page.back() {
+                            self.media_settings.zone = Zone::Categories;
+                        }
+                        Act::Moved
+                    }
+                    _ => Act::Unchanged,
+                };
+                self.content_act(act);
+                true
+            }
+            Zone::Places => false,
+        }
+    }
+
+    fn content_act(&mut self, act: screens::content::Act) {
+        use screens::content::Act;
+        match act {
+            Act::Unchanged => {}
+            Act::Moved => self.paint(),
+            Act::Out => {
+                self.media_settings.zone = screens::media_settings::Zone::Categories;
+                self.paint();
+            }
+            Act::Send(change) => {
+                // One change at a time: the media core answers each with the
+                // whole of the settings, which the next one is made against.
+                if self.content_busy {
+                    return;
+                }
+                self.content_busy = true;
+                self.content_before = self.content.clone().map(|listing| (listing, (self.content_instance.clone(), self.content_revision)));
+                spawn_content(Some(change), self.content.as_ref().and_then(|listing| listing.uid.clone()));
+                self.paint();
+            }
+        }
+    }
+
+    /// The page "İçerik" laid out, for Slint: each group's card under its
+    /// heading, as `screens::content` says where the remote is.
+    /// `page_w`: the page's width in rem (`ms::page_width`); a card's
+    /// inside is 1.25rem in from each side of it.
+    fn content_view(&mut self, page_w: f32) -> CtPage {
+        let inner_w = page_w - 2.5;
+        use screens::content::{Field, Focus, LIST_ROWS, Part, GROUPS};
+        let Some(listing) = self.content.clone() else {
+            return CtPage::default();
+        };
+        let page = self.content_page.clone();
+        let in_page = self.media_settings.zone == screens::media_settings::Zone::Controls;
+        let focus = in_page.then_some(page.focus);
+        // The card of "İçeriği düzenleyin", 6rem under the title.
+        let order = page.order(&listing);
+        let group = listing.group(page.tab);
+        let total = order.len();
+        let first = page.first.min(total.saturating_sub(LIST_ROWS));
+        let shown: Vec<usize> = (first..total.min(first + LIST_ROWS)).collect();
+        let list_h = shown.len() as f32 * 3.5;
+        let g1_y = 6.0;
+        let card1_y = g1_y + 5.85;
+        let card1_h = 6.25 + list_h;
+        // While a line is dragged, the lines that are drawn in view though
+        // their places are not: the dragged one, wherever the list has
+        // scrolled to under it, and the one just past each end that moves
+        // in to fill its place. After those of the view, so a line's place
+        // in the model is still its line in view (`content_point`).
+        let mut drawn = shown.clone();
+        if let Some(drag) = &page.drag {
+            for row in [Some(drag.from), first.checked_sub(1), Some(first + LIST_ROWS)].into_iter().flatten() {
+                if row < total && !drawn.contains(&row) {
+                    drawn.push(row);
+                }
+            }
+        }
+        let mut items = Vec::new();
+        for row in &drawn {
+            let Some(item) = order.get(*row).and_then(|key| group.iter().find(|item| item.key == *key)) else {
+                continue;
+            };
+            let logo = match item.logo.as_deref() {
+                Some(url) => {
+                    let key = images::Key::new(url, 64);
+                    self.images.want(&key);
+                    self.images.get(&key).unwrap_or_default()
+                }
+                None => slint::Image::default(),
+            };
+            let part = match focus {
+                Some(Focus::Item(at, part)) if at == *row => match part {
+                    Part::Handle => 0,
+                    Part::Label => 1,
+                    Part::Toggle => 2,
+                    Part::Input => 3,
+                    Part::Reset => 4,
+                    Part::Confirm => 5,
+                },
+                _ => -1,
+            };
+            let editing = page.editing.as_ref().filter(|(at, _)| at == row);
+            let dragged = page.drag.as_ref().is_some_and(|drag| drag.from == *row);
+            let held = page.drag.as_ref().is_some_and(|drag| drag.from == *row && !drag.dropping);
+            items.push(CtItem {
+                y: page.line_y(*row) - first as f32 * 3.5,
+                // The dragged line is where the arrow is, at once; the others
+                // glide out of its way, and it glides in once let go.
+                glide: self.content_glide && !held,
+                label: item.label().into(),
+                logo,
+                shown: !item.hidden,
+                focus: part,
+                moving: dragged || (page.moving.is_some() && matches!(page.focus, Focus::Item(at, _) if at == *row)),
+                editing: editing.is_some(),
+                text: editing.map(|(_, text)| text.clone()).unwrap_or_default().into(),
+            });
+        }
+
+        // "Akışları süz": 2rem under the first card (or where it would be).
+        let g2_y = if listing.arranging { card1_y + card1_h + 2.0 } else { g1_y };
+        let card2_y = g2_y + 4.5;
+        // A preset's line: 1rem in all round, its name (1.1rem at 500) and a
+        // line of keywords under it for its words to include and one for
+        // those to exclude, each 0.75rem under what is above it.
+        // A keyword: its 0.875rem line (17px at 1920) 0.25rem above and
+        // under, in a 1px line -- 26.5px measured.
+        let word_h = (17.0 + 7.5 + 2.0) / 15.0;
+        let mut presets = Vec::new();
+        let mut y = 0.0;
+        for (at, preset) in listing.presets.iter().enumerate() {
+            let mut words = Vec::new();
+            let mut line_y = 1.0 + 1.4;
+            for (include, list) in [(true, &preset.include), (false, &preset.exclude)] {
+                if list.is_empty() {
+                    continue;
+                }
+                line_y += 0.75;
+                let mut x = 0.0;
+                for word in list {
+                    let w = textfit::shaped_em(word, textfit::Face::Medium) * 0.875 + 1.5 + 2.0 / 15.0;
+                    if x > 0.0 && x + w > inner_w - 3.75 - 7.0 {
+                        x = 0.0;
+                        line_y += word_h + 0.5;
+                    }
+                    words.push(CtWord { text: word.as_str().into(), x, y: line_y, w, include });
+                    x += w + 0.5;
+                }
+                line_y += word_h;
+            }
+            let h = line_y + 1.0;
+            presets.push(CtPreset {
+                name: preset.name.as_str().into(),
+                words: slint::ModelRc::new(slint::VecModel::from(words)),
+                selected: preset.selected,
+                focus: match focus {
+                    Some(Focus::Preset(p, delete)) if p == at => i32::from(delete),
+                    _ => -1,
+                },
+                y,
+                h,
+            });
+            y += h;
+        }
+        let plist_h = if listing.presets.is_empty() { 154.0 / 15.0 } else { y };
+        let content_top = 1.25 + 17.0 / 15.0 + 0.5 + 1.5 + plist_h + 1.5;
+
+        // The form: each group under the one above, its tags wrapped.
+        let form = page.form.clone();
+        let form_at = match focus {
+            Some(Focus::Form(field)) => match field {
+                Field::Name => "name",
+                Field::IncludeInput => "inc-input",
+                Field::IncludeAdd => "inc-add",
+                Field::ExcludeInput => "exc-input",
+                Field::ExcludeAdd => "exc-add",
+                Field::Cancel => "cancel",
+                Field::Create => "create",
+                Field::IncludeTag(_) | Field::ExcludeTag(_) => "",
+            },
+            _ => "",
+        };
+        let mut tags = Vec::new();
+        let inc_y = 4.2 + 4.7688 + 1.5;
+        let mut exc_y = inc_y;
+        let mut actions_y = inc_y;
+        if let Some(form) = &form {
+            let mut lay = |include: bool, top: f32| -> f32 {
+                let chosen = if include { &form.include } else { &form.exclude };
+                let mut x = 0.0;
+                let mut line_y = top + 1.7688 + 3.0 + 0.5 + 0.25;
+                for (index, tag) in form.tags(include).into_iter().enumerate() {
+                    let common = if include {
+                        screens::content::COMMON_INCLUDE.contains(&tag.as_str())
+                    } else {
+                        screens::content::COMMON_EXCLUDE.contains(&tag.as_str())
+                    };
+                    let text_w = textfit::shaped_em(&tag, textfit::Face::Medium);
+                    let w = if common { text_w + 2.5 } else { (text_w + 1.25 + 0.25 + 2.0 + 0.4).min(inner_w) };
+                    if x > 0.0 && x + w > inner_w {
+                        x = 0.0;
+                        line_y += 2.75 + 0.5;
+                    }
+                    let focused = matches!(
+                        focus,
+                        Some(Focus::Form(Field::IncludeTag(k))) if include && k == index
+                    ) || matches!(
+                        focus,
+                        Some(Focus::Form(Field::ExcludeTag(k))) if !include && k == index
+                    );
+                    tags.push(CtTag {
+                        text: tag.as_str().into(),
+                        x,
+                        y: line_y,
+                        w,
+                        include,
+                        selected: chosen.contains(&tag),
+                        custom: !common,
+                        focused,
+                        index: index as i32,
+                    });
+                    x += w + 0.5;
+                }
+                line_y + 2.75
+            };
+            exc_y = lay(true, inc_y) + 1.5;
+            actions_y = lay(false, exc_y) + 1.5;
+        }
+        let form_h = if form.is_some() { actions_y + 2.75 } else { 0.0 };
+        let card2_h = if form.is_some() {
+            content_top + form_h + 1.25
+        } else {
+            content_top + 38.0 / 15.0 + 1.25
+        };
+
+        // The foot of what the remote is on, for the page's scroll.
+        let focus_bottom = match focus {
+            Some(Focus::Tab(_)) => card1_y + 1.25 + 2.75,
+            Some(Focus::Item(row, _)) => card1_y + 5.0 + (row.saturating_sub(first) as f32 + 1.0) * 3.5,
+            Some(Focus::Preset(at, _)) => {
+                let p = presets.get(at).map_or(0.0, |p| p.y + p.h);
+                card2_y + 1.25 + 17.0 / 15.0 + 2.0 + p
+            }
+            Some(Focus::CreateButton) => card2_y + content_top + 38.0 / 15.0,
+            Some(Focus::Form(field)) => {
+                let local = match field {
+                    Field::Name => 4.2 + 4.7688,
+                    Field::IncludeInput | Field::IncludeAdd => inc_y + 4.7688,
+                    Field::ExcludeInput | Field::ExcludeAdd => exc_y + 4.7688,
+                    Field::IncludeTag(_) | Field::ExcludeTag(_) => {
+                        tags.iter().find(|tag| tag.focused).map_or(actions_y, |tag| tag.y + 2.75)
+                    }
+                    Field::Cancel | Field::Create => actions_y + 2.75,
+                };
+                card2_y + content_top + local
+            }
+            None => 0.0,
+        };
+        let page_h = if listing.presets_on { card2_y + card2_h + 5.0 } else { card1_y + card1_h + 5.0 };
+        // The lines into the one model, row by row.
+        {
+            use slint::Model as _;
+            let model = &self.content_items;
+            if model.row_count() == items.len() {
+                for (row, item) in items.into_iter().enumerate() {
+                    if model.row_data(row).as_ref() != Some(&item) {
+                        model.set_row_data(row, item);
+                    }
+                }
+            } else {
+                model.set_vec(items);
+            }
+        }
+        CtPage {
+            on: true,
+            arranging: listing.arranging,
+            presets_on: listing.presets_on,
+            tab: page.tab as i32,
+            tab_focus: match focus {
+                Some(Focus::Tab(k)) => k as i32,
+                _ => -1,
+            },
+            tabs: strings(GROUPS.iter().map(|(_, label)| label.to_string())),
+            total: total as i32,
+            first: first as i32,
+            g1_y,
+            card1_y,
+            list_h,
+            g2_y,
+            card2_y,
+            card2_h,
+            plist_h,
+            presets: slint::ModelRc::new(slint::VecModel::from(presets)),
+            // SETTINGS_STREAM_PRESETS_SCOPE_ON_DEVICE.
+            presets_scope: "Ön ayarlar hesabınızı takip eder. Etkinleştirdiğiniz yalnızca bu cihazda uygulanır.".into(),
+            create_focus: focus == Some(Focus::CreateButton),
+            form_open: form.is_some(),
+            form_name: form.as_ref().map(|f| f.name.clone()).unwrap_or_default().into(),
+            inc_text: form.as_ref().map(|f| f.include_text.clone()).unwrap_or_default().into(),
+            exc_text: form.as_ref().map(|f| f.exclude_text.clone()).unwrap_or_default().into(),
+            form_at: form_at.into(),
+            form_ready: form.as_ref().is_some_and(|f| f.ready()),
+            tags: slint::ModelRc::new(slint::VecModel::from(tags)),
+            inc_y,
+            exc_y,
+            actions_y,
+            focus_bottom,
+            page_h,
+        }
+    }
+
     fn paint_media_settings(&mut self, window: &MediaBoxWindow) {
-        use screens::media_settings::{self as ms, CATEGORIES, Category, Zone};
+        use screens::media_settings::{self as ms, Zone};
         fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
             slint::ModelRc::new(slint::VecModel::from(items))
         }
-        fn node(node: ms::Node) -> MsNode {
-            MsNode {
-                eyebrow: node.eyebrow.into(),
-                title: node.title.into(),
-                lines: strings(node.lines.into_iter()),
-                tone: node.tone.into(),
-            }
-        }
         let category = self.media_settings.current();
-        let (rows, summaries) = self.with_media_context(|context| {
-            (
-                ms::rows(category, context),
-                CATEGORIES.iter().map(|category| ms::summary(*category, context)).collect::<Vec<_>>(),
-            )
-        });
+        let rows = self.with_media_context(|context| ms::rows(category, context));
         self.media_settings.settle(&rows);
 
         let screen = &self.media_settings;
@@ -5659,51 +7433,95 @@ impl App {
         window.set_media_places(strings(screens::media::PLACES.iter().map(|p| p.icon().to_string())));
         window.set_ms_category(screen.category as i32);
         window.set_ms_row(screen.row() as i32);
+        // The menu upper-cases its group labels (`text-transform`), which
+        // in the browser is not Turkish: "Bu cihaz" reads "BU CIHAZ".
+        let categories = self.media_settings.categories();
+        let tops = ms::menu_tops(&categories);
         window.set_ms_categories(model(
-            CATEGORIES
+            categories
                 .iter()
-                .zip(summaries)
-                .map(|(category, summary)| MsCategory {
+                .zip(tops)
+                .map(|(category, top)| MsCategory {
                     icon: category.icon().into(),
                     label: category.label().into(),
-                    summary: summary.into(),
+                    group: category.group().to_uppercase().into(),
+                    top,
                 })
                 .collect(),
         ));
-        window.set_ms_surface(category.surface().into());
+        window.set_ms_preview(category == ms::Category::Player);
+        if category == ms::Category::Interface {
+            let spotlight = self.spotlight_preview();
+            window.set_ms_spotlight(spotlight);
+        } else {
+            self.spot_picker = None;
+        }
+        self.paint_spot_picker(window);
         window.set_ms_title(category.label().into());
-        window.set_ms_blurb(category.blurb().into());
+        window.set_ms_scope(category.scope().into());
+        // The page's width in rem, as the pane leaves it (`ms::page_width`).
+        let page_w = {
+            let size = window.window().size().to_logical(window.window().scale_factor());
+            ms::page_width(size.width / window.global::<Metrics>().get_rem().max(1.0))
+        };
+        let content = if category == ms::Category::Content { self.content_view(page_w) } else { CtPage::default() };
+        window.set_ms_content(content);
+        if !self.content_items_bound {
+            self.content_items_bound = true;
+            window.set_ms_content_items(slint::ModelRc::from(self.content_items.clone()));
+        }
+        let (placed, page_h) = ms::place(category, &rows, page_w);
+        window.set_ms_page_h(page_h);
         let rows_shown = rows.clone();
-        let mut heads = 0;
         window.set_ms_rows(model(
             rows.into_iter()
-                .map(|row| {
-                    if !row.group.is_empty() {
-                        heads += 1;
+                .zip(placed)
+                .map(|(row, at)| {
+                    let swatch = row.swatch.map_or(slint::Color::default(), slint::Color::from_argb_encoded);
+                    // `Combos` and `Keys`: "+" between the keys of one
+                    // combination, "veya" between combinations.
+                    let mut keys = Vec::new();
+                    if row.kind == ms::RowKind::Scale {
+                        keys.extend(row.choices.iter().map(|stop| MsKey { text: stop.as_str().into(), kind: 0 }));
+                    }
+                    for (at, combo) in row.combos.iter().enumerate() {
+                        if at > 0 {
+                            keys.push(MsKey { text: "".into(), kind: 2 });
+                        }
+                        for (k, key) in combo.iter().enumerate() {
+                            if k > 0 {
+                                keys.push(MsKey { text: "".into(), kind: 1 });
+                            }
+                            keys.push(MsKey { text: key.as_str().into(), kind: 0 });
+                        }
                     }
                     MsRow {
                         group: row.group.into(),
-                        heads,
+                        y: at.y,
+                        h: at.h,
+                        card: at.card,
                         label: row.label.into(),
                         hint: row.hint.into(),
-                        kind: row.kind.name().into(),
+                        kind: if row.swatch.is_some() { "swatch".into() } else { row.kind.name().into() },
                         value: row.value.into(),
                         on: row.on,
-                        choices: strings(row.choices.into_iter()),
-                        selected: row.selected as i32,
+                        swatch,
                         enabled: row.enabled,
+                        keys: model(keys),
+                        stop: row.selected as i32,
+                        rule: row.rule,
                     }
                 })
                 .collect(),
         ));
 
-        // A control's options, open over it.
+        // A control's options, open under it.
         let picker = self.media_settings.picker.and_then(|picker| {
             let row = rows_shown.get(self.media_settings.row())?;
-            Some((picker, row.label.clone(), row.choices.clone(), row.selected))
+            Some((picker, row.choices.clone(), row.selected))
         });
         window.set_ms_picker_open(picker.is_some());
-        if let Some((picker, title, choices, selected)) = picker {
+        if let Some((picker, choices, selected)) = picker {
             // While a pointer is in use the window stays where the hand left
             // it, and the focus may be out of it (-1 then, or past the end).
             let first = self.windows.first(
@@ -5714,63 +7532,14 @@ impl App {
                 self.pointer.shown(),
             );
             self.ms_picker_window = first;
-            window.set_ms_picker_title(title.into());
-            window.set_ms_picker_above(first > 0);
-            window.set_ms_picker_below(first + ms::PICKER_VISIBLE < choices.len());
+            window.set_ms_picker_total(choices.len() as i32);
+            window.set_ms_picker_first(first as i32);
             window.set_ms_picker_focus(picker.focus as i32 - first as i32);
             window.set_ms_picker_selected(selected as i32 - first as i32);
             window.set_ms_picker_options(strings(
                 choices.into_iter().skip(first).take(ms::PICKER_VISIBLE),
             ));
         }
-
-        let session = screens::account::Session::from_status(self.status.as_ref());
-        let mut note = String::new();
-        match category {
-            Category::Player => {
-                let flow = ms::player_flow(&self.prefs, self.kodi_installed());
-                window.set_ms_flow(model(flow.into_iter().map(node).collect()));
-            }
-            Category::Video => {
-                let view = ms::video_view(self.output_status().as_ref());
-                window.set_ms_film(node(view.film));
-                window.set_ms_screen(node(view.screen));
-                window.set_ms_rates(model(
-                    view.rates
-                        .into_iter()
-                        .map(|rate| MsRate {
-                            film: rate.film.into(),
-                            mode: rate.mode.into(),
-                            fit: rate.fit.into(),
-                            tone: rate.tone.into(),
-                        })
-                        .collect(),
-                ));
-                note = view.note;
-            }
-            Category::Audio => {
-                let view = ms::audio_view(self.audio_status().as_ref());
-                window.set_ms_stream(node(view.stream));
-                window.set_ms_device(node(view.device));
-                window.set_ms_routes(model(
-                    view.routes
-                        .into_iter()
-                        .map(|route| MsRoute {
-                            codec: route.codec.into(),
-                            route: route.route.into(),
-                            tone: route.tone.into(),
-                        })
-                        .collect(),
-                ));
-                note = view.note;
-            }
-            Category::Subtitles => {}
-            Category::Account => {
-                window.set_ms_addons(session.addons as i32);
-                window.set_ms_flow(model(ms::account_flow(&session).into_iter().map(node).collect()));
-            }
-        }
-        window.set_ms_note(note.into());
     }
 
     // -------------------------------------------------------------- the account
@@ -5825,13 +7594,23 @@ impl App {
             detail.selected = None;
             detail.source_focus = 0;
             detail.loading = false;
+            detail.pending = false;
             if self.stack.current() == Route::Detail {
                 detail.loading = detail.kind != "series" && detail.kind != "library";
+                detail.pending = detail.loading;
                 spawn_detail_load(self.epoch, detail.kind.clone(), detail.id.clone());
             }
         }
         self.board.clear();
+        self.board_answered.clear();
         self.board_pending = false;
+        self.board_planned_load = 0;
+        self.library_done_load = 0;
+        // A board asked for under the account before is not put up, nor are
+        // its keys played, under this one.
+        if self.board_gate.cancel() {
+            self.board_wait_timer.stop();
+        }
         self.library_listing = None;
         self.build_library();
         self.hero_state.clear();
@@ -5859,7 +7638,14 @@ impl App {
                 // before are dropped now, not when (or if) the new account's
                 // answers replace them.
                 self.forget_account();
-                spawn_home_reload();
+                spawn_home_reload(self.ui_prefs.spotlight.clone());
+                // The content settings are the account's: the next one's
+                // are read, and none of these are shown meanwhile.
+                self.content = None;
+                self.content_page = screens::content::ContentPage::default();
+                self.content_busy = false;
+                self.media_settings.set_content(false);
+                spawn_content(None, None);
             }
             Err(why) => self.account.failed(&why),
         }
@@ -7031,6 +8817,7 @@ impl App {
         if !self.logo_shown() && !self.intro_shown() {
             eprintln!("mediabox-tv.opening the logo and the opening are gone");
             platform::opening_over();
+            slint::Timer::single_shot(Duration::ZERO, || with_app(App::prewarm_board));
         }
     }
 
@@ -7298,10 +9085,28 @@ impl App {
             self.build_library();
         }
         if let Some(plan) = plan {
+            let before = self.board.clone();
             self.board = state::plan_board(std::mem::take(&mut self.board), plan);
+            // A catalogue still showing what it had is shown until it answers
+            // again (`plan_board`), and so is its say in "Günün Seçimi"; one
+            // that answered with nothing is not laid out again to be taken
+            // away: asked again, the board's geometry does not go back to
+            // waiting.
+            self.board_answered = state::answers_carried(&before, &self.board_answered, &self.board);
             self.board_pending = true;
+            self.board_planned_load = load;
         }
         self.show_board();
+    }
+
+    fn library_answered(&mut self, load: u64) {
+        if board_superseded(load) {
+            return;
+        }
+        self.library_done_load = load;
+        if self.board_gate.waiting() {
+            self.paint();
+        }
     }
 
     /// One catalogue of the board answered. A catalogue that failed keeps
@@ -7318,11 +9123,35 @@ impl App {
         let Some(row) = self.board.get_mut(index) else {
             return;
         };
-        match answer {
-            Ok(items) => row.items = items,
-            Err(_) => return,
+        // A page "Günün Seçimi" has already had of this catalogue in this
+        // load is its answer: a shelf's request failing after it takes
+        // nothing from it.
+        let has_page = self.spot_widened.contains(&(load, index)) && row.items.len() > state::RAIL_LIMIT;
+        if let Some(answered) = self.board_answered.get_mut(index) {
+            *answered = match (&answer, has_page) {
+                (Ok(_), _) | (Err(_), true) => spotlight::Answer::Ready,
+                (Err(_), false) => spotlight::Answer::Failed,
+            };
+        }
+        // A failed one keeps what it showed; "Günün Seçimi" no longer
+        // waits for it, and takes no titles from it.
+        let answered = answer.is_ok();
+        if let Ok(items) = answer {
+            // A shelf's worth does not cut back a page "Günün Seçimi" has
+            // already had of this catalogue in this load: the page holds it.
+            let widened = self.spot_widened.contains(&(load, index))
+                && items.len() == state::RAIL_LIMIT
+                && row.items.len() > items.len();
+            if !widened {
+                row.items = items;
+            }
         }
         self.show_board();
+        // A catalogue "Günün Seçimi" has come to take its titles from since
+        // the load was asked (it was turned on, or chosen, meanwhile).
+        if answered {
+            self.widen_spotlight_rows();
+        }
     }
 
     /// Every catalogue of this load has answered or failed. True when the
@@ -7333,9 +9162,11 @@ impl App {
         }
         let from_catalogue = self.board.iter().any(|row| !row.items.is_empty());
         self.loading = !from_catalogue;
-        // The load is over: a catalogue that is still empty leaves the board.
+        // The load is over: a catalogue that is still empty leaves the board,
+        // and a board with nothing at all is shown as nothing (the places
+        // `show_board` held while it was on go).
         if std::mem::take(&mut self.board_pending)
-            && self.board.iter().any(|row| row.items.is_empty())
+            && (self.board.iter().any(|row| row.items.is_empty()) || self.compose_shelves().is_empty())
         {
             self.show_board();
         }
@@ -7359,11 +9190,16 @@ impl App {
         let rows = model::HomeRows {
             rows: self.board.clone(),
         };
-        let shelves = state::shelves_from(&rows, self.library_listing.as_ref(), self.board_pending);
-        if shelves.is_empty() {
+        let shelves = self.compose_shelves();
+        // Nothing for now while the load is still on, the board on the
+        // panel: its shelves keep their places, emptied (`hold_viewport`),
+        // until the load says what is there.
+        let holding = self.board_pending && self.media.presented() && matches!(self.route(), Route::Media | Route::Detail);
+        if shelves.is_empty() && !holding {
             // Nothing to show is shown as nothing: an account whose plan is
-            // empty does not keep the shelves of the one before it.
-            if !self.shelves.is_empty() {
+            // empty does not keep the shelves of the one before it, and a
+            // load that ends empty takes the places it held (`holding`).
+            if !self.shelves.is_empty() || !self.media.shown().is_empty() {
                 self.shelves = Vec::new();
                 self.media.set_shelves(Vec::new());
                 if let Some(window) = self.window.upgrade() {
@@ -7383,12 +9219,37 @@ impl App {
 
         self.shelves = shelves;
 
-        self.media.set_shelves(self.shelves.clone());
+        // While the board is on the panel, the load does not add a shelf
+        // above or among the ones in front of the viewer -- "İzlemeye devam
+        // edin" answering late -- nor take one of them away -- a catalogue
+        // ending empty: those are in their place the next time it is opened
+        // (`hold_viewport`). Below them, the board is as it is.
+        let mut next = self.board_shelves();
+        if self.media.presented() && matches!(self.route(), Route::Media | Route::Detail) {
+            next = screens::shelves::hold_viewport(self.media.shown(), next, self.media.row() + 3);
+        }
+        self.media.set_shelves(next);
+        // Loaded behind the home screen: the first screen's posters are
+        // decoded from disk now, so that opening the board is not waiting
+        // on them.
+        if self.board_prewarmed && matches!(self.route(), Route::Home | Route::Boot) {
+            self.media.sync_artwork(&mut self.images, &self.views);
+        }
 
         if let Some(window) = self.window.upgrade() {
             window.set_media_rails(slint::ModelRc::from(self.media.rails()));
         }
         self.paint();
+    }
+
+    /// The board's shelves from what has come.
+    fn compose_shelves(&self) -> Vec<state::Shelf> {
+        let answered: Vec<bool> =
+            self.board_answered.iter().map(|answer| *answer != spotlight::Answer::Waiting).collect();
+        let rows = model::HomeRows {
+            rows: state::laid_out(&self.board, &answered),
+        };
+        state::shelves_from(&rows, self.library_listing.as_ref(), self.board_pending)
     }
 
     /// Puts the remote back where it was before the display changed hands.
@@ -7434,11 +9295,19 @@ impl App {
     // ------------------------------------------------------------- the drawing
 
     fn paint(&mut self) {
+        if self.board_gate.waiting() && self.board_settle(false) {
+            return;
+        }
         /// A screen onto the panel, and which one it replaced (`came-from`)
         /// before it, so the screen coming up knows where the eye was.
         fn show(window: &MediaBoxWindow, screen: &str) {
             let was = window.get_screen();
             if was != screen {
+                // The board comes up afresh: its spotlight's backdrop comes
+                // in from its first drawn frame (`@starting-style`).
+                if screen == "media" {
+                    window.set_media_entered(false);
+                }
                 window.set_came_from(was);
                 window.set_screen(screen.into());
             }
@@ -7447,6 +9316,7 @@ impl App {
             return;
         };
         let route = self.route();
+        self.apply_zoom(&window);
         self.pointer_sync();
         {
             let session = screens::account::Session::from_status(self.status.as_ref());
@@ -8037,14 +9907,15 @@ impl App {
         window.set_library_action(library.action as i32);
         window.set_library_place(library.place as i32);
         window.set_library_index(library.index() as i32);
-        window.set_library_columns(screens::library::COLUMNS as i32);
+        window.set_library_columns(self.library.columns as i32);
 
-        let anchor = self.grid_anchor(self.library.index(), screens::library::COLUMNS);
+        let anchor = self.grid_anchor(self.library.index(), self.library.columns);
         let tiles = grid_posters(
             &mut self.images,
             self.library.items(),
             anchor,
-            screens::library::COLUMNS,
+            self.library.columns,
+            true,
         );
         window.set_library_items(slint::ModelRc::new(slint::VecModel::from(tiles)));
     }
@@ -8058,9 +9929,16 @@ impl App {
         window.set_detail_facts(strings(detail.facts().into_iter()));
         window.set_detail_imdb(detail.has_rating());
         window.set_detail_summary(detail.meta.description.clone().unwrap_or_default().into());
-        window.set_detail_genres(strings(detail.genres().into_iter()));
-        window.set_detail_cast(strings(detail.meta.cast.iter().take(4).cloned()));
-        window.set_detail_directors(strings(detail.meta.director.iter().take(3).cloned()));
+        // The record is 50rem wide, as stremio-web's hero is.
+        let (links, label) = detail.link_lines(50.0);
+        window.set_detail_links(slint::ModelRc::new(slint::VecModel::from(links)));
+        window.set_detail_links_label(label);
+        window.set_detail_pending(detail.pending);
+        window.set_detail_record_loaded(detail.record_loaded);
+        window.set_detail_backdrop_on(
+            detail.record_loaded
+                && detail.meta.background.as_deref().is_some_and(|url| !url.is_empty()),
+        );
 
         let faces = detail.action_faces();
         window.set_detail_actions(strings(faces.iter().map(|f| f.0.clone())));
@@ -8069,9 +9947,25 @@ impl App {
         window.set_detail_enabled(slint::ModelRc::new(slint::VecModel::from(detail.enabled())));
         window.set_detail_on_mark(detail.on_mark);
 
-        window.set_detail_sources(slint::ModelRc::new(slint::VecModel::from(
-            detail.rows_for_display(),
-        )));
+        if !self.detail_source_rows_bound {
+            self.detail_source_rows_bound = true;
+            window.set_detail_sources(slint::ModelRc::from(self.detail_source_rows.clone()));
+        }
+        let rows = detail.rows_for_display();
+        let ids: Vec<Value> =
+            detail.shown().into_iter().filter_map(|index| detail.sources.get(index)).map(|source| source.raw.clone()).collect();
+        // A press on a line whose source is no longer the one it went down
+        // on clicks nothing: a browser's click needs the press and the
+        // release on the same element, and a list that moved under the
+        // button has put another one there.
+        if let pointer::Phase::Pressed { hit: Some(pointer::Hit::Target(pointer::Zone::DetailSources, at)), .. } =
+            self.gesture.phase()
+            && self.detail_source_ids.get(at) != ids.get(at)
+        {
+            self.gesture.cancel();
+        }
+        self.detail_source_ids = ids;
+        sync_rows(&self.detail_source_rows, rows);
         window.set_detail_note(detail.note.clone().into());
         window.set_detail_col(detail.action as i32);
         window.set_detail_on_sources(detail.pane == detail::Pane::Sources);
@@ -8101,17 +9995,23 @@ impl App {
             if index.abs_diff(near) > 6 {
                 continue;
             }
-            let Some(url) = episodes
-                .get(index)
-                .and_then(|video| video.thumbnail.clone())
-                .filter(|url| !url.is_empty())
-            else {
+            let Some(video) = episodes.get(index) else {
                 continue;
             };
+            let Some(url) = video.thumbnail.clone().filter(|url| !url.is_empty()) else {
+                continue;
+            };
+            // `hidesSpoiler`: an episode -- a season and a number -- not
+            // watched, with "İzlenmemiş bölümlerin resmini bulanıklaştır".
+            let spoiler = self.ui_prefs.hide_spoilers
+                && video.season.is_some()
+                && video.episode.is_some()
+                && !row.watched;
             let key = images::Key::new(&url, state::THUMBNAIL_WIDTH);
             self.images.want(&key);
             if let Some(art) = self.images.get(&key) {
-                row.art = art;
+                row.art = if spoiler { spoiler_art(&mut self.spoilers, &url, &art) } else { art };
+                row.blurred = spoiler;
             }
         }
         window.set_detail_episodes(slint::ModelRc::new(slint::VecModel::from(rows)));
@@ -8128,11 +10028,24 @@ impl App {
         // and swapping the name for the logo a moment later.
         let mut logo_pending = false;
         if let Some(url) = detail.meta.logo.clone().filter(|url| !url.is_empty()) {
-            let key = images::Key::new(&url, state::POSTER_WIDTH);
+            // Decoded as wide as stremio-web's own logo (`logo/medium`,
+            // 800 px), which it draws at most 30rem across.
+            let key = images::Key::new(&url, LOGO_WIDTH);
             self.images.want(&key);
-            match self.images.get(&key) {
-                Some(art) => window.set_detail_logo(art),
-                None => logo_pending = true,
+            match &self.detail_logo {
+                Some((held, art)) if *held == url => window.set_detail_logo(art.clone()),
+                _ => match self.images.get(&key) {
+                    Some(art) => {
+                        let inked = art
+                            .to_rgba8()
+                            .and_then(|buffer| images::ink(&buffer))
+                            .map(slint::Image::from_rgba8)
+                            .unwrap_or(art);
+                        self.detail_logo = Some((url, inked.clone()));
+                        window.set_detail_logo(inked);
+                    }
+                    None => logo_pending = true,
+                },
             }
         }
         window.set_detail_logo_pending(logo_pending);
@@ -8162,6 +10075,10 @@ impl App {
             if self.detail_backdrop.as_deref() != Some(url.as_str()) {
                 if let Some(art) = self.images.get(&key) {
                     self.detail_backdrop = Some(url);
+                    // Under the stream panel, as its backdrop filter shows it.
+                    if let Some(buffer) = art.to_rgba8() {
+                        window.set_detail_art_frosted(slint::Image::from_rgba8(images::frosted(&buffer, 1920.0)));
+                    }
                     // Into the slot the fade goes to, so it fades in.
                     self.detail_fade = if self.detail_fade > 0.5 { 0.0 } else { 1.0 };
                     if self.detail_fade > 0.5 {
@@ -9192,6 +11109,9 @@ fn grid_posters(
     items: &[state::Item],
     focus: usize,
     columns: usize,
+    // Discover's (`watched={metaItem.watched}`) and the library's (`LibItem`)
+    // titles wear the watched badge; the board's do not.
+    badge: bool,
 ) -> Vec<PosterItem> {
     let row = focus / columns.max(1);
     let near = |index: usize| (index / columns.max(1)).abs_diff(row) <= 3;
@@ -9216,7 +11136,7 @@ fn grid_posters(
                 hue: item.hue,
                 progress: item.progress,
                 local: item.local,
-                watched: item.record.as_ref().is_some_and(|r| r.times_watched > 0),
+                watched: badge && item.record.as_ref().is_some_and(|r| r.times_watched > 0),
                 dismissable: item.continuing,
             }
         })
@@ -9362,6 +11282,7 @@ impl App {
             gesture: pointer::Gesture::default(),
             coast_timer: slint::Timer::default(),
             pointer_lit: None,
+            pointer_pressed_on: None,
             pointer_over: None,
             pointer_area: None,
             windows: pointer::Windows::default(),
@@ -9378,6 +11299,29 @@ impl App {
             settings,
             media_settings: screens::media_settings::MediaSettings::new(),
             prefs: prefs::read(&files.prefs),
+            ui_prefs: prefs::read_interface(interface_prefs_file()),
+            spoilers: std::collections::HashMap::new(),
+            spot_art: std::collections::HashMap::new(),
+            spot_logos: std::collections::HashMap::new(),
+            spot_asked: std::collections::HashSet::new(),
+            spot_picker: None,
+            content: None,
+            content_page: screens::content::ContentPage::default(),
+            content_busy: false,
+            content_items: Rc::new(slint::VecModel::default()),
+            content_items_bound: false,
+            content_glide: true,
+            content_instance: None,
+            content_revision: 0,
+            content_unsure: None,
+            content_drop_shown: (None, 0),
+            content_before: None,
+            content_drop_answered: false,
+            detail_source_rows: Rc::new(slint::VecModel::default()),
+            detail_source_rows_bound: false,
+            detail_source_ids: Vec::new(),
+            spot_nudge: None,
+            spot_nudge_timer: slint::Timer::default(),
             layout,
             interface: files.interface.clone(),
             appearance: kept,
@@ -9438,15 +11382,28 @@ impl App {
             live_reopened: None,
             hero_meta: std::collections::HashMap::new(),
             hero_state: std::collections::HashMap::new(),
+            spot_library_pending: None,
+            spot_model: std::rc::Rc::new(slint::VecModel::default()),
+            spot_model_bound: false,
             library_listing: None,
             board: Vec::new(),
+            board_answered: Vec::new(),
+            spot_widened: std::collections::HashSet::new(),
             board_load: 0,
+            board_planned_load: 0,
+            library_done_load: 0,
+            board_gate: board_gate::Gate::default(),
+            board_wait_timer: slint::Timer::default(),
+            board_up_at: None,
+            board_prewarmed: false,
             board_pending: false,
             detail_backdrop: None,
+            detail_logo: None,
             notice_until: None,
             device_toast_until: None,
             volume_osd: None,
             detail_fade: 0.0,
+            detail_entering: false,
             epoch: 0,
             resume: session::read(&files.state),
             account_focus: 0,
@@ -9478,6 +11435,10 @@ fn wire_pointer(window: &MediaBoxWindow) {
     hub.on_view(|surface, lane, first| {
         with_app(|app| app.pointer_view(surface.as_str(), lane, first))
     });
+    let drag = window.global::<ContentDrag>();
+    drag.on_take(|line, y| with_app(|app| app.content_take(line, y)));
+    drag.on_drag(|y| with_app(|app| app.content_drag(y)));
+    drag.on_put(|| with_app(|app| app.content_put()));
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -9574,10 +11535,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let handle = window.as_weak();
         let reported = std::cell::Cell::new(false);
+        // After the loop's turn: the application may be the one that
+        // changed the zoom.
+        platform::on_resized(|| {
+            slint::Timer::single_shot(std::time::Duration::ZERO, || {
+                with_app(|app| app.paint());
+            });
+        });
         platform::on_drawn(move || {
             with_app(|app| {
                 app.meter.frame();
                 app.opening_drawn = app.opening_drawn.saturating_add(1);
+                // The page of the title just opened is on the panel, not
+                // entered: from here its backdrop, logo and content come in.
+                // The board, as the detail page: its spotlight comes in from
+                // the first frame it was drawn in.
+                if app.route() == Route::Media {
+                    if let Some(window) = app.window.upgrade() {
+                        if window.get_screen() == "media" && !window.get_media_entered() {
+                            window.set_media_entered(true);
+                            window.window().request_redraw();
+                        }
+                    }
+                }
+                if app.detail_entering && app.route() == Route::Detail {
+                    app.detail_entering = false;
+                    if let Some(window) = app.window.upgrade() {
+                        window.set_detail_entered(true);
+                        window.window().request_redraw();
+                    }
+                }
             });
             if !reported.replace(true) {
                 if let Some(window) = handle.upgrade() {
@@ -9650,6 +11637,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             None => with_app(|app| app.typed(first)),
         }
+    });
+
+    // The spotlight's pager filled: its next title.
+    window.on_media_spot_cycle(|| {
+        with_app(|app| {
+            if app.media.turn(1, false) {
+                app.paint();
+            }
+        });
+    });
+
+    // The interface's language, as "Kullanıcı Arayüzü Dili" keeps it.
+    with_app(|app| app.apply_language());
+
+    // Game controllers, read only while "Oyun kumandası desteğini
+    // etkinleştir" is on (`App::gamepad`).
+    gamepad::spawn(|pad| {
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.gamepad(pad)));
     });
 
     // Everything the daemon normalises — the CEC remote, the phone remote, an
@@ -10098,6 +12103,9 @@ fn sources_owed(loading: &[String], elapsed: std::time::Duration) -> bool {
     !loading.is_empty() && elapsed < SOURCE_BUDGET
 }
 
+/// How wide a title's logo is decoded: stremio-web's is `logo/medium`.
+const LOGO_WIDTH: u32 = 800;
+
 /// The least time between two asks of one discovery, so a media core that
 /// answered at once could not turn the asks into a busy loop.
 const SOURCE_ASK_SPACING: std::time::Duration = std::time::Duration::from_millis(50);
@@ -10279,7 +12287,8 @@ fn seconds_shown(seconds: f64) -> String {
 fn spawn_play_on_kodi(url: Option<String>, raw: serde_json::Value, start: u64, watch: serde_json::Value) {
     detached("mediabox-tv-play-kodi", async move {
         let client = rpc::Client::new(socket_path());
-        let stream = url.is_none().then_some(&raw);
+        let stream = with_url(url.as_deref(), &raw);
+        let stream = stream.as_ref();
         match client.play_on_kodi(url.as_deref(), stream, start, Some(&watch)).await {
             Ok(_) => eprintln!("mediabox-tv.play opened on kodi start={start}"),
             Err(rpc::Error::Refused { message, .. }) => {
@@ -10913,6 +12922,86 @@ fn page_of_film(status: &Value) -> Option<state::Item> {
 /// The subtitle settings the control plane keeps, for the catalogue's
 /// settings screen. The film's own status carries them and answers with no
 /// film playing too; nothing else in it is read here.
+/// "Ayarlar > İçerik": the account's content settings read, or one change
+/// to them made, by the media core; its answer -- the settings as they now
+/// are -- comes back to the event loop.
+/// `model` made `rows`, a line changed only where it differs: each line
+/// kept keeps its Slint instance (its `TouchArea`, its animations).
+fn sync_rows<T: Clone + PartialEq + 'static>(model: &slint::VecModel<T>, rows: Vec<T>) {
+    use slint::Model;
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (at, row) in rows.into_iter().enumerate() {
+        if at < model.row_count() {
+            if model.row_data(at).as_ref() != Some(&row) {
+                model.set_row_data(at, row);
+            }
+        } else {
+            model.push(row);
+        }
+    }
+}
+
+/// Returns the request's number: each asked after it has a higher one.
+/// `uid`: for a change, the account whose settings it was made on.
+fn spawn_content(change: Option<screens::content::Change>, uid: Option<String>) -> u64 {
+    use mediabox_core::Request;
+    use screens::content::Change;
+    let request = match &change {
+        None => Request::MediaContent,
+        Some(Change::Position { key, position }) => Request::MediaContentChange {
+            change: serde_json::json!({"key": key, "position": position, "uid": uid}),
+        },
+        Some(Change::Visible { key, visible }) => Request::MediaContentChange {
+            change: serde_json::json!({"key": key, "visible": visible, "uid": uid}),
+        },
+        Some(Change::Title { key, title }) => Request::MediaContentChange {
+            change: serde_json::json!({"key": key, "title": title, "uid": uid}),
+        },
+        Some(Change::Create { name, include, exclude }) => Request::MediaPresetCreate {
+            change: serde_json::json!({"name": name, "include": include, "exclude": exclude, "uid": uid}),
+        },
+        Some(Change::Select(id)) => Request::MediaPresetSelect { id: id.clone(), uid: uid.clone() },
+        Some(Change::Delete(id)) => Request::MediaPresetDelete { id: id.clone(), uid: uid.clone() },
+    };
+    // Named, never shown: a key carries the addon's address, and an
+    // address may carry the addon's own key to a debrid service.
+    let what = match &change {
+        None => "read",
+        Some(Change::Position { .. }) => "move",
+        Some(Change::Visible { .. }) => "show or hide",
+        Some(Change::Title { .. }) => "rename",
+        Some(Change::Create { .. }) => "preset create",
+        Some(Change::Select(_)) => "preset select",
+        Some(Change::Delete(_)) => "preset delete",
+    };
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if change.is_some() && uid.is_none() {
+        // Settings of no known account: not sent, as a change the media
+        // core would refuse.
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            with_app(|app| app.content_answered(asked, change, Err("no account".to_string())));
+        });
+        return asked;
+    }
+    let era = account_era();
+    detached("mediabox-tv-content", async move {
+        let client = rpc::Client::new(socket_path());
+        let answer = client.request(&request).await.map_err(|error| {
+            eprintln!("mediabox-tv.content {what} failed: {error}");
+            error.to_string()
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            if account_era() == era {
+                with_app(|app| app.content_answered(asked, change, answer));
+            }
+        });
+    });
+    asked
+}
+
 fn spawn_subtitle_preferences(generation: u64) {
     detached("mediabox-tv-subtitle-prefs", async move {
         let client = rpc::Client::new(socket_path());
@@ -11031,6 +13120,18 @@ fn spawn_here(command: HereCommand) {
     });
 }
 
+/// What goes to the control plane beside a source: the addon's stream
+/// itself when it is played by it, and with a URL only the column's mark of
+/// it (`playedKey`), which makes it the one last used once it plays -- the
+/// whole descriptor is not carried twice. A source without one (the
+/// appliance's own library) sends nothing beside its URL.
+fn with_url(url: Option<&str>, raw: &serde_json::Value) -> Option<serde_json::Value> {
+    match url {
+        None => Some(raw.clone()),
+        Some(_) => raw.get("playedKey").map(|key| serde_json::json!({"playedKey": key})),
+    }
+}
+
 /// Starts the film on this interface's own video plane.
 ///
 /// The name and the length go with it. Neither is the player's to work out —
@@ -11045,16 +13146,44 @@ fn spawn_play_here(
     start: u64,
     watch: serde_json::Value,
     opening: u64,
+    panel: u64,
 ) {
     detached("mediabox-tv-play-here", async move {
         let client = rpc::Client::new(socket_path());
-        let stream = url.is_none().then_some(&raw);
+        let stream = with_url(url.as_deref(), &raw);
+        let stream = stream.as_ref();
         match client
             .play_here(url.as_deref(), stream, start, Some(title.as_str()), runtime, Some(&watch))
             .await
         {
             Ok(answer) => {
                 eprintln!("mediabox-tv.play started here=true");
+                // It plays: the column shows it as the one last used of its
+                // video when it is back in view (the control plane kept it).
+                if let (Some(key), Some(video)) = (
+                    raw.get("playedKey").cloned(),
+                    watch.get("videoId").and_then(serde_json::Value::as_str).or_else(|| watch.get("id").and_then(serde_json::Value::as_str)).map(str::to_string),
+                ) {
+                    let id = watch.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|app| {
+                            // Only the page and the opening it was started
+                            // from: the same title, the same source column
+                            // (`panel`: the episode's opening of it), and
+                            // this film still the one opening or playing.
+                            if opening_answer(app.here.as_ref(), opening) != OpeningAnswer::Ours {
+                                return;
+                            }
+                            if let Some(detail) = app
+                                .detail
+                                .as_mut()
+                                .filter(|detail| detail.id == id && detail.panel == panel)
+                            {
+                                detail.played(&key, &video);
+                            }
+                        });
+                    });
+                }
                 // The control plane's number for this film: how its ending
                 // will be recognised.
                 if let Some(film) = answer.get("film").and_then(serde_json::Value::as_u64) {
@@ -11185,10 +13314,10 @@ fn spawn_media_logout() {
 /// The loader thread runs until it has something and then stops, which is
 /// right for a box that has just been turned on and wrong for one whose
 /// add-ons have just been replaced.
-fn spawn_home_reload() {
+fn spawn_home_reload(spotlight: prefs::Spotlight) {
     // A new load: rows of the account before this one are not taken for this
     // one's, and a catalogue the new account does not have leaves the board.
-    spawn_loader();
+    spawn_loader(spotlight);
 }
 
 /// The board's indicator lights.
@@ -11553,7 +13682,14 @@ fn board_cancel() -> &'static tokio::sync::watch::Sender<u64> {
     CANCEL.get_or_init(|| tokio::sync::watch::Sender::new(0))
 }
 
-fn spawn_loader() {
+/// How many titles a catalogue "Günün Seçimi" takes its titles from is
+/// asked for: a page of it, as stremio-core asks a catalogue
+/// (`CATALOG_PAGE_SIZE`), where a shelf shows its first `RAIL_LIMIT`.
+const SPOTLIGHT_PAGE: u32 = 100;
+
+/// `spotlight`: "Günün Seçimi" as it is set; the catalogues it takes its
+/// titles from are asked for a whole page, the others for a shelf.
+fn spawn_loader(spotlight: prefs::Spotlight) {
     // The new load is the board's from now: whatever the one before it still
     // has under way is not taken, and it stops asking.
     let load = BOARD_LOAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -11618,13 +13754,27 @@ fn spawn_loader() {
                             }
                             Err(_) => None,
                         };
-                        if library.is_some() {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                with_app(|app| app.board_planned(load, None, library));
+                        // Failed or not, the library has answered: the board
+                        // no longer waits to know where its first shelf is.
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_app(|app| {
+                                if library.is_some() {
+                                    app.board_planned(load, None, library);
+                                }
+                                app.library_answered(load);
                             });
-                        }
+                        });
                     });
 
+                    // The spotlight's catalogues: its titles are those of the
+                    // whole answer with a backdrop (`merge_spotlight_items`
+                    // over the page), not of the shelf's first few.
+                    let spotted: Vec<prefs::CatalogKey> = if spotlight.enabled {
+                        let plan = state::plan_catalogues(&asked);
+                        spotlight::picks(&plan, &spotlight).into_iter().filter_map(|at| spotlight::key(&plan[at])).collect()
+                    } else {
+                        Vec::new()
+                    };
                     // Each catalogue on its own, shown as it comes: a slow one
                     // is late, it does not hold the others.
                     let gate = board_gate();
@@ -11632,6 +13782,10 @@ fn spawn_loader() {
                     for (index, row) in asked.into_iter().enumerate() {
                         let client = client.clone();
                         let gate = gate.clone();
+                        let limit = match state::plan_catalogues(std::slice::from_ref(&row)).first().and_then(spotlight::key) {
+                            Some(key) if spotted.contains(&key) => SPOTLIGHT_PAGE,
+                            _ => state::RAIL_LIMIT as u32,
+                        };
                         rows.spawn(async move {
                             let _place = gate.acquire_owned().await;
                             if board_superseded(load) {
@@ -11639,7 +13793,7 @@ fn spawn_loader() {
                             }
                             let at = Instant::now();
                             let answer = client
-                                .catalog_row(&row.kind, &row.catalog_id, &row.addon_id, state::RAIL_LIMIT as u32)
+                                .catalog_row(&row.kind, &row.catalog_id, &row.addon_id, limit)
                                 .await
                                 .map(|found| found.items)
                                 .map_err(|e| e.to_string());

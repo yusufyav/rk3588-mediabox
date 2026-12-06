@@ -9,7 +9,7 @@ import { Metrics } from "../theme.slint";
 
 export global Quiet {
     // One design pixel, on this panel.
-    out property <float> u: min(Metrics.vw / 1920px, Metrics.vh / 1080px);
+    out property <float> u: min(Metrics.uw / 1920px, Metrics.uh / 1080px);
     // A hairline that stays one device pixel wide or more at every scale.
     out property <length> hairline: 1px * max(1, u);
 

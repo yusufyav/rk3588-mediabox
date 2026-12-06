@@ -26,3 +26,9 @@ aynı şekilde değişir.
 5. Commitler tamamlanmış, doğrulanmış ve anlamlı değişiklikleri temsil eder.
 6. Kullanıcı açıkça yetkilendirmeden commit, push, tag veya remote geçmiş
    değişikliği yapılmaz.
+
+## Çalışma disiplini
+
+- İlişkili değişiklikleri toplu gerçekleştir; her küçük değişiklik için derleme, test ve deploy yapma.
+- Hedefli doğrulama yap; gereksiz işlem tekrarlarından ve kaynak tüketiminden kaçın.
+- Geçici artefaktları asgari düzeyde üret, yalnız gerekli kanıtları sakla ve iş sonunda temizle.

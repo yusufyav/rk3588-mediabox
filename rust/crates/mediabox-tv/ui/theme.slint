@@ -187,14 +187,47 @@ export global Icons {
 }
 
 export global Metrics {
-    // Set by the root window, and again whenever the panel changes under us.
+    // Set by the root window, and again whenever the panel changes under us:
+    // the layout's viewport, in the panel's logical pixels -- under
+    // "Arayüzü yakınlaştır" the reference's `@viewport-width` and
+    // `@viewport-height` (`100vw / var(--interface-scale)`), the screen as
+    // narrow as the zoom makes it.
     in property <length> vw: 1920px;
     in property <length> vh: 1080px;
+    // "Arayüzü yakınlaştır": the reference's CSS zoom on its whole page
+    // (stremio-web `common/interfaceScale.ts`, `html { zoom }`). The panel
+    // draws every logical pixel this much larger (platform.rs `set_zoom`);
+    // 1 outside "Filmler ve Diziler".
+    in property <float> zoom: 1;
+    // The viewport a CSS zoom leaves its `vw` and `vh` units on: the panel's
+    // own, unzoomed. A length written in them is zoomed with everything
+    // else, as the reference's are, so the figures below that follow the
+    // panel's width grow with the zoom instead of standing still.
+    out property <length> uw: vw * zoom;
+    out property <length> uh: vh * zoom;
+
+    // The reference's root font size (`App/styles.less`): 18px from a
+    // viewport of 2800, 16px to it, 15px to 2200, 14px to 1600 -- its media
+    // queries scaled with its zoom (`scaleMediaQuery`), so they read the
+    // zoomed viewport. Every rem of "Filmler ve Diziler" is this.
+    out property <length> rem: vw > 2800px ? 18px : vw > 2200px ? 16px : vw > 1600px ? 15px : 14px;
+    // The reference's scroll bar beside a scrolled page: ten device pixels
+    // whatever the zoom, which is what its rows and grids are narrower by.
+    out property <length> scrollbar: 10px / zoom;
+    // How many posters a board row shows (`MetaRow` `.visible-items`), by
+    // the viewport's width.
+    out property <int> row-items: vw > 2200px ? 10 : vw > 1900px ? 9 : vw > 1600px ? 8 : vw > 1300px ? 7 : vw > 1000px ? 6 : vw > 800px ? 5 : 4;
+    // A landscape row's (`.board-row-landscape`).
+    out property <int> row-items-wide: row-items - 1;
+    // The library's grid columns (`routes/Library/styles.less`).
+    out property <int> library-columns: vw > 2200px ? 10 : vw > 1900px ? 9 : vw > 1600px ? 8 : vw > 1300px ? 7 : vw > 1000px ? 6 : vw > 800px ? 5 : vw > 640px ? 4 : 3;
+    // Discover's grid columns (`routes/Discover/styles.less`).
+    out property <int> grid-columns: vw > 2800px ? 10 : vw > 2500px ? 9 : vw > 2200px ? 8 : vw > 1900px ? 7 : vw > 1600px ? 6 : vw > 1300px ? 5 : vw > 1000px ? 4 : vw > 800px ? 5 : vw > 640px ? 4 : 3;
 
     // A poster is 2:3 and as wide as the panel affords, within bounds.
     // The reference's poster, measured off a 4K screenshot of Stremio's
     // board: 9.09% of the width, 1:1.461, nine across a row.
-    out property <length> card-w: max(100px, min(470px, vw * 0.0909));
+    out property <length> card-w: max(100px, min(470px, uw * 0.0909));
     out property <length> card-h: card-w * 1.461;
 
     // The ring around a focused poster: the reference's 0.2rem, which is 1.7%
@@ -207,49 +240,49 @@ export global Metrics {
 
     // The screen's inset, the gap between posters, and the height of the bar
     // every screen starts below.
-    out property <length> gutter: max(16px, min(104px, vw * 0.027));
-    out property <length> rail-gap: max(9px, min(60px, vw * 0.0137));
-    out property <length> topbar: max(50px, min(128px, vh * 0.064));
+    out property <length> gutter: max(16px, min(104px, uw * 0.027));
+    out property <length> rail-gap: max(9px, min(60px, uw * 0.0137));
+    out property <length> topbar: max(50px, min(128px, uh * 0.064));
 
     // The type scale's root. Everything else is a multiple of it.
-    out property <length> root-font: max(15px, min(44px, vw * 0.0116));
+    out property <length> root-font: max(15px, min(44px, uw * 0.0116));
 
-    out property <length> title-hero: max(38px, min(86px, vw * 0.048));
-    out property <length> title-screen: max(30px, min(62px, vw * 0.034));
-    out property <length> title-detail: max(27px, min(51px, vw * 0.029));
+    out property <length> title-hero: max(38px, min(86px, uw * 0.048));
+    out property <length> title-screen: max(30px, min(62px, uw * 0.034));
+    out property <length> title-detail: max(27px, min(51px, uw * 0.029));
     // The reference's row heading and poster name, off the same screenshot.
     // Sized so the same words are as wide as the reference's: its face is not
     // Inter, and Inter set at its measured cap height ran 1.2 times as wide.
-    out property <length> title-rail: max(15px, vw * 0.0109);
-    out property <length> text-card: max(11px, vw * 0.0063);
+    out property <length> title-rail: max(15px, uw * 0.0109);
+    out property <length> text-card: max(11px, uw * 0.0063);
     out property <length> text-meta: root-font;
     out property <length> text-chip: root-font * 0.72;
     out property <length> text-label: root-font * 0.74;
 
     // Where the focused band parks, measured from the top of the scrolling
     // area.
-    out property <length> top-inset: max(60px, vh * 0.08);
+    out property <length> top-inset: max(60px, uh * 0.08);
 
     // Vertical rhythm between blocks on a screen.
-    out property <length> block-gap: max(10px, min(40px, vh * 0.016));
+    out property <length> block-gap: max(10px, min(40px, uh * 0.016));
 
     // The launcher's tiles. The web interface's own `.app-grid` measurement:
     // minmax(clamp(104px, 9.6vw, 300px), 1fr), with its row gap.
-    out property <length> tile-w: max(104px, min(300px, vw * 0.096));
-    out property <length> tile-gap: max(10px, min(36px, vw * 0.012));
+    out property <length> tile-w: max(104px, min(300px, uw * 0.096));
+    out property <length> tile-gap: max(10px, min(36px, uw * 0.012));
 
     // A poster grid — search and the library. Slightly tighter than a shelf,
     // because a grid is read in two directions.
-    out property <length> grid-gap: max(10px, min(34px, vw * 0.0115));
+    out property <length> grid-gap: max(10px, min(34px, uw * 0.0115));
 
     // The letter grid on the search screen.
     // Measured off the panel rather than chosen: at the old size ten columns
     // covered a third of a 4K screen and the grid read as a control panel in
     // the corner rather than as the thing being used. These put it at about
     // two fifths, which is where a television keyboard belongs.
-    out property <length> key-w: max(52px, min(140px, vw * 0.040));
+    out property <length> key-w: max(52px, min(140px, uw * 0.040));
     out property <length> key-h: key-w * 0.72;
-    out property <length> key-gap: max(5px, min(14px, vw * 0.005));
+    out property <length> key-gap: max(5px, min(14px, uw * 0.005));
 
     // ---- the home screen's own frame
     //
@@ -260,20 +293,20 @@ export global Metrics {
     // here.
 
     // .vitals  gap
-    out property <length> widget-gap: max(8px, min(22px, vh * 0.01));
+    out property <length> widget-gap: max(8px, min(22px, uh * 0.01));
     // .widget  padding
-    out property <length> widget-pad-y: max(10px, min(26px, vw * 0.011));
-    out property <length> widget-pad-x: max(12px, min(28px, vw * 0.012));
+    out property <length> widget-pad-y: max(10px, min(26px, uw * 0.011));
+    out property <length> widget-pad-x: max(12px, min(28px, uw * 0.012));
     // .widget-time  font-size: clamp(1.9rem, 3vw, 4rem)
-    out property <length> clock-size: max(root-font * 1.9, min(root-font * 4, vw * 0.03));
+    out property <length> clock-size: max(root-font * 1.9, min(root-font * 4, uw * 0.03));
     // .dial-ring  width
-    out property <length> dial-d: max(48px, min(140px, vw * 0.044));
+    out property <length> dial-d: max(48px, min(140px, uw * 0.044));
     // .dials  gap
-    out property <length> dial-gap: max(10px, min(28px, vw * 0.011));
+    out property <length> dial-gap: max(10px, min(28px, uw * 0.011));
 
     // A sheet over the screen: the sources, the power menu, a confirmation.
-    out property <length> sheet-w: max(320px, min(900px, vw * 0.44));
-    out property <length> sheet-pad: max(14px, min(44px, vw * 0.016));
+    out property <length> sheet-w: max(320px, min(900px, uw * 0.44));
+    out property <length> sheet-pad: max(14px, min(44px, uw * 0.016));
 
     // ---- the settings screens
     //
@@ -287,58 +320,58 @@ export global Metrics {
     // pixels, but never so small that the rasteriser loses the letters.
 
     // How far in from the panel's edges anything is drawn.
-    out property <length> safe-x: max(24px, min(120px, vw * 0.036));
-    out property <length> safe-y: max(18px, min(80px, vh * 0.05));
+    out property <length> safe-x: max(24px, min(120px, uw * 0.036));
+    out property <length> safe-y: max(18px, min(80px, uh * 0.05));
 
     // The category column: its width, the height of one entry, its inset.
-    out property <length> nav-w: max(236px, min(560px, vw * 0.19));
-    out property <length> nav-item-h: max(40px, min(96px, vh * 0.058));
-    out property <length> nav-pad: max(10px, min(30px, vw * 0.0105));
+    out property <length> nav-w: max(236px, min(560px, uw * 0.19));
+    out property <length> nav-item-h: max(40px, min(96px, uh * 0.058));
+    out property <length> nav-pad: max(10px, min(30px, uw * 0.0105));
     // Where the content column starts, and how wide it may be.
-    out property <length> pane-x: safe-x + nav-w + max(28px, min(120px, vw * 0.045));
+    out property <length> pane-x: safe-x + nav-w + max(28px, min(120px, uw * 0.045));
     out property <length> pane-w: vw - pane-x - safe-x;
     // A list of settings is capped rather than run to the far edge: a label on
     // one side of a wide panel and its value on the other cannot be read as
     // one line from a sofa.
-    out property <length> list-w: min(pane-w, max(480px, vw * 0.44));
+    out property <length> list-w: min(pane-w, max(480px, uw * 0.44));
 
     // The type. 1080p: 45 / 30 / 26 / 21 / 19.
-    out property <length> t-page: max(28px, min(96px, vw * 0.0234));
+    out property <length> t-page: max(28px, min(96px, uw * 0.0234));
     // Quiet OS's design pixel (Quiet.u): its settings family sets type and
     // rows on its own 1920 x 1080 scale, so a radio's list and an editor
     // read as the settings list they were opened from.
-    out property <float> qu: min(vw / 1920px, vh / 1080px);
-    out property <length> t-section: Theme.quiet ? 24px * qu : max(18px, min(64px, vw * 0.0152));
-    out property <length> t-primary: Theme.quiet ? 20px * qu : max(17px, min(56px, vw * 0.0135));
-    out property <length> t-secondary: Theme.quiet ? 16px * qu : max(14.5px, min(46px, vw * 0.011));
-    out property <length> t-meta: Theme.quiet ? 14px * qu : max(13.5px, min(40px, vw * 0.0099));
-    out property <length> t-nav-head: max(20px, min(68px, vw * 0.0167));
+    out property <float> qu: min(uw / 1920px, uh / 1080px);
+    out property <length> t-section: Theme.quiet ? 24px * qu : max(18px, min(64px, uw * 0.0152));
+    out property <length> t-primary: Theme.quiet ? 20px * qu : max(17px, min(56px, uw * 0.0135));
+    out property <length> t-secondary: Theme.quiet ? 16px * qu : max(14.5px, min(46px, uw * 0.011));
+    out property <length> t-meta: Theme.quiet ? 14px * qu : max(13.5px, min(40px, uw * 0.0099));
+    out property <length> t-nav-head: max(20px, min(68px, uw * 0.0167));
 
     // Rows. A card is a row that does something; a reading only says.
-    out property <length> set-h: Theme.quiet ? 86px * qu : max(62px, min(190px, vh * 0.092));
-    out property <length> set-h-flat: Theme.quiet ? 74px * qu : max(50px, min(150px, vh * 0.07));
-    out property <length> reading-h: Theme.quiet ? 62px * qu : max(40px, min(128px, vh * 0.058));
-    out property <length> header-h: Theme.quiet ? 58px * qu : max(38px, min(120px, vh * 0.058));
-    out property <length> row-gap: Theme.quiet ? 12px * qu : max(7px, min(26px, vh * 0.012));
+    out property <length> set-h: Theme.quiet ? 86px * qu : max(62px, min(190px, uh * 0.092));
+    out property <length> set-h-flat: Theme.quiet ? 74px * qu : max(50px, min(150px, uh * 0.07));
+    out property <length> reading-h: Theme.quiet ? 62px * qu : max(40px, min(128px, uh * 0.058));
+    out property <length> header-h: Theme.quiet ? 58px * qu : max(38px, min(120px, uh * 0.058));
+    out property <length> row-gap: Theme.quiet ? 12px * qu : max(7px, min(26px, uh * 0.012));
     // Between the rows of a list of cards. Quiet's rows are hairlines, not
     // cards: they stand edge to edge.
     out property <length> stack-gap: Theme.quiet ? 0px : row-gap;
-    out property <length> card-pad: Theme.quiet ? 22px * qu : max(14px, min(56px, vw * 0.0145));
+    out property <length> card-pad: Theme.quiet ? 22px * qu : max(14px, min(56px, uw * 0.0145));
     // Quiet OS rounds them further: a surface there is a soft lift, not a box.
-    out property <length> s-radius: Theme.quiet ? max(16px, min(52px, vw * 0.0135)) : max(10px, min(32px, vw * 0.0083));
-    out property <length> icon: Theme.quiet ? 21px * qu : max(20px, min(68px, vw * 0.0172));
-    out property <length> icon-small: Theme.quiet ? 15px * qu : max(15px, min(52px, vw * 0.0125));
+    out property <length> s-radius: Theme.quiet ? max(16px, min(52px, uw * 0.0135)) : max(10px, min(32px, uw * 0.0083));
+    out property <length> icon: Theme.quiet ? 21px * qu : max(20px, min(68px, uw * 0.0172));
+    out property <length> icon-small: Theme.quiet ? 15px * qu : max(15px, min(52px, uw * 0.0125));
 
     // The focus outline and its glow. Whole-ish pixels at 1080p so the line is
     // crisp; the 4K panel doubles it with everything else.
-    out property <length> focus-w: max(2px, min(6px, vw * 0.0016));
-    out property <length> glow-w: max(3px, min(10px, vw * 0.0024));
+    out property <length> focus-w: max(2px, min(6px, uw * 0.0016));
+    out property <length> glow-w: max(3px, min(10px, uw * 0.0024));
 
     // A small label: HDR, 10-bit, Bağlı.
-    out property <length> badge-h: Theme.quiet ? 24px * qu : max(22px, min(64px, vh * 0.03));
+    out property <length> badge-h: Theme.quiet ? 24px * qu : max(22px, min(64px, uh * 0.03));
 
     // A dialog over a settings screen.
-    out property <length> dialog-w: max(420px, min(1180px, vw * 0.4));
-    out property <length> dialog-pad: max(18px, min(64px, vw * 0.0185));
-    out property <length> button-h: Theme.quiet ? 50px * qu : max(40px, min(110px, vh * 0.054));
+    out property <length> dialog-w: max(420px, min(1180px, uw * 0.4));
+    out property <length> dialog-pad: max(18px, min(64px, uw * 0.0185));
+    out property <length> button-h: Theme.quiet ? 50px * qu : max(40px, min(110px, uh * 0.054));
 }

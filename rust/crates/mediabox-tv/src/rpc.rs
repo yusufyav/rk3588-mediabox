@@ -250,9 +250,12 @@ impl Client {
         if let Some(seconds) = duration_seconds.filter(|seconds| *seconds > 0) {
             request["duration_seconds"] = json!(seconds);
         }
+        // The addon's stream goes with its URL: the control plane plays the
+        // URL, and the stream is the one last used of the title's video.
         if let Some(url) = url {
             request["url"] = json!(url);
-        } else if let Some(stream) = stream {
+        }
+        if let Some(stream) = stream {
             request["stream"] = stream.clone();
         }
         self.call(request).await
@@ -274,9 +277,12 @@ impl Client {
         if let Some(watch) = watch {
             request["watch"] = watch.clone();
         }
+        // The addon's stream goes with its URL: the control plane plays the
+        // URL, and the stream is the one last used of the title's video.
         if let Some(url) = url {
             request["url"] = json!(url);
-        } else if let Some(stream) = stream {
+        }
+        if let Some(stream) = stream {
             request["stream"] = stream.clone();
         }
         self.call(request).await

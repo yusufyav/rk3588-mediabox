@@ -93,6 +93,9 @@ pub struct ImageManager {
 
     bytes: usize,
     tick: u64,
+    /// Where the downloaded bytes are kept, to tell a picture this process
+    /// can have in a moment from one it has to go out for (`settled`).
+    dir: PathBuf,
 }
 
 struct Entry {
@@ -110,6 +113,7 @@ impl ImageManager {
         let dir = cache_dir.as_ref().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
 
+        let kept = dir.clone();
         let (wanted_tx, wanted_rx) = std::sync::mpsc::channel::<Key>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
 
@@ -126,6 +130,7 @@ impl ImageManager {
             failed: HashMap::new(),
             bytes: 0,
             tick: 0,
+            dir: kept,
         }
     }
 
@@ -159,9 +164,12 @@ impl ImageManager {
     }
 
     /// Moves whatever the worker finished into the cache. Returns true if
-    /// anything arrived, which is the caller's signal to repaint the window.
+    /// anything arrived -- a picture, or one given up on, which settles it
+    /// as much as its arrival would (`settled`) -- which is the caller's
+    /// signal to repaint the window.
     pub fn collect(&mut self) -> bool {
         let mut changed = false;
+        let mut arrived = false;
 
         while let Ok(done) = self.done.try_recv() {
             match done {
@@ -183,6 +191,7 @@ impl ImageManager {
                 Done::Failed(key) => {
                     self.pending.remove(&key);
                     self.failed.insert(key, std::time::Instant::now());
+                    arrived = true;
                 }
             }
         }
@@ -190,7 +199,7 @@ impl ImageManager {
         if changed {
             self.evict();
         }
-        changed
+        changed || arrived
     }
 
     /// Least-recently-used, by bytes. Linear in the number of held pictures,
@@ -208,6 +217,33 @@ impl ImageManager {
             if let Some(entry) = self.cache.remove(&victim) {
                 self.bytes -= entry.bytes;
             }
+        }
+    }
+
+    /// Whether the picture is as it will be for now without the network:
+    /// here, given up on, or not on disk. One on disk is only a decode away,
+    /// and a screen going up waits for it (`App::board_first_screen`); one
+    /// that has to be downloaded is not waited for.
+    pub fn settled(&self, key: &Key) -> bool {
+        key.url.is_empty()
+            || self.cache.contains_key(key)
+            || self.failed.contains_key(key)
+            || !on_disk(&self.dir, &key.url)
+    }
+
+    /// Where a picture is, for the timeline: held (decoded, in memory),
+    /// pending (asked for), failed, disk (on disk, not asked for) or absent.
+    pub fn state(&self, key: &Key) -> &'static str {
+        if self.cache.contains_key(key) {
+            "held"
+        } else if self.pending.contains_key(key) {
+            "pending"
+        } else if self.failed.contains_key(key) {
+            "failed"
+        } else if on_disk(&self.dir, &key.url) {
+            "disk"
+        } else {
+            "absent"
         }
     }
 
@@ -248,6 +284,10 @@ fn worker(dir: PathBuf, wanted: Receiver<Key>, done: Sender<Done>, poke: Poke) {
         };
 
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT));
+        // A picture on disk is a read and a decode: it does not wait behind
+        // downloads holding every one of `gate`'s places for as long as a
+        // slow host takes (a screen going up waits for it, `settled`).
+        let disk_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT));
         let tally = std::sync::Arc::new(std::sync::Mutex::new(Tally::default()));
 
         // The channel is synchronous and this is an async context, so the
@@ -269,16 +309,37 @@ fn worker(dir: PathBuf, wanted: Receiver<Key>, done: Sender<Done>, poke: Poke) {
             let dir = dir.clone();
             let done = done.clone();
             let gate = gate.clone();
+            let disk_gate = disk_gate.clone();
             let poke = poke.clone();
             let tally = tally.clone();
             let queued = std::time::Instant::now();
 
             tokio::spawn(async move {
-                let Ok(_permit) = gate.acquire().await else {
-                    return;
+                // On disk: read and decoded under a disk place, which no
+                // download holds. Not readable there after all: the place
+                // is given back before the network is asked, under one of
+                // the network's own.
+                let mut kept = None;
+                if on_disk(&dir, &key.url) {
+                    let Ok(_permit) = disk_gate.acquire().await else {
+                        return;
+                    };
+                    let waited = queued.elapsed();
+                    match fetch_and_decode(&client, &dir, &key, false).await {
+                        Err(why) if why == NOT_ON_DISK => {}
+                        answer => kept = Some((waited, answer)),
+                    }
+                }
+                let (waited, answer) = match kept {
+                    Some(kept) => kept,
+                    None => {
+                        let Ok(_permit) = gate.acquire().await else {
+                            return;
+                        };
+                        let waited = queued.elapsed();
+                        (waited, fetch_and_decode(&client, &dir, &key, true).await)
+                    }
                 };
-                let waited = queued.elapsed();
-                let answer = fetch_and_decode(&client, &dir, &key).await;
                 tally
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -383,10 +444,15 @@ fn host_of(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or("")
 }
 
+/// What `fetch_and_decode` says when the network is not to be asked and
+/// the picture is not readable on disk.
+const NOT_ON_DISK: &str = "not on disk";
+
 async fn fetch_and_decode(
     client: &reqwest::Client,
     dir: &Path,
     key: &Key,
+    network: bool,
 ) -> Result<Fetched, String> {
     let path = dir.join(digest(&key.url));
     let began = std::time::Instant::now();
@@ -394,6 +460,7 @@ async fn fetch_and_decode(
 
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) if !bytes.is_empty() => bytes,
+        _ if !network => return Err(NOT_ON_DISK.into()),
         _ => {
             from_disk = false;
             let response = client.get(&key.url).send().await.map_err(|e| {
@@ -492,6 +559,12 @@ fn decode(bytes: &[u8], target_width: u32) -> Option<SharedPixelBuffer<Rgba8Pixe
     ))
 }
 
+/// Whether a picture's bytes are kept on disk: a file with something in it.
+/// An empty one is a download that never finished, and is fetched again.
+fn on_disk(dir: &Path, url: &str) -> bool {
+    std::fs::metadata(dir.join(digest(url))).is_ok_and(|meta| meta.len() > 0)
+}
+
 fn digest(url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
@@ -531,5 +604,303 @@ async fn prune_disk(dir: &Path) {
         if std::fs::remove_file(&path).is_ok() {
             over = over.saturating_sub(len);
         }
+    }
+}
+
+/// A logo cut to its ink, as stremio-web's `Logo` draws one: the rows and
+/// columns whose alpha is over 16 bound it, and the transparent margin a
+/// catalogue's logo carries is dropped, so its box is the shape of what is
+/// drawn. `None` when nothing in it is drawn; the picture itself when it has
+/// no margin to drop.
+pub fn ink(buffer: &SharedPixelBuffer<Rgba8Pixel>) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let (w, h) = (buffer.width() as usize, buffer.height() as usize);
+    let pixels = buffer.as_slice();
+    let (mut left, mut right, mut top, mut bottom) = (w, 0usize, h, 0usize);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            if pixels[y * w + x].a > 16 {
+                any = true;
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let (iw, ih) = (right - left + 1, bottom - top + 1);
+    if iw == w && ih == h {
+        return Some(buffer.clone());
+    }
+    let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(iw as u32, ih as u32);
+    let dest = out.make_mut_slice();
+    for y in 0..ih {
+        let from = (top + y) * w + left;
+        dest[y * iw..(y + 1) * iw].copy_from_slice(&pixels[from..from + iw]);
+    }
+    Some(out)
+}
+
+/// The picture through CSS's `filter: blur(radius)` where it is drawn
+/// `shown_width` px across: a Gaussian of that standard deviation, worked at
+/// a quarter of the picture's size and drawn back up.
+pub fn blurred(
+    buffer: &SharedPixelBuffer<Rgba8Pixel>,
+    radius: f32,
+    shown_width: f32,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (buffer.width(), buffer.height());
+    let source = image::RgbaImage::from_raw(w, h, buffer.as_bytes().to_vec()).expect("a whole picture");
+    let small_w = (w / 4).max(1);
+    let small_h = ((h as u64 * small_w as u64) / w as u64).max(1) as u32;
+    let small = image::imageops::resize(&source, small_w, small_h, image::imageops::FilterType::Triangle);
+    let sigma = radius * small_w as f32 / shown_width.max(1.0);
+    let blurred = image::imageops::blur(&small, sigma);
+    SharedPixelBuffer::clone_from_slice(blurred.as_raw(), small_w, small_h)
+}
+
+/// A logo's `filter: drop-shadow(0 2px 14px rgba(0, 0, 0, 0.4))`: its ink
+/// in black at 0.4, blurred by `sigma` px of the logo's own (a CSS blur
+/// radius is twice the deviation), on a canvas `pad` px larger on every
+/// side -- returned with it, for drawing it where the logo is.
+pub fn logo_shadow(buffer: &SharedPixelBuffer<Rgba8Pixel>, sigma: f32) -> (SharedPixelBuffer<Rgba8Pixel>, u32) {
+    let (w, h) = (buffer.width(), buffer.height());
+    // Made at a quarter of the logo's size at most: a shadow has no detail.
+    let k = (64.0 / sigma.max(1.0)).min(1.0).max(0.25);
+    let (sw, sh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+    let small_sigma = sigma * k;
+    let pad_small = (small_sigma * 3.0).ceil() as u32;
+    let source = image::RgbaImage::from_raw(w, h, buffer.as_bytes().to_vec()).expect("a whole picture");
+    let small = image::imageops::resize(&source, sw, sh, image::imageops::FilterType::Triangle);
+    let mut canvas = image::RgbaImage::new(sw + pad_small * 2, sh + pad_small * 2);
+    for (x, y, p) in small.enumerate_pixels() {
+        let a = (f32::from(p[3]) * 0.4).round() as u8;
+        canvas.put_pixel(x + pad_small, y + pad_small, image::Rgba([0, 0, 0, a]));
+    }
+    let blurred = image::imageops::blur(&canvas, small_sigma.max(0.5));
+    let pad = (pad_small as f32 / k).round() as u32;
+    (SharedPixelBuffer::clone_from_slice(blurred.as_raw(), blurred.width(), blurred.height()), pad)
+}
+
+/// The spotlight's backdrop as its `.art` shows it (Board/Spotlight.less),
+/// `width` by `height` px: the picture covering it at `object-position:
+/// 72% 22%`, under `.scrim` -- the scrim colour (rgb(12, 11, 17)) from the
+/// left at 88 %, 70 % at 22 %, 38 % at 42 %, 10 % at 60 % and none from 74 % --
+/// and through the mask down it: nothing at the top, 0.8 at `nav` - 1.1rem,
+/// all of it from `nav` + 2.5rem to 68 %, 0.55 at 84 % and nothing at the
+/// foot. `nav` and `rem` in the same px. Slint has neither mask nor
+/// object-position, so both are in the picture.
+pub fn spotlight_art(
+    buffer: &SharedPixelBuffer<Rgba8Pixel>,
+    width: u32,
+    height: u32,
+    nav: f32,
+    rem: f32,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (buffer.width() as f32, buffer.height() as f32);
+    let (width, height) = (width.max(1), height.max(1));
+    // `object-fit: cover`, then where the overflow is kept.
+    let scale = (width as f32 / w).max(height as f32 / h);
+    let (sw, sh) = (w * scale, h * scale);
+    let (ox, oy) = ((sw - width as f32) * 0.72, (sh - height as f32) * 0.22);
+    let source = image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec())
+        .expect("a whole picture");
+    let scaled = image::imageops::resize(
+        &source,
+        sw.round().max(1.0) as u32,
+        sh.round().max(1.0) as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    let ramp = |stops: &[(f32, f32)], at: f32| -> f32 {
+        if at <= stops[0].0 {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let ((a, va), (b, vb)) = (pair[0], pair[1]);
+            if at <= b {
+                return if b > a { va + (vb - va) * (at - a) / (b - a) } else { vb };
+            }
+        }
+        stops[stops.len() - 1].1
+    };
+    let scrim = [(0.0, 0.88), (0.22, 0.70), (0.42, 0.38), (0.60, 0.10), (0.74, 0.0)];
+    let hf = height as f32;
+    let mask = [
+        (0.0, 0.0),
+        ((nav - 1.1 * rem) / hf, 0.8),
+        ((nav + 2.5 * rem) / hf, 1.0),
+        (0.68, 1.0),
+        (0.84, 0.55),
+        (1.0, 0.0),
+    ];
+    let ink = [12.0f32, 11.0, 17.0];
+    let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    let pixels = out.make_mut_slice();
+    for y in 0..height {
+        let alpha = ramp(&mask, y as f32 / hf);
+        let sy = ((y as f32 + oy) as u32).min(scaled.height() - 1);
+        for x in 0..width {
+            let a = ramp(&scrim, x as f32 / width as f32);
+            let sx = ((x as f32 + ox) as u32).min(scaled.width() - 1);
+            let p = scaled.get_pixel(sx, sy).0;
+            let mix = |c: u8, k: usize| (c as f32 * (1.0 - a) + ink[k] * a).round() as u8;
+            pixels[(y * width + x) as usize] = Rgba8Pixel {
+                r: mix(p[0], 0),
+                g: mix(p[1], 1),
+                b: mix(p[2], 2),
+                a: (alpha * 255.0).round() as u8,
+            };
+        }
+    }
+    out
+}
+
+/// What stremio-web's stream panel shows of the backdrop through
+/// `backdrop-filter: blur(8px) saturate(1.2)`: the picture blurred with a
+/// Gaussian of 8 CSS px -- drawn at a quarter of the 1920 px it is shown at,
+/// so 2 px here, and drawn back up -- and saturated by CSS's own matrix
+/// (Filter Effects, `saturate`).
+pub fn frosted(
+    buffer: &SharedPixelBuffer<Rgba8Pixel>,
+    shown_width: f32,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (buffer.width(), buffer.height());
+    let source =
+        image::RgbaImage::from_raw(w, h, buffer.as_bytes().to_vec()).expect("a whole picture");
+    let small_w = (w / 4).max(1);
+    let small_h = ((h as u64 * small_w as u64) / w as u64).max(1) as u32;
+    let small = image::imageops::resize(
+        &source,
+        small_w,
+        small_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let sigma = 8.0 * small_w as f32 / shown_width.max(1.0);
+    let mut blurred = image::imageops::blur(&small, sigma);
+    let s = 1.2f32;
+    let m = [
+        [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+    ];
+    for pixel in blurred.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let (r, g, b) = (r as f32, g as f32, b as f32);
+        let out = |row: [f32; 3]| {
+            (row[0] * r + row[1] * g + row[2] * b)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        pixel.0 = [out(m[0]), out(m[1]), out(m[2]), a];
+    }
+    SharedPixelBuffer::clone_from_slice(blurred.as_raw(), small_w, small_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mediabox-tv-images-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Collects until `done` or five seconds: what came, as `collect` said.
+    fn collect_until(images: &mut ImageManager, done: impl Fn(&ImageManager) -> bool) -> bool {
+        let began = std::time::Instant::now();
+        let mut said = false;
+        while !done(images) && began.elapsed() < std::time::Duration::from_secs(5) {
+            said |= images.collect();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        said
+    }
+
+    /// A picture on disk that does not decode settles it as much as one
+    /// that does: `collect` says so, and a screen waiting on it is woken.
+    #[test]
+    fn a_picture_given_up_on_is_said_to_have_arrived() {
+        let dir = scratch("failed");
+        let key = Key::new("http://127.0.0.1:9/broken.jpg", 100);
+        std::fs::write(dir.join(digest(&key.url)), b"not a picture").unwrap();
+        let mut images = ImageManager::new(&dir, || {});
+        images.want(&key);
+        assert!(collect_until(&mut images, |images| images.failed.contains_key(&key)));
+        assert!(images.settled(&key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Empty files in the cache for pictures whose host never answers: their
+    /// downloads go under the network's places, and a picture that is on
+    /// disk is not held up behind them.
+    #[test]
+    fn an_empty_file_on_disk_is_downloaded_under_a_network_place() {
+        let dir = scratch("empty");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut images = ImageManager::new(&dir, || {});
+        for n in 0..IN_FLIGHT * 2 {
+            let key = Key::new(&format!("http://127.0.0.1:{port}/{n}.jpg"), 100);
+            std::fs::write(dir.join(digest(&key.url)), b"").unwrap();
+            images.want(&key);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let key = Key::new("http://127.0.0.1:9/on-disk.png", 4);
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.join(digest(&key.url)), png).unwrap();
+        images.want(&key);
+        collect_until(&mut images, |images| images.cache.contains_key(&key));
+        assert!(images.cache.contains_key(&key), "the picture on disk waited behind downloads holding disk places");
+        drop(silent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty file in the cache is no picture on disk: a screen going up
+    /// does not wait for it, and it is not said to be on disk.
+    #[test]
+    fn an_empty_file_in_the_cache_is_not_a_picture_on_disk() {
+        let dir = scratch("settled");
+        let images = ImageManager::new(&dir, || {});
+        let key = Key::new("http://127.0.0.1:9/empty.jpg", 100);
+        std::fs::write(dir.join(digest(&key.url)), b"").unwrap();
+        assert!(images.settled(&key));
+        assert_eq!(images.state(&key), "absent");
+        std::fs::write(dir.join(digest(&key.url)), b"x").unwrap();
+        assert!(!images.settled(&key));
+        assert_eq!(images.state(&key), "disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Downloads held up on a host that never answers do not hold up a
+    /// picture that is on disk.
+    #[test]
+    fn a_picture_on_disk_does_not_wait_behind_downloads() {
+        let dir = scratch("disk");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut images = ImageManager::new(&dir, || {});
+        for n in 0..IN_FLIGHT * 2 {
+            images.want(&Key::new(&format!("http://127.0.0.1:{port}/{n}.jpg"), 100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let key = Key::new("http://127.0.0.1:9/on-disk.png", 4);
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.join(digest(&key.url)), png).unwrap();
+        images.want(&key);
+        collect_until(&mut images, |images| images.cache.contains_key(&key));
+        assert!(images.cache.contains_key(&key), "the picture on disk waited behind the downloads");
+        drop(silent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

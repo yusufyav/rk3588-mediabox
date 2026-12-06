@@ -1,14 +1,15 @@
 import { Theme, Metrics } from "theme.slint";
 import { Home } from "home.slint";
-import { Media } from "media.slint";
+import { Media, SpotSlide } from "media.slint";
 import { Search, SearchEntry } from "search.slint";
 import { Library } from "library.slint";
 import { Discover, DiscoverFilter } from "discover.slint";
-import { Detail, SourceRow, EpisodeRow } from "detail.slint";
+import { Detail, SourceRow, EpisodeRow, LinkLine } from "detail.slint";
 import { NowPlaying } from "now_playing.slint";
 import { VolumeOsd } from "volume.slint";
 import { Player, MenuRow, CaptionLine, CaptionRun, CaptionStyle } from "player.slint";
-import { MediaSettings, MsCategory, MsRow, MsNode, MsRate, MsRoute } from "media_settings.slint";
+import { MediaSettings, MsCategory, MsRow, MsKey, MsPreview, PkItem } from "media_settings.slint";
+import { CtPage, CtItem, CtPreset, CtWord, CtTag, ContentDrag } from "content_settings.slint";
 import { Settings } from "settings.slint";
 import { Quiet } from "quiet/core.slint";
 import { QuietHome } from "quiet/home.slint";
@@ -29,18 +30,18 @@ import { Diagnostics } from "diagnostics.slint";
 import { LiveTv, LiveCard, LiveMenuRow, LiveKeypadRow, LiveGuideCell, LiveGuideRow, LiveTime, LivePanelRow, LiveMonitorRow } from "live.slint";
 import { AccountChip } from "chrome.slint";
 import { PointerHub, PointerPan, PointerArrow } from "pointer.slint";
-export { AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace }
+export { ContentDrag, AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace, Metrics }
 import {
     RailModel, PosterItem, AppTile, VitalsModel, TechRow, SettingRow, DiagGroup, SocView,
     SheetRow, KeyCap, KeyRow, NpControl, TopBar, Sheet,
 } from "components.slint";
 
 export {
-    RailModel, PosterItem, AppTile, VitalsModel, SourceRow, TechRow, SettingRow,
+    RailModel, PosterItem, AppTile, VitalsModel, SourceRow, LinkLine, TechRow, SettingRow,
     DiagGroup, SheetRow, KeyCap, KeyRow, NpControl, CoolingView, CoolChip, CoolRow,
     CoolInfo, CoolPoint, CoolTick, CoolSeg, OutputView, OutRow, OutCell, OutAction, OutInfo,
     OutSimple, OutScreen, SocView, ChoiceItem, SettingNav, Badge, InfoLine, EthernetView, AudioView, AudioCard, SearchEntry,
-    EpisodeRow, DiscoverFilter, CaptionLine, CaptionRun, MsCategory, MsRow, MsNode, MsRate, MsRoute,
+    EpisodeRow, DiscoverFilter, CaptionLine, CaptionRun, MsCategory, MsRow, MsKey, MsPreview, SpotSlide, PkItem,
     LiveCard, LiveMenuRow, LiveKeypadRow, LiveGuideCell, LiveGuideRow, LiveTime, LivePanelRow,
 }
 
@@ -161,6 +162,12 @@ export component MediaBoxWindow inherits Window {
     in property <int> media-row;
     in property <[string]> media-menu;
     in property <int> media-menu-line: -1;
+    in property <[SpotSlide]> media-spot-slides;
+    in property <int> media-spot-index;
+    in property <bool> media-spot-stopped;
+    in property <[string]> media-spot-buttons;
+    in property <string> media-spot-at;
+    callback media-spot-cycle();
     in property <int> media-col;
     // Every shelf's own column, which is where each is scrolled to.
     in property <[int]> media-columns;
@@ -173,27 +180,33 @@ export component MediaBoxWindow inherits Window {
     in property <int> ms-place;
     in property <[MsCategory]> ms-categories;
     in property <int> ms-category;
-    in property <string> ms-surface;
     in property <string> ms-title;
-    in property <string> ms-blurb;
+    in property <string> ms-scope;
     in property <[MsRow]> ms-rows;
+    in property <float> ms-page-h;
+    in property <bool> ms-preview;
+    in property <MsPreview> ms-spotlight;
+    in property <bool> ms-pk-open;
+    in property <bool> ms-pk-reset;
+    in property <string> ms-pk-at;
+    in property <int> ms-pk-at-index;
+    in property <string> ms-pk-query;
+    in property <bool> ms-pk-editing;
+    in property <[string]> ms-pk-tray;
+    in property <string> ms-pk-status;
+    in property <bool> ms-pk-nudge;
+    in property <[PkItem]> ms-pk-items;
+    in property <float> ms-pk-body-h;
+    in property <float> ms-pk-focus-y: -1;
     in property <int> ms-row;
-    in property <[MsNode]> ms-flow;
-    in property <MsNode> ms-film;
-    in property <MsNode> ms-screen;
-    in property <[MsRate]> ms-rates;
-    in property <MsNode> ms-stream;
-    in property <[MsRoute]> ms-routes;
-    in property <MsNode> ms-device;
-    in property <string> ms-note;
-    in property <int> ms-addons;
     in property <bool> ms-picker-open;
-    in property <string> ms-picker-title;
     in property <[string]> ms-picker-options;
     in property <int> ms-picker-focus;
     in property <int> ms-picker-selected: -1;
-    in property <bool> ms-picker-above;
-    in property <bool> ms-picker-below;
+    in property <int> ms-picker-total;
+    in property <int> ms-picker-first;
+    in property <CtPage> ms-content;
+    in property <[CtItem]> ms-content-items;
 
     // ---- discover
     in property <[DiscoverFilter]> discover-filters;
@@ -316,9 +329,15 @@ export component MediaBoxWindow inherits Window {
     in property <[string]> detail-facts;
     in property <bool> detail-imdb;
     in property <string> detail-summary;
-    in property <[string]> detail-genres;
-    in property <[string]> detail-cast;
-    in property <[string]> detail-directors;
+    in property <image> detail-art-frosted;
+    in property <bool> detail-record-loaded;
+    in property <bool> detail-entered;
+    // The board drawn once since it came up: its spotlight comes in.
+    in-out property <bool> media-entered;
+    in property <bool> detail-backdrop-on;
+    in property <[LinkLine]> detail-links;
+    in property <float> detail-links-label;
+    in property <bool> detail-pending;
     in property <[string]> detail-actions;
     in property <[string]> detail-marks;
     in property <[string]> detail-cuts;
@@ -558,6 +577,7 @@ export component MediaBoxWindow inherits Window {
         if screen == "media": Media {
             width: 100%;
             height: 100%;
+            entered: root.media-entered;
             rails: root.media-rails;
             focus-row: root.media-row;
             menu: root.media-menu;
@@ -567,6 +587,12 @@ export component MediaBoxWindow inherits Window {
             zone: root.media-zone;
             place: root.media-place;
             places: root.media-places;
+            spot-slides: root.media-spot-slides;
+            spot-index: root.media-spot-index;
+            spot-stopped: root.media-spot-stopped;
+            spot-buttons: root.media-spot-buttons;
+            spot-at: root.media-spot-at;
+            spot-cycle => { root.media-spot-cycle(); }
         }
 
         if screen == "search": Search {
@@ -651,6 +677,10 @@ export component MediaBoxWindow inherits Window {
             height: 100%;
             art-a: root.detail-art-a;
             art-b: root.detail-art-b;
+            art-frosted: root.detail-art-frosted;
+            record-loaded: root.detail-record-loaded;
+            entered: root.detail-entered;
+            backdrop-on: root.detail-backdrop-on;
             fade: root.detail-fade;
             poster: root.detail-poster;
             title: root.detail-title;
@@ -659,9 +689,9 @@ export component MediaBoxWindow inherits Window {
             summary: root.detail-summary;
             logo: root.detail-logo;
             logo-pending: root.detail-logo-pending;
-            genres: root.detail-genres;
-            cast: root.detail-cast;
-            directors: root.detail-directors;
+            links: root.detail-links;
+            links-label: root.detail-links-label;
+            sources-pending: root.detail-pending;
             actions: root.detail-actions;
             marks: root.detail-marks;
             cuts: root.detail-cuts;
@@ -801,27 +831,33 @@ export component MediaBoxWindow inherits Window {
             places: root.media-places;
             categories: root.ms-categories;
             category: root.ms-category;
-            surface: root.ms-surface;
             title: root.ms-title;
-            blurb: root.ms-blurb;
+            scope: root.ms-scope;
             rows: root.ms-rows;
+            page-h: root.ms-page-h;
+            preview: root.ms-preview;
+            spotlight: root.ms-spotlight;
+            pk-open: root.ms-pk-open;
+            pk-reset: root.ms-pk-reset;
+            pk-at: root.ms-pk-at;
+            pk-at-index: root.ms-pk-at-index;
+            pk-query: root.ms-pk-query;
+            pk-editing: root.ms-pk-editing;
+            pk-tray: root.ms-pk-tray;
+            pk-status: root.ms-pk-status;
+            pk-nudge: root.ms-pk-nudge;
+            pk-items: root.ms-pk-items;
+            pk-body-h: root.ms-pk-body-h;
+            pk-focus-y: root.ms-pk-focus-y;
             focus-row: root.ms-row;
-            flow: root.ms-flow;
-            film: root.ms-film;
-            screen: root.ms-screen;
-            rates: root.ms-rates;
-            stream: root.ms-stream;
-            routes: root.ms-routes;
-            device: root.ms-device;
-            note: root.ms-note;
-            addons: root.ms-addons;
             picker-open: root.ms-picker-open;
-            picker-title: root.ms-picker-title;
             picker-options: root.ms-picker-options;
             picker-focus: root.ms-picker-focus;
             picker-selected: root.ms-picker-selected;
-            picker-above: root.ms-picker-above;
-            picker-below: root.ms-picker-below;
+            picker-total: root.ms-picker-total;
+            picker-first: root.ms-picker-first;
+            ct: root.ms-content;
+            ct-items: root.ms-content-items;
         }
 
         if screen == "wifi": WifiScreen {

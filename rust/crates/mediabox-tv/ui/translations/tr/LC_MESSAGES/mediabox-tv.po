@@ -1,0 +1,10 @@
+# Turkish: the interface's source language. Its strings are written in
+# Turkish, so this catalogue translates nothing; it is here so "tr" is a
+# language the bundle knows (slint::select_bundled_translation).
+msgid ""
+msgstr ""
+"Language: tr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"

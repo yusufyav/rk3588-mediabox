@@ -492,6 +492,34 @@ pub fn plan_board(
         .collect()
 }
 
+/// The answers a board asked again starts with (`plan_board` has kept what
+/// each catalogue showed): one still showing titles has had its say; one
+/// that answered with nothing last time has too -- it is not laid out again,
+/// empty, to be taken away when this load ends; any other waits.
+pub fn answers_carried(
+    before: &[crate::model::CatalogRow],
+    answered: &[crate::spotlight::Answer],
+    now: &[crate::model::CatalogRow],
+) -> Vec<crate::spotlight::Answer> {
+    use crate::spotlight::Answer;
+    now.iter()
+        .map(|row| {
+            if !row.items.is_empty() {
+                return Answer::Ready;
+            }
+            before
+                .iter()
+                .zip(answered)
+                .find(|(held, _)| {
+                    held.addon_id == row.addon_id && held.kind == row.kind && held.catalog_id == row.catalog_id
+                })
+                .map(|(_, answer)| *answer)
+                .filter(|answer| *answer != Answer::Waiting)
+                .unwrap_or(Answer::Waiting)
+        })
+        .collect()
+}
+
 /// The board's shelves: the library's "Devam Et", then the catalogues.
 ///
 /// `pending`: the board is still loading, and a catalogue that has not
@@ -533,7 +561,7 @@ pub fn shelves_from(
             continue;
         }
         shelves.push(Shelf {
-            title: catalog_title(&row.addon_id, &row.catalog_id, &row.name, &row.kind),
+            title: row_title(row),
             source: String::new(),
             more: Some(More::Catalogue {
                 addon_id: row.addon_id.clone(),
@@ -553,6 +581,66 @@ pub fn shelves_from(
     shelves
 }
 
+/// Every catalogue of the board's plan, as "Günün Seçimi" chooses among
+/// them (stremio-core's `spotlight_requests_from_plan`: from the plan, not
+/// from what answered): each with what it has answered so far, an empty one
+/// too, and the name of its addon.
+///
+/// Each named by its installation (`id#mark`), not by `addonId`: a choice
+/// kept then names the installation it was made of, however many of the
+/// addon are installed later.
+pub fn plan_catalogues(rows: &[crate::model::CatalogRow]) -> Vec<Shelf> {
+    plan_rows(rows)
+        .map(|row| Shelf {
+            title: row_title(row),
+            source: row.addon_name.clone(),
+            more: Some(More::Catalogue {
+                addon_id: match &row.addon_mark {
+                    Some(mark) => format!("{}#{mark}", addon_base(&row.addon_id)),
+                    None => row.addon_id.clone(),
+                },
+                kind: row.kind.clone(),
+                id: row.catalog_id.clone(),
+            }),
+            note: String::new(),
+            items: row.items.iter().map(Item::from_preview).collect(),
+        })
+        .collect()
+}
+
+/// The rows of [`plan_catalogues`], in its order.
+/// The catalogues a loading board lays out: one still to answer keeps its
+/// place (`shelves_from`'s `pending`), one that has answered with nothing --
+/// or failed with nothing to show -- is not laid out at all, so the board
+/// does not take a shelf away when the load is over. `answered` is by place
+/// in `rows`.
+pub fn laid_out(rows: &[crate::model::CatalogRow], answered: &[bool]) -> Vec<crate::model::CatalogRow> {
+    rows.iter()
+        .enumerate()
+        .filter(|(at, row)| !row.items.is_empty() || !answered.get(*at).copied().unwrap_or(false))
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
+pub fn plan_rows(rows: &[crate::model::CatalogRow]) -> impl Iterator<Item = &crate::model::CatalogRow> {
+    rows.iter().filter(|row| row.addon_id != crate::model::LIBRARY_ADDON_ID)
+}
+
+/// An addon's manifest id, from a name the media core gave an installation
+/// of it (`id#mark`).
+pub fn addon_base(addon_id: &str) -> &str {
+    addon_id.split_once('#').map_or(addon_id, |(id, _)| id)
+}
+
+/// A row's title: the one the account gave it, or the catalogue's own
+/// (`catalogTitle`: `if (title) return title`).
+pub fn row_title(row: &crate::model::CatalogRow) -> String {
+    match row.title.as_deref() {
+        Some(title) if !title.is_empty() => title.to_string(),
+        _ => catalog_title(&row.addon_id, &row.catalog_id, &row.name, &row.kind),
+    }
+}
+
 /// A catalogue's title as the reference writes it: stremio-web's
 /// `catalogTitle`, "{catalogue} - {type}", with the catalogue translated by
 /// the key `CATALOG_{addon id, dots as underscores}_{catalogue id}` and the
@@ -565,7 +653,7 @@ pub fn catalog_title(addon_id: &str, catalog_id: &str, name: &str, kind: &str) -
 /// The catalogue half of `catalog_title`: what the reference's Discover calls
 /// it in its dropdown.
 pub fn catalog_name(addon_id: &str, catalog_id: &str, name: &str) -> String {
-    let key = format!("{}_{catalog_id}", addon_id.replace('.', "_"));
+    let key = format!("{}_{catalog_id}", addon_base(addon_id).replace('.', "_"));
     match key.as_str() {
         "com_linvo_cinemeta_top" => "Beğenilenler".to_string(),
         "com_linvo_cinemeta_imdbRating" => "Öne Çıkanlar".to_string(),
@@ -604,7 +692,7 @@ pub fn search_shelves(results: &crate::model::SearchResults) -> Vec<Shelf> {
         .rows
         .iter()
         .map(|row| Shelf {
-            title: catalog_title(&row.addon_id, &row.catalog_id, &row.name, &row.kind),
+            title: row_title(row),
             source: String::new(),
             more: None,
             note: match &row.error {
@@ -650,15 +738,63 @@ mod tests {
         assert_eq!(loaded.len(), 1, "left off once the load is over");
     }
 
+    /// Asked again, a catalogue that answered with nothing last time has
+    /// had its say; one never answered waits; one with titles is ready.
+    #[test]
+    fn a_board_asked_again_remembers_which_catalogues_answered_empty() {
+        use crate::spotlight::Answer;
+        let row = |id: &str, items: usize| -> crate::model::CatalogRow {
+            let items: Vec<serde_json::Value> = (0..items)
+                .map(|i| serde_json::json!({"id": format!("{id}{i}"), "name": "x"}))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "addonId": "addon", "catalogId": id, "type": "movie", "name": id, "items": items
+            }))
+            .unwrap()
+        };
+        let before = vec![row("full", 2), row("empty", 0), row("never", 0)];
+        let answered = [Answer::Ready, Answer::Ready, Answer::Waiting];
+        let now = plan_board(before.clone(), vec![row("full", 0), row("empty", 0), row("never", 0), row("new", 0)]);
+        assert_eq!(
+            answers_carried(&before, &answered, &now),
+            [Answer::Ready, Answer::Ready, Answer::Waiting, Answer::Waiting]
+        );
+        let laid = laid_out(&now, &[true, true, false, false]);
+        assert_eq!(laid.len(), 3, "the one that answered empty is not laid out again");
+    }
+
+    /// One that answered with nothing is never laid out, so the end of the
+    /// load takes nothing away; one still to answer keeps its place.
+    #[test]
+    fn a_catalogue_that_answered_empty_is_not_laid_out_to_be_taken_away() {
+        let row = |id: &str, items: usize| -> crate::model::CatalogRow {
+            let items: Vec<serde_json::Value> = (0..items)
+                .map(|i| serde_json::json!({"id": format!("{id}{i}"), "name": "x"}))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "addonId": "addon", "catalogId": id, "type": "movie", "name": id, "items": items
+            }))
+            .unwrap()
+        };
+        let rows = vec![row("a", 2), row("empty", 0), row("waiting", 0), row("b", 1)];
+        let laid = laid_out(&rows, &[true, true, false, true]);
+        let home = crate::model::HomeRows { rows: laid };
+        let loading: Vec<String> = shelves_from(&home, None, true).into_iter().map(|shelf| shelf.title).collect();
+        assert_eq!(loading.len(), 3, "{loading:?}");
+        assert!(!loading.iter().any(|title| title.contains("empty")), "{loading:?}");
+    }
+
     use super::*;
 
     fn planned(addon: &str, id: &str, items: &[&str]) -> crate::model::CatalogRow {
         crate::model::CatalogRow {
             addon_id: addon.into(),
             addon_name: addon.into(),
+            addon_mark: None,
             catalog_id: id.into(),
             kind: "movie".into(),
             name: id.into(),
+            title: None,
             items: items
                 .iter()
                 .map(|item| {

@@ -4,6 +4,7 @@ import { GridPoster, PosterItem } from "components.slint";
 import { Chrome } from "chrome.slint";
 import { ReferenceIcon } from "reference-icons.slint";
 import { Tip } from "tip.slint";
+import { ImdbMark } from "detail.slint";
 
 // One of the dropdowns along the top of Discover.
 export struct DiscoverFilter {
@@ -13,43 +14,48 @@ export struct DiscoverFilter {
     selected: int,
 }
 
-// A rounded label in the record: a genre, a name.
+// A rounded label in the record (MetaPreview `.links .pill`): 2.5rem high,
+// 1.25rem in, 1rem at 500 on the surface colour.
 component Chip inherits Rectangle {
     in property <string> text;
-    property <length> chip-h: Metrics.vh * 0.025;
-    height: chip-h;
-    width: words.preferred-width + chip-h * 0.9;
-    border-radius: chip-h / 2;
-    background: #ffffff1f;
+    height: Metrics.rem * 2.5;
+    width: words.preferred-width + Metrics.rem * 2.5;
+    border-radius: self.height / 2;
+    background: #ffffff0d;
 
     words := Text {
-        x: (parent.width - self.width) / 2;
+        x: Metrics.rem * 1.25;
         y: (parent.height - self.height) / 2;
         text: root.text;
-        color: Theme.text;
-        font-size: Metrics.vw * 0.0069;
+        color: #ffffffe6;
+        font-family: "Plus Jakarta Sans";
+        font-size: Metrics.rem;
         font-weight: 500;
     }
 }
 
-// A heading and its chips, two to a line: the reference wraps a third name
-// onto a line of its own rather than off the edge of the panel.
+// A heading and its chips (`.links`): the label 0.95rem at 700 and 0.3,
+// 0.75rem over the chips, which wrap 0.75rem apart.
 component Section inherits VerticalLayout {
     in property <string> label;
     in property <[[string]]> lines;
-    spacing: Metrics.vh * 0.009;
+    spacing: Metrics.rem * 0.75;
 
     Text {
         text: label;
-        color: #ffffff80;
-        font-size: Metrics.vw * 0.0062;
-        font-weight: 600;
-        letter-spacing: Metrics.vw * 0.0004;
+        color: #ffffffe6;
+        opacity: 0.3;
+        font-family: "Plus Jakarta Sans";
+        font-size: Metrics.rem * 0.95;
+        font-weight: 700;
     }
-    for line in lines: HorizontalLayout {
-        spacing: Metrics.vw * 0.004;
-        alignment: start;
-        for item in line: Chip { text: item; }
+    VerticalLayout {
+        spacing: Metrics.rem * 0.75;
+        for line in lines: HorizontalLayout {
+            spacing: Metrics.rem * 0.75;
+            alignment: start;
+            for item in line: Chip { text: item; }
+        }
     }
 }
 
@@ -68,19 +74,24 @@ component RoundButton inherits Rectangle {
     in property <int> pointer-index;
     in property <string> label;
     in property <string> tip;
-    width: label == "" ? self.height : measure.preferred-width + self.height * 1.4;
+    // `.button`: 4rem round on the surface colour, its 1.75rem mark at 0.9;
+    // with a word, 1.25rem in either side and the word 0.75rem after the
+    // mark, 1rem at 500.
+    width: label == "" ? self.height : measure.preferred-width + Metrics.rem * (1.25 + 1.75 + 0.75 + 1.25);
     border-radius: self.height / 2;
     opacity: enabled ? 1.0 : 0.35;
-    background: (focused && label != "") ? #22b365 : #ffffff14;
-    border-width: (focused && label == "") ? max(2px, Metrics.vw * 0.0009) : 0px;
-    border-color: #e8e8ec;
+    background: (focused && label != "") ? #22b365 : #ffffff0d;
+    border-width: (focused && label == "") ? 2px : 0px;
+    border-color: #ffffffe6;
     animate background { duration: Theme.focus-in; easing: Theme.ease; }
 
     // The word's width, measured apart from the layout that draws it.
     measure := Text {
         visible: false;
         text: label;
-        font-size: root.height * 0.25;
+        font-family: "Plus Jakarta Sans";
+        font-size: Metrics.rem;
+        font-weight: 500;
     }
 
     // An icon alone sits in the middle of its circle; a word adds itself
@@ -89,25 +100,27 @@ component RoundButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         name: mark;
-        size: root.height * 0.42;
-        ink: #ffffffc0;
+        size: Metrics.rem * 1.75;
+        ink: #ffffffcf;
     }
     if label != "": HorizontalLayout {
-        alignment: center;
-        spacing: root.height * 0.2;
+        padding-left: Metrics.rem * 1.25;
+        padding-right: Metrics.rem * 1.25;
+        spacing: Metrics.rem * 0.75;
         VerticalLayout {
             alignment: center;
             ReferenceIcon {
                 name: mark;
-                size: root.height * 0.42;
-                ink: focused ? #ffffff : #ffffffc0;
+                size: Metrics.rem * 1.75;
+                ink: focused ? #ffffff : #ffffffcf;
             }
         }
         Text {
             text: label;
-            color: #ffffff;
-            font-size: root.height * 0.25;
-            font-weight: 400;
+            color: #ffffffe6;
+            font-family: "Plus Jakarta Sans";
+            font-size: Metrics.rem;
+            font-weight: 500;
             vertical-alignment: center;
         }
     }
@@ -146,7 +159,7 @@ component GroupStop inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         name: mark;
-        size: root.height * 0.42;
+        size: Metrics.rem * 1.75;
         ink: focused ? #ffffff : #ffffffc0;
     }
     Tip {
@@ -209,18 +222,24 @@ export component Discover inherits Rectangle {
     in property <bool> watched;
     in property <bool> series;
 
-    // Measured off a 4K capture of the reference's desktop Discover, which
-    // the viewer compared this against: the first poster 5.86% in and 15.3%
-    // down, 8.70% of the width across, one every 10.47% across and 30.7%
-    // down; the record from 80.2% across and 6.67% down, its content 1.7% in.
-    property <length> grid-x: root.width * 0.0586;
-    property <length> grid-top: root.height * 0.153;
-    property <length> art-w: root.width * 0.087;
-    property <length> cell-w: root.width * 0.1047;
-    property <length> cell-h: root.height * 0.307;
-    property <length> panel-x: root.width * 0.802;
-    property <length> panel-y: root.height * 0.0667;
-    property <length> pad: root.width * 0.017;
+    // routes/Discover/styles.less, in rem: under the bar (5.5rem) and right
+    // of the places (6rem), the dropdowns 1.5rem in -- 3rem high, 15rem
+    // wide, 1.5rem apart --, the grid under them 1.5rem in and 1.5rem off
+    // the panel, its scroll bar inside, as many across as the viewport's
+    // width gives, 0.5rem apart; the panel (`.preview`) 27.5rem wide, 1rem
+    // under the bar and 2rem off the right and the foot.
+    property <length> rem: Metrics.rem;
+    property <length> nav-h: rem * 5.5;
+    property <length> panel-w: rem * 27.5;
+    property <length> panel-x: root.width - rem * 2 - panel-w;
+    property <length> panel-y: nav-h + rem;
+    property <length> grid-x: rem * 7.5;
+    property <length> grid-top: nav-h + rem * 6;
+    property <length> grid-w: panel-x - rem * 1.5 - grid-x - rem * 1.5 - Metrics.scrollbar;
+    property <length> gap: rem * 0.5;
+    property <length> cell-w: (grid-w - gap * (columns - 1)) / max(1, columns);
+    property <length> cell-h: (cell-w - rem * 2) * 1.464 + rem * 6 + gap;
+    property <length> pad: rem * 2;
     property <length> viewport-h: root.height - grid-top;
     property <int> rows: Math.ceil(items.length / columns) + (loading ? 1 : 0);
     // Kept on the row the remote was last on whichever zone it is in, as
@@ -229,7 +248,7 @@ export component Discover inherits Rectangle {
     pan := PanState {
         surface: "grid";
         item: cell-h;
-        remote: clamp(Math.floor(index / columns) * cell-h - cell-h * 0.1, 0px, self.limit);
+        remote: clamp(Math.floor(index / columns) * cell-h, 0px, self.limit);
         limit: max(0px, rows * cell-h - viewport-h);
         remote-duration: Theme.glide;
     }
@@ -240,64 +259,69 @@ export component Discover inherits Rectangle {
 
     // ---------------------------------------------------------------- the grid
     Rectangle {
-        x: grid-x - Metrics.focus-room;
-        y: grid-top - Metrics.focus-room;
-        width: panel-x - self.x;
-        height: viewport-h + Metrics.focus-room;
+        x: grid-x;
+        y: grid-top;
+        width: grid-w;
+        height: viewport-h;
         clip: true;
 
         PointerPanArea { surface: "grid"; }
 
         if items.length == 0: Text {
-            x: Metrics.focus-room;
-            y: Metrics.root-font * 2;
-            width: parent.width - Metrics.focus-room * 2;
+            x: root.rem;
+            y: root.rem * 2;
+            width: parent.width - root.rem * 2;
             text: loading ? "Katalog yükleniyor…" : note;
-            color: Theme.dim;
-            font-size: Metrics.text-meta;
+            color: #ffffffe6;
+            opacity: 0.6;
+            font-family: "Plus Jakarta Sans";
+            font-size: root.rem * 1.3;
             wrap: word-wrap;
         }
 
         Rectangle {
-            x: Metrics.focus-room;
-            y: Metrics.focus-room - scroll;
-            width: columns * cell-w;
+            y: -scroll;
+            width: parent.width;
             height: max(1px, rows * cell-h);
 
             animate y { duration: pan.duration; easing: Theme.ease; }
 
             for item[i] in items: GridPoster {
-                x: Math.mod(i, columns) * cell-w;
+                x: Math.mod(i, columns) * (cell-w + gap);
                 y: Math.floor(i / columns) * cell-h;
-                art-w: root.art-w;
-                name-size: root.width * 0.0078;
+                rem: root.rem;
+                box-w: root.cell-w;
                 item: item;
                 focused: on-grid && i == index;
                 pointer-zone: "grid";
                 pointer-index: i;
             }
 
-            // The next page on its way: a row of empty frames where it lands.
+            // The next page on its way: a row of empty frames where it lands
+            // (`.meta-item-placeholder`).
             if loading && items.length > 0: Rectangle {
                 y: Math.ceil(items.length / columns) * cell-h;
-                width: columns * cell-w;
-                height: art-w * 1.461;
+                width: parent.width;
+                height: cell-h;
 
-                for slot in [0, 1, 2, 3, 4, 5, 6]: Rectangle {
-                    x: slot * cell-w;
-                    width: art-w;
-                    height: art-w * 1.461;
-                    border-radius: art-w * 0.055;
-                    background: #ffffff0a;
+                for slot[k] in columns: Rectangle {
+                    x: k * (cell-w + gap) + root.rem;
+                    y: root.rem;
+                    width: cell-w - root.rem * 2;
+                    height: self.width * 1.464;
+                    border-radius: root.rem * 0.75;
+                    background: #ffffff0d;
                 }
             }
 
             if !loading && items.length > 0 && note != "": Text {
                 y: Math.ceil(items.length / columns) * cell-h;
-                width: columns * cell-w;
+                width: parent.width;
                 text: note;
-                color: Theme.dim;
-                font-size: Metrics.text-meta * 0.9;
+                color: #ffffffe6;
+                opacity: 0.6;
+                font-family: "Plus Jakarta Sans";
+                font-size: root.rem;
                 horizontal-alignment: center;
             }
         }
@@ -311,12 +335,12 @@ export component Discover inherits Rectangle {
     Rectangle {
         x: panel-x;
         y: panel-y;
-        width: root.width - self.x;
-        height: root.height - self.y;
-        border-radius: root.width * 0.009;
-        // The reference's --modal-background-color; the grey it reads as is
-        // the backdrop over it at 30%.
-        background: #0f0d20;
+        width: panel-w;
+        height: root.height - self.y - root.rem * 2;
+        border-radius: root.rem * 1.5;
+        // `@panel-background`: --overlay-background-color, the title's
+        // backdrop over it at 0.3.
+        background: #080817a6;
         clip: true;
 
         // The reference's backdrop behind its record: blur(10px) at 30%.
@@ -330,99 +354,104 @@ export component Discover inherits Rectangle {
             opacity: 0.3;
         }
 
-        if title != "": VerticalLayout {
-            x: pad;
-            y: root.height * 0.024;
-            width: parent.width - pad * 2;
-            spacing: root.height * 0.024;
+        // `.body` (MetaPreview, compact), 2rem in: the logo 6rem high, the
+        // facts 2rem under it -- 3rem, 1.25rem at 600, spread across 0.4rem
+        // in, the rating and IMDb's 3rem mark last --, what it is about
+        // 1rem under them on lines of 2rem, then each `.links` 1.5rem on.
+        // `.body` scrolls inside what the actions leave it (their 3.5rem
+        // over them and their 4rem): what does not fit is cut off there.
+        if title != "": Rectangle {
+            x: root.pad;
+            y: root.pad;
+            width: parent.width - root.pad * 2;
+            height: parent.height - root.pad * 2 - root.rem * (3.5 + 4);
+            clip: true;
+        VerticalLayout {
+            width: parent.width;
             alignment: start;
 
-            // The logo's room, and under it the capture's extra 0.8% before
-            // the facts.
             VerticalLayout {
-                padding-bottom: root.height * 0.008;
+                height: root.rem * 6;
                 if logo.width > 0: Image {
                     source: logo;
                     image-fit: contain;
-                    height: root.height * 0.077;
+                    height: root.rem * 6;
                 }
                 if logo.width == 0 && logo-pending: Rectangle {
-                    height: root.height * 0.077;
+                    height: root.rem * 6;
                 }
                 if logo.width == 0 && !logo-pending: Text {
                     text: title;
-                    color: Theme.text;
-                    font-size: root.width * 0.014;
-                    font-weight: 800;
-                    horizontal-alignment: center;
+                    color: #ffffffe6;
+                    font-family: "Plus Jakarta Sans Lh112";
+                    font-size: root.rem * 1.7;
+                    font-weight: 600;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
                     wrap: word-wrap;
+                    overflow: elide;
                 }
             }
 
-            // Runtime, year, and the rating with IMDb's badge beside it, spread
-            // across the panel as the reference spreads them.
             HorizontalLayout {
+                padding-top: root.rem * 2;
+                height: root.rem * 5;
+                padding-left: root.rem * 0.4;
+                padding-right: root.rem * 0.4;
                 alignment: space-between;
                 for fact[i] in facts: HorizontalLayout {
-                    spacing: root.width * 0.003;
+                    spacing: root.rem;
+                    property <bool> rated: imdb && i == facts.length - 1;
                     Text {
                         text: fact;
-                        color: Theme.text;
-                        font-size: root.width * 0.0098;
-                        font-weight: 500;
+                        color: #ffffffe6;
+                        font-family: "Plus Jakarta Sans Tnum";
+                        font-size: rated ? root.rem : root.rem * 1.25;
+                        font-weight: 600;
+                        vertical-alignment: center;
                     }
-                    // The capture's badge: 1.67% by 1.3%.
-                    if imdb && i == facts.length - 1: VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                    width: root.width * 0.0167;
-                    height: root.height * 0.013;
-                    border-radius: root.width * 0.001;
-                    background: #f5c518;
-                    badge := Text {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        text: "IMDb";
-                        color: #0a0c10;
-                        font-size: root.height * 0.0095;
-                        font-weight: 800;
-                    }
-                    }
-                    }
+                    if rated: ImdbMark { size: root.rem * 3; }
                 }
             }
 
-            // A line every 2.45% of the height, as the capture sets it.
             if summary.length > 0: VerticalLayout {
+                padding-top: root.rem;
                 for line in summary: Text {
-                    height: root.height * 0.0245;
+                    height: root.rem * 2;
                     text: line;
-                    color: #ffffffd9;
-                    font-size: root.width * 0.0068;
+                    color: #ffffffe6;
+                    font-family: "Plus Jakarta Sans";
+                    font-size: root.rem;
                     vertical-alignment: center;
                     wrap: no-wrap;
                     overflow: elide;
                 }
             }
 
-            if genres.length > 0: Section { label: "TÜRÜ"; lines: genres; }
-            if cast.length > 0: Section { label: "OYUNCULAR"; lines: cast; }
-            if directors.length > 0: Section { label: "YÖNETMENLER"; lines: directors; }
+            if genres.length > 0: VerticalLayout {
+                padding-top: root.rem * 1.5;
+                Section { label: "TÜRÜ"; lines: genres; }
+            }
+            if cast.length > 0: VerticalLayout {
+                padding-top: root.rem * 1.5;
+                Section { label: "OYUNCULAR"; lines: cast; }
+            }
+            if directors.length > 0: VerticalLayout {
+                padding-top: root.rem * 1.5;
+                Section { label: "YÖNETMENLER"; lines: directors; }
+            }
+        }
         }
 
-        // The buttons, along the bottom: trailer, library, watched and the
-        // way into the title.
+        // `.actions`, 2rem from the foot: the trailer, the library and
+        // watched marks' group, and the way into the title, spread across.
         if title != "": HorizontalLayout {
-            x: pad;
-            y: parent.height - self.height - root.height * 0.035;
-            width: parent.width - pad * 2;
-            // The capture's buttons: 4.86% of the height.
-            height: root.height * 0.0486;
-            spacing: root.width * 0.0045;
-            alignment: start;
+            x: root.pad;
+            y: parent.height - self.height - root.pad;
+            width: parent.width - root.pad * 2;
+            height: root.rem * 4;
+            alignment: space-between;
 
-            // The reference's marks, which say what pressing does: add to
-            // the library or take out of it, mark watched or not.
             RoundButton {
                 mark: "trailer";
                 tip: "Fragman";
@@ -434,7 +463,7 @@ export component Discover inherits Rectangle {
             Rectangle {
                 width: self.height * 2;
                 border-radius: self.height / 2;
-                background: #ffffff1f;
+                background: #ffffff0d;
                 HorizontalLayout {
                     // The reference's ADD_TO_LIB / REMOVE_FROM_LIB and
                     // CTX_MARK_WATCHED / CTX_MARK_UNWATCHED, as it words them.
@@ -456,7 +485,6 @@ export component Discover inherits Rectangle {
                     }
                 }
             }
-            Rectangle { horizontal-stretch: 1; }
             RoundButton {
                 mark: "play";
                 label: "Göster";
@@ -486,52 +514,70 @@ export component Discover inherits Rectangle {
         width: root.width;
         height: root.height;
     }
+    // `.select-input`: 15rem by 3rem, round, the surface colour; its value
+    // 1.5rem in and the 1rem caret 1.5rem from its end at 0.6. The remote on
+    // one draws the 2px outline inside it.
     HorizontalLayout {
-        x: root.width * 0.051;
-        y: root.height * 0.0833;
-        height: root.height * 0.0417;
-        spacing: root.width * 0.0109;
+        x: root.grid-x;
+        y: root.nav-h + root.rem * 1.5;
+        height: root.rem * 3;
+        spacing: root.rem * 1.5;
         alignment: start;
 
+        // `flex: 0 1 15rem` beside `.filter-container`'s 5rem at the least:
+        // narrower alike when the row has not room for all of them, never
+        // under the menu's 8.5rem.
         for f[i] in filters: Rectangle {
             property <bool> focused: on-filters && i == filter;
-            width: root.width * 0.1026;
-            border-radius: self.height * 0.28;
-            background: focused ? Theme.focus-fill : #1e1c2f;
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
+            property <length> row-w: root.panel-x - root.rem * (6 + 3);
+            width: max(root.rem * 8.5, min(root.rem * 15,
+                (row-w - root.rem * 5 - root.rem * 1.5 * (filters.length - 1)) / max(1, filters.length)));
+            border-radius: self.height / 2;
+            background: #ffffff0d;
 
             Text {
-                x: parent.height * 0.42;
-                width: parent.width - parent.height * 1.3;
+                x: root.rem * 1.5;
+                width: parent.width - root.rem * (1.5 + 0.5 + 1 + 1.5);
                 height: 100%;
                 text: f.value;
-                color: focused ? #0a0c10 : Theme.text;
-                font-size: parent.height * 0.3;
+                color: #ffffffe6;
+                font-family: "Plus Jakarta Sans";
+                font-size: root.rem;
                 vertical-alignment: center;
                 overflow: elide;
                 wrap: no-wrap;
             }
             Path {
-                x: parent.width - parent.height * 0.62;
-                y: parent.height * 0.44;
-                width: parent.height * 0.2;
-                height: parent.height * 0.12;
+                x: parent.width - root.rem * 1.5 - root.rem;
+                y: (parent.height - self.height) / 2;
+                width: root.rem;
+                height: root.rem * 0.55;
                 viewbox-width: 10;
                 viewbox-height: 6;
-                commands: "M0 0L10 0L5 6z";
-                fill: focused ? #0a0c10 : #ffffffb0;
+                // `.icon.open`: turned over while its list is down.
+                commands: picker >= 0 && parent.focused ? "M0 6L10 6L5 0z" : "M0 0L10 0L5 6z";
+                fill: #ffffffe6;
+                opacity: 0.6;
+            }
+            if focused: Rectangle {
+                border-radius: parent.border-radius;
+                border-width: 2px;
+                border-color: #ffffffe6;
             }
             PointerTarget {
                 zone: "discover-filters";
                 index: i;
             }
 
-            // The open list, under its own filter. Nine lines at most, kept
-            // around the highlighted one.
+            // The open list (`.dropdown`), right under its own filter: its
+            // width at the least 11rem, the modal colour rounded 0.75rem with
+            // the outer glow, seven 3rem options at most, each 1rem in, the
+            // chosen one with the action colour's 0.5rem dot at its end; the
+            // remote's on the surface colour.
             if focused && picker >= 0: Rectangle {
-                property <length> line-h: Metrics.root-font * 2.3;
-                property <int> shown: min(f.options.length, 9);
-                property <int> first: max(0, min(picker - 4, f.options.length - shown));
+                property <length> line-h: root.rem * 3;
+                property <int> shown: min(f.options.length, 7);
+                property <int> first: max(0, min(picker - 3, f.options.length - shown));
                 // Kept around the highlighted line by the remote; a
                 // pointer's hand and wheel move it on their own.
                 options-pan := PanState {
@@ -541,37 +587,43 @@ export component Discover inherits Rectangle {
                     remote-duration: 0ms;
                 }
                 x: 0;
-                y: parent.height + Metrics.root-font * 0.3;
-                width: max(parent.width, Metrics.root-font * 14);
-                height: shown * line-h + Metrics.root-font * 0.8;
-                border-radius: parent.border-radius;
-                background: #1e1c2f;
-                border-width: 1px;
-                border-color: #ffffff1f;
+                y: parent.height;
+                width: max(parent.width, root.rem * 11);
+                height: shown * line-h;
+                border-radius: root.rem * 0.75;
+                background: #0f0d20;
+                drop-shadow-blur: 15px;
+                drop-shadow-color: #7b5bf55e;
                 clip: true;
 
                 PointerSwallow { }
                 PointerPanArea { surface: "discover-options"; }
 
                 for option[k] in f.options: Rectangle {
-                    x: Metrics.root-font * 0.4;
-                    y: Metrics.root-font * 0.4 + k * line-h - options-pan.value;
-                    width: parent.width - Metrics.root-font * 0.8;
+                    y: k * line-h - options-pan.value;
+                    width: parent.width;
                     height: line-h;
-                    border-radius: parent.border-radius * 0.7;
-                    background: k == picker ? #ffffff26 : transparent;
+                    background: k == picker ? #ffffff0d : transparent;
 
                     Text {
-                        x: Metrics.root-font * 0.7;
-                        width: parent.width - Metrics.root-font * 1.4;
+                        x: root.rem;
+                        width: parent.width - root.rem * (2 + (k == f.selected ? 1.5 : 0));
                         height: 100%;
-                        text: (k == f.selected ? "✓  " : "") + option;
-                        color: Theme.text;
-                        font-size: Metrics.text-meta * 0.85;
-                        font-weight: k == f.selected ? 700 : 500;
+                        text: option;
+                        color: #ffffffe6;
+                        font-family: "Plus Jakarta Sans";
+                        font-size: root.rem;
                         vertical-alignment: center;
                         overflow: elide;
                         wrap: no-wrap;
+                    }
+                    if k == f.selected: Rectangle {
+                        x: parent.width - root.rem - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: root.rem * 0.5;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: #22b365;
                     }
                     PointerTarget {
                         zone: "discover-options";

@@ -38,19 +38,23 @@ export component Search inherits Rectangle {
     in property <int> place;
     in property <[string]> places;
 
-    // The board's shelf geometry, so a search's rows are the board's rows.
-    property <length> content-x: root.width * 0.0547;
-    property <length> right-x: root.width * 0.0185;
-    property <length> rails-top: root.height * 0.0875;
-    property <length> rail-h: root.height * 0.3662;
-    property <length> head: root.height * 0.037 - Metrics.focus-room;
-    property <length> viewport-h: root.height - rails-top;
-    property <length> content-h: max(1px, rail-h * rails.length);
+    // The board's rows without a spotlight (routes/Search/styles.less is
+    // the board's): 7rem in, the viewport less 8rem and the scroll bar
+    // wide, the first 6.5rem down, one every row and 2rem.
+    property <length> rem: Metrics.rem;
+    property <length> nav-h: rem * 5.5;
+    property <length> row-x: rem * 7;
+    property <length> row-w: root.width - rem * 8 - Metrics.scrollbar;
+    property <length> item-w: row-w / Metrics.row-items;
+    property <length> rail-h: rem * 2.75 + (item-w - rem * 2) * 1.464 + rem * 6;
+    property <length> pitch: rail-h + rem * 2;
+    property <length> first-y: rem * 6.5;
+    property <length> content-h: max(1px, first-y + pitch * rails.length);
     pan := PanState {
         surface: "shelves";
-        item: rail-h;
-        remote: clamp(rail-row * rail-h, 0px, max(0px, content-h - viewport-h));
-        limit: max(0px, content-h - viewport-h);
+        item: pitch;
+        remote: clamp(rail-row * pitch, 0px, max(0px, content-h - root.height));
+        limit: max(0px, content-h - root.height);
         remote-duration: Theme.glide;
     }
     property <length> scroll: pan.value;
@@ -61,31 +65,26 @@ export component Search inherits Rectangle {
 
     // ------------------------------------------------------------ the results
     if showing-results: Rectangle {
-        x: content-x - Metrics.focus-room;
-        y: rails-top - Metrics.focus-room;
-        width: root.width - self.x - right-x + Metrics.focus-room;
-        height: viewport-h + Metrics.focus-room;
+        y: root.nav-h;
+        width: root.width;
+        height: root.height - self.y;
         clip: true;
 
         PointerPanArea { surface: "shelves"; }
 
         Rectangle {
-            x: 0;
-            y: Metrics.focus-room - scroll;
-            width: 100%;
-            height: content-h;
+            y: -root.nav-h - root.scroll;
+            width: root.width;
+            height: root.content-h;
 
             animate y { duration: pan.duration; easing: Theme.ease; }
 
             for rail[r] in rails: Rail {
-                x: 0;
-                y: r * rail-h;
-                width: parent.width;
-                height: rail-h;
+                x: root.row-x;
+                y: root.first-y + r * root.pitch;
+                width: root.row-w;
+                rem: root.rem;
                 rail: rail;
-                inset: Metrics.focus-room;
-                right-inset: Metrics.focus-room;
-                head: head;
                 focus-col: r < rail-cols.length ? rail-cols[r] : 0;
                 active: pane == 2 && rail-row == r;
                 pointer-zone: "shelves";
@@ -96,12 +95,14 @@ export component Search inherits Rectangle {
 
     // What the page is waiting for, or why it has nothing.
     if searching || (rails.length == 0 && note != ""): Text {
-        x: content-x;
-        y: rails-top + Metrics.root-font;
-        width: root.width - content-x - right-x;
+        x: root.row-x + root.rem;
+        y: root.first-y;
+        width: root.row-w - root.rem * 2;
         text: searching ? "Aranıyor…" : note;
-        color: Theme.muted;
-        font-size: Metrics.text-meta;
+        color: #ffffffe6;
+        opacity: 0.6;
+        font-family: "Plus Jakarta Sans";
+        font-size: root.rem * 1.3;
         wrap: word-wrap;
     }
 
@@ -130,11 +131,11 @@ export component Search inherits Rectangle {
     if editing: Rectangle {
         property <length> keys-w: Metrics.key-w * 10 + Metrics.key-gap * 9;
         property <length> pad: Metrics.root-font * 1.1;
-        property <length> list-w: root.width * 0.2;
+        property <length> list-w: Metrics.uw * 0.2;
         width: keys-w + list-w + pad * 3;
         height: keyboard.preferred-height + pad * 2;
         x: (root.width - self.width) / 2;
-        y: root.height * 0.0139 + root.height * 0.0389 + Metrics.root-font * 0.5;
+        y: root.rem * (1.125 + 3.25 + 0.5);
         border-radius: Metrics.root-font * 0.9;
         background: #1e1c2f;
         border-width: 1px;

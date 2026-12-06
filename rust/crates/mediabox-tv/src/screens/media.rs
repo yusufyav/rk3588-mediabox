@@ -48,6 +48,46 @@ pub enum Zone {
     Shelves,
     Places,
     Search,
+    /// "Günün Seçimi" over the shelves: its buttons and its pager.
+    Spotlight,
+}
+
+/// What the remote can be on in the spotlight, in the order its page puts
+/// them: the slide's title (its logo, a link to the title's page), its
+/// actions, then the `Pager`'s controls with a segment for each slide.
+/// Left and Right walk the actions and the pager; the title is above the
+/// actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotButton {
+    Title,
+    Watch,
+    Library,
+    Trailer,
+    Previous,
+    /// The pager's segment of this slide (`onSelect`).
+    Segment(usize),
+    Next,
+    Pause,
+}
+
+impl SpotButton {
+    /// One of the slide's own actions, under its title.
+    fn is_action(self) -> bool {
+        matches!(self, SpotButton::Watch | SpotButton::Library | SpotButton::Trailer)
+    }
+}
+
+/// The spotlight's carousel (`useCarousel`): the slide on, and whether it
+/// has stopped turning -- by a hand on its controls, or by the remote coming
+/// into it (`onFocus={pause}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Carousel {
+    pub slides: usize,
+    pub index: usize,
+    pub paused: bool,
+    /// The buttons the slide on has, in order.
+    pub buttons: Vec<SpotButton>,
+    pub focus: usize,
 }
 
 pub struct Media {
@@ -57,8 +97,17 @@ pub struct Media {
     /// Whether the viewer has moved yet. Until they have, the remote is put
     /// on the first poster the moment there is one.
     moved: bool,
+    /// Whether the board has been put on the panel since it was last opened.
+    /// Until it has, the shelves answering decide where the remote starts;
+    /// after, what the viewer is looking at keeps its place.
+    presented: bool,
     /// The focused poster's menu, when it is open: the line the remote is on.
     pub menu: Option<usize>,
+    /// The title the open menu is of: a load that takes it from under the
+    /// menu closes the menu, and nothing it offers is done to another.
+    menu_of: Option<String>,
+    /// "Günün Seçimi", while it is on the board.
+    pub spot: Option<Carousel>,
 }
 
 /// What the menu of a poster on "İzlemeye devam edin" offers, as the
@@ -88,7 +137,80 @@ impl Media {
             zone: Zone::Shelves,
             place: 0,
             moved: false,
+            presented: false,
             menu: None,
+            menu_of: None,
+            spot: None,
+        }
+    }
+
+    /// The spotlight's slides and the buttons of the one on, or none. A new
+    /// set of slides starts at the first; the same set keeps its place.
+    pub fn set_spotlight(&mut self, slides: usize, buttons: Vec<SpotButton>) {
+        if slides == 0 {
+            self.spot = None;
+            if self.zone == Zone::Spotlight {
+                self.zone = if self.shelves.is_empty() { Zone::Search } else { Zone::Shelves };
+            }
+            return;
+        }
+        let spot = self.spot.get_or_insert_with(Carousel::default);
+        if spot.slides != slides {
+            spot.index = spot.index.min(slides - 1);
+        }
+        spot.slides = slides;
+        // The remote stays on the button it is on, wherever the new set puts
+        // it -- a slide without a trailer has one button fewer.
+        let was = spot.buttons.get(spot.focus).copied();
+        spot.focus = was
+            .and_then(|was| buttons.iter().position(|b| *b == was))
+            .unwrap_or_else(|| spot.focus.min(buttons.len().saturating_sub(1)));
+        spot.buttons = buttons;
+    }
+
+    /// `go(index ± 1)`: by a hand (stopping it) or by the pager's fill.
+    pub fn turn(&mut self, by: i32, manual: bool) -> bool {
+        let Some(spot) = self.spot.as_mut() else {
+            return false;
+        };
+        let n = spot.slides as i32;
+        spot.index = (((spot.index as i32 + by) % n) + n) as usize % spot.slides;
+        if manual {
+            spot.paused = true;
+        }
+        true
+    }
+
+    /// The button the remote is on in the spotlight.
+    pub fn spot_button(&self) -> Option<SpotButton> {
+        if self.zone != Zone::Spotlight {
+            return None;
+        }
+        self.spot.as_ref().and_then(|spot| spot.buttons.get(spot.focus).copied())
+    }
+
+    /// `go(slide)` from the pager's segment: that slide, stopped.
+    pub fn show_slide(&mut self, slide: usize) -> bool {
+        let Some(spot) = self.spot.as_mut() else {
+            return false;
+        };
+        spot.index = slide.min(spot.slides.saturating_sub(1));
+        spot.paused = true;
+        true
+    }
+
+    fn into_spotlight(&mut self) -> bool {
+        match self.spot.as_mut() {
+            Some(spot) => {
+                spot.paused = true;
+                // Onto "İzle", the slide's first action.
+                if let Some(at) = spot.buttons.iter().position(|b| *b == SpotButton::Watch) {
+                    spot.focus = at;
+                }
+                self.zone = Zone::Spotlight;
+                true
+            }
+            None => false,
         }
     }
 
@@ -120,6 +242,11 @@ impl Media {
     /// what a pointer's long press is on before it moves any focus.
     pub fn item_at(&self, row: usize, column: usize) -> Option<&Item> {
         self.shelves.item_at(row, column)
+    }
+
+    /// The shelf and title at a place (`Shelves::identity`).
+    pub fn identity(&self, row: usize, column: usize) -> Option<String> {
+        self.shelves.identity(row, column)
     }
 
     /// Where "Tümünü Gör" leads, when the remote is on it.
@@ -170,6 +297,30 @@ impl Media {
         aim
     }
 
+    /// The spotlight's button a pointer is over: the remote onto it, as Up
+    /// into the spotlight goes -- the carousel stopped (`onFocus={pause}`).
+    pub fn point_spot(&mut self, button: SpotButton) -> crate::pointer::Aim {
+        use crate::pointer::Aim;
+        if self.menu.is_some() {
+            return Aim::Refused;
+        }
+        let zone = self.zone;
+        let Some(spot) = self.spot.as_mut() else {
+            return Aim::Refused;
+        };
+        let Some(at) = spot.buttons.iter().position(|b| *b == button) else {
+            return Aim::Refused;
+        };
+        let aim = Aim::set(&mut spot.focus, at, true);
+        spot.paused = true;
+        self.zone = Zone::Spotlight;
+        self.moved = true;
+        if zone != self.zone {
+            return Aim::Moved;
+        }
+        aim
+    }
+
     /// A line of the open menu a pointer is over.
     pub fn point_menu(&mut self, line: usize) -> crate::pointer::Aim {
         match self.menu.as_mut() {
@@ -195,8 +346,14 @@ impl Media {
         // moved, the remote is on the board's first poster, whichever shelf
         // answered first; once they have, it stays on the shelf and title it
         // is on (`Shelves::set`).
-        if !self.moved {
+        // Once the board is on the panel, a shelf answering does not move
+        // the remote from the title it is on: only a remote on nothing (no
+        // shelf had anything when it went up) is put on the first poster.
+        if !self.moved && (!self.presented || self.shelves.focused().is_none()) {
             self.shelves.to_top();
+        }
+        if self.menu.is_some() && self.focused().map(|item| &item.id) != self.menu_of.as_ref() {
+            self.close_menu();
         }
         if self.shelves.is_empty() && self.zone == Zone::Shelves {
             self.zone = Zone::Search;
@@ -218,6 +375,39 @@ impl Media {
         moved || elsewhere
     }
 
+    /// The board is about to be opened: not on the panel yet.
+    pub fn unpresent(&mut self) {
+        self.presented = false;
+    }
+
+    /// The board is on the panel (`paint_media`).
+    pub fn present(&mut self) {
+        self.presented = true;
+    }
+
+    pub fn presented(&self) -> bool {
+        self.presented
+    }
+
+    /// The posters the board's first screen shows (`Shelves::first_screen`).
+    pub fn first_screen_posters(&self, reach: crate::board_gate::Reach) -> impl Iterator<Item = &str> {
+        self.shelves.first_screen(reach)
+    }
+
+    /// The first screen's tiles with a poster and no picture in the model.
+    pub fn first_screen_shelves(&self, reach: crate::board_gate::Reach) -> Vec<String> {
+        self.shelves.first_screen_shelves(reach)
+    }
+
+    pub fn first_screen_empty(&self, reach: crate::board_gate::Reach) -> Vec<(usize, usize, String)> {
+        self.shelves.first_screen_empty(reach)
+    }
+
+    /// The shelves as the board shows them.
+    pub fn shown(&self) -> &[Shelf] {
+        &self.shelves.shelves
+    }
+
     /// Coming to the board from anywhere else: on the shelves, where the
     /// remote last was on them, not on the place that led away from it.
     pub fn arrive(&mut self) {
@@ -228,7 +418,8 @@ impl Media {
     /// Ok held on a poster of "İzlemeye devam edin": its menu, on its first
     /// line. No other poster on the board has one.
     pub fn open_menu(&mut self) -> bool {
-        if self.focused().is_some_and(|item| item.continuing) {
+        if let Some(item) = self.focused().filter(|item| item.continuing) {
+            self.menu_of = Some(item.id.clone());
             self.menu = Some(0);
             return true;
         }
@@ -236,6 +427,7 @@ impl Media {
     }
 
     pub fn close_menu(&mut self) -> bool {
+        self.menu_of = None;
         self.menu.take().is_some()
     }
 
@@ -264,10 +456,74 @@ impl Media {
                 }
                 false
             }
+            Zone::Spotlight => {
+                let Some(spot) = self.spot.as_mut() else {
+                    self.zone = Zone::Shelves;
+                    return true;
+                };
+                let on = spot.buttons.get(spot.focus).copied();
+                let find = |spot: &Carousel, b: SpotButton| spot.buttons.iter().position(|x| *x == b);
+                if dx != 0 {
+                    // From the title, Right is its first action and Left the
+                    // places; along the row the title is not walked over.
+                    if on == Some(SpotButton::Title) {
+                        if dx > 0 {
+                            if let Some(at) = find(spot, SpotButton::Watch).or_else(|| find(spot, SpotButton::Library)) {
+                                spot.focus = at;
+                                return true;
+                            }
+                            return false;
+                        }
+                        self.zone = Zone::Places;
+                        self.place = 0;
+                        return true;
+                    }
+                    let next = spot.focus as i32 + dx;
+                    if next < 0 || spot.buttons.get(next as usize) == Some(&SpotButton::Title) {
+                        self.zone = Zone::Places;
+                        self.place = 0;
+                        return true;
+                    }
+                    if (next as usize) < spot.buttons.len() {
+                        spot.focus = next as usize;
+                        return true;
+                    }
+                    return false;
+                }
+                if dy < 0 {
+                    // Over the actions, the title; over the title or the
+                    // pager, the search box.
+                    if on.is_some_and(SpotButton::is_action) {
+                        if let Some(at) = find(spot, SpotButton::Title) {
+                            spot.focus = at;
+                            return true;
+                        }
+                    }
+                    self.zone = Zone::Search;
+                    return true;
+                }
+                if dy > 0 && on == Some(SpotButton::Title) {
+                    if let Some(at) = find(spot, SpotButton::Watch).or_else(|| find(spot, SpotButton::Library)) {
+                        spot.focus = at;
+                        return true;
+                    }
+                }
+                if dy > 0 {
+                    if let Some(first) = self.shelves.first_filled() {
+                        self.shelves.row = first;
+                        self.zone = Zone::Shelves;
+                        return true;
+                    }
+                }
+                false
+            }
             Zone::Search => {
                 if dx < 0 {
                     self.zone = Zone::Places;
                     self.place = 0;
+                    return true;
+                }
+                if dy > 0 && self.into_spotlight() {
                     return true;
                 }
                 if dy > 0 {
@@ -287,7 +543,9 @@ impl Media {
                         return true;
                     }
                     if dy < 0 {
-                        self.zone = Zone::Search;
+                        if !self.into_spotlight() {
+                            self.zone = Zone::Search;
+                        }
                         return true;
                     }
                     return false;
@@ -342,6 +600,23 @@ mod tests {
         }
     }
 
+    /// Once the board is on the panel, a shelf answering does not move the
+    /// remote off the title it is on, moved or not; opened again, the board
+    /// starts on its first poster.
+    #[test]
+    fn a_board_on_the_panel_keeps_the_remote_on_its_title() {
+        let mut media = Media::new();
+        media.set_shelves(vec![shelf("imdb", 5)]);
+        media.set_shelves(vec![shelf("top", 5), shelf("imdb", 5)]);
+        media.present();
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("top-0"));
+        media.set_shelves(vec![shelf("cw", 5), shelf("top", 5), shelf("imdb", 5)]);
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("top-0"));
+        media.unpresent();
+        media.set_shelves(vec![shelf("cw", 5), shelf("top", 5), shelf("imdb", 5)]);
+        assert_eq!(media.focused().map(|i| i.id.as_str()), Some("cw-0"));
+    }
+
     /// Shelves answering one by one: until the viewer moves, the remote is
     /// on the board's first poster, whichever shelf answered first; after,
     /// on the shelf and title the viewer chose, wherever shelves land.
@@ -356,6 +631,34 @@ mod tests {
         assert_eq!(media.focused().map(|i| i.id.as_str()), Some("imdb-1"));
         media.set_shelves(vec![shelf("cw", 5), shelf("top", 5), shelf("imdb", 5)]);
         assert_eq!(media.focused().map(|i| i.id.as_str()), Some("imdb-1"));
+    }
+
+    /// A poster's menu open, and a load that takes its title away and puts
+    /// another in its place: the menu closes, and "Vazgeç" is not there to
+    /// be done to the title that came into the place.
+    #[test]
+    fn a_menu_whose_title_a_load_takes_away_closes() {
+        let mut media = Media::new();
+        let continuing = |ids: &[&str]| {
+            let mut cw = shelf("c", 0);
+            cw.items = ids
+                .iter()
+                .map(|id| {
+                    let mut item = Item::stub(id);
+                    item.continuing = true;
+                    item
+                })
+                .collect();
+            cw
+        };
+        media.set_shelves(vec![continuing(&["a", "b"]), shelf("x", 3)]);
+        assert!(media.open_menu());
+        media.set_shelves(vec![continuing(&["a", "b", "z"]), shelf("x", 3)]);
+        assert!(media.modal(), "its title is still there: the menu stays");
+        media.set_shelves(vec![continuing(&["b"]), shelf("x", 3)]);
+        assert_eq!(media.focused().map(|item| item.id.as_str()), Some("b"));
+        assert!(!media.modal(), "the menu of a title gone stays open over another");
+        assert_eq!(media.focused_menu_act(), None);
     }
 
     /// A pointer on a poster is the remote on it, one past the last is

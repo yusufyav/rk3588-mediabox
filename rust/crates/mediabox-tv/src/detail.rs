@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::model::{LibraryItemEnvelope, Meta, Plan, Stream, StreamListing, TitleState, Video};
 use crate::state::Item;
-use crate::{EpisodeRow, SourceRow, TechRow};
+use crate::{EpisodeRow, LinkLine, SourceRow, TechRow};
 
 /// What can be done with the title, along the bottom of its record: the
 /// reference's trailer, library and watched buttons. A film is played by
@@ -115,6 +115,9 @@ pub struct Detail {
     pub filter_focus: usize,
 
     pub loading: bool,
+    /// An addon is still to answer: the column's loading line runs, as
+    /// stremio-web's does over a list that is still growing.
+    pub pending: bool,
     pub note: String,
     /// Whether the full record has come. Until it has, the page shows the
     /// backdrop of none: a catalogue's picture or the poster standing in
@@ -194,6 +197,7 @@ impl Detail {
             filter_open: false,
             filter_focus: 0,
             loading: item.kind != "series",
+            pending: item.kind != "series",
             record_loaded: false,
             note: if item.kind == "series" {
                 String::new()
@@ -224,6 +228,14 @@ impl Detail {
     /// able to say "only this one" is the difference between a list and a
     /// choice.
     pub fn providers(&self) -> Vec<String> {
+        self.provider_keys().into_iter().map(|key| key.name).collect()
+    }
+
+    /// The addons of [`Self::providers`], each told apart by its place in
+    /// the collection as well as its name: two addons the person named
+    /// alike are still two entries (stremio-web finds an addon's group by
+    /// its `transportUrl`, not its name).
+    fn provider_keys(&self) -> Vec<ProviderKey> {
         // Each addon once, and in the order the person put their addons in.
         //
         // The order is asked for rather than inferred from where an addon's
@@ -235,17 +247,32 @@ impl Detail {
         // list that reorders itself between two openings of the same title is
         // a list nobody can learn. An addon that did not say where it sits
         // goes after the ones that did, keeping the order it appeared in.
-        let mut seen: Vec<(u32, usize, String)> = Vec::new();
+        let mut seen: Vec<(usize, Option<u32>, ProviderKey)> = Vec::new();
         for (appearance, source) in self.sources.iter().enumerate() {
-            let name = Self::provider_of(source);
-            if name.is_empty() || seen.iter().any(|(_, _, held)| *held == name) {
+            let key = Self::provider_key(source);
+            if key.name.is_empty() || seen.iter().any(|(_, _, held)| *held == key) {
                 continue;
             }
-            let order = source.parsed.addon_order.unwrap_or(u32::MAX);
-            seen.push((order, appearance, name));
+            seen.push((appearance, source.parsed.addon_order, key));
         }
-        seen.sort_by_key(|(order, appearance, _)| (*order, *appearance));
-        seen.into_iter().map(|(_, _, name)| name).collect()
+        seen.sort_by_key(|(appearance, order, _)| (order.unwrap_or(u32::MAX), *appearance));
+        seen.into_iter().map(|(_, _, key)| key).collect()
+    }
+
+    /// Which addon a source came from: the installation, where the media
+    /// core said which (else its place in the collection), and its name.
+    fn provider_key(source: &Source) -> ProviderKey {
+        ProviderKey {
+            installation: source.parsed.addon_key.clone(),
+            order: source.parsed.addon_order,
+            name: Self::provider_of(source),
+        }
+    }
+
+    /// Whether the addon dropdown is drawn: stremio-web draws it only over
+    /// more than one addon's streams (`groups.length > 1`).
+    pub fn filter_shown(&self) -> bool {
+        self.providers().len() > 1
     }
 
     /// Which addon produced a source.
@@ -291,7 +318,7 @@ impl Detail {
 
     /// The sources the column is showing, as indices into `sources`.
     pub fn shown(&self) -> Vec<usize> {
-        let providers = self.providers();
+        let providers = self.provider_keys();
         let wanted = self
             .provider
             .checked_sub(1)
@@ -300,7 +327,7 @@ impl Detail {
             .iter()
             .enumerate()
             .filter(|(_, source)| match &wanted {
-                Some(name) => Self::provider_of(source) == *name,
+                Some(key) => Self::provider_key(source) == *key,
                 None => true,
             })
             .map(|(index, _)| index)
@@ -392,7 +419,11 @@ impl Detail {
                 return false;
             }
             if self.source_focus == 0 {
-                // Up off the top of the list is the filter above it.
+                // Up off the top of the list is the filter above it, where
+                // there is one.
+                if !self.filter_shown() {
+                    return false;
+                }
                 self.on_filter = true;
                 return true;
             }
@@ -440,7 +471,7 @@ impl Detail {
             .and_then(|current| self.seasons().iter().position(|s| *s == current));
         let seasons = self.seasons().len();
         match target {
-            DetailTarget::Filter if !self.providers().is_empty() => {
+            DetailTarget::Filter if self.filter_shown() => {
                 self.pane = Pane::Sources;
                 self.on_filter = true;
             }
@@ -587,12 +618,14 @@ impl Detail {
 
     pub fn take_streams(&mut self, listing: StreamListing, raw: Vec<Value>) {
         self.fill_sources(listing, raw);
-        // The first that can actually play, so the buttons mean something
-        // before the viewer has chosen anything.
+        // The one last used, where the list opens (stremio-web scrolls it
+        // into view, `Streams.tsx`); else the first that can actually play,
+        // so the buttons mean something before the viewer has chosen.
         self.selected = self
             .sources
             .iter()
-            .position(|source| source.parsed.playable);
+            .position(|source| source.parsed.playable && source.parsed.last_used)
+            .or_else(|| self.sources.iter().position(|source| source.parsed.playable));
         self.provider = 0;
         self.on_filter = false;
         self.filter_open = false;
@@ -616,9 +649,11 @@ impl Detail {
             .map(|(parsed, raw)| Source { raw, parsed })
             .collect();
         self.loading = self.sources.is_empty() && still_loading;
+        self.pending = still_loading;
         self.note = match self.sources.len() {
             // Not "none" while an addon is still to answer.
-            0 if !still_loading => "Bu başlık için kaynak yok".into(),
+            // stremio-web's `NO_STREAM`, in Turkish.
+            0 if !still_loading => "Akışlar bulunamadı".into(),
             // A count is not something a viewer has to be told: the column is
             // right there and the reference says nothing above it.
             _ => String::new(),
@@ -643,7 +678,7 @@ impl Detail {
             .focused_source()
             .and_then(|index| self.sources.get(index))
             .map(|source| source.raw.clone());
-        let providers = self.providers();
+        let providers = self.provider_keys();
         let provider = self.provider.checked_sub(1).and_then(|i| providers.get(i).cloned());
         let filter_on = self.filter_focus.checked_sub(1).and_then(|i| providers.get(i).cloned());
 
@@ -654,9 +689,9 @@ impl Detail {
         };
         self.selected = find(&self.sources, selected.as_ref())
             .or_else(|| self.sources.iter().position(|source| source.parsed.playable));
-        let providers = self.providers();
-        let place = |name: Option<String>| {
-            name.and_then(|name| providers.iter().position(|held| *held == name))
+        let providers = self.provider_keys();
+        let place = |key: Option<ProviderKey>| {
+            key.and_then(|key| providers.iter().position(|held| *held == key))
                 .map_or(0, |i| i + 1)
         };
         self.provider = place(provider);
@@ -707,12 +742,14 @@ impl Detail {
             true
         } else {
             self.loading = false;
+            self.pending = false;
             false
         }
     }
 
     pub fn fail(&mut self, why: &str) {
         self.loading = false;
+        self.pending = false;
         self.sources.clear();
         self.selected = None;
         self.note = why.to_string();
@@ -879,6 +916,7 @@ impl Detail {
         self.selected = None;
         self.plan = None;
         self.loading = true;
+        self.pending = true;
         self.note = "Kaynaklar aranıyor…".into();
         self.pane = Pane::Sources;
         self.on_filter = false;
@@ -980,6 +1018,7 @@ impl Detail {
                     upcoming,
                     progress,
                     art: slint::Image::default(),
+                    blurred: false,
                 }
             })
             .collect()
@@ -991,12 +1030,13 @@ impl Detail {
     /// separate words because the last of them wears IMDb's badge rather than
     /// their name.
     pub fn facts(&self) -> Vec<String> {
+        // stremio-web's hero: `[releaseInfo, runtime]`, then the rating.
         let mut facts: Vec<String> = Vec::new();
-        if let Some(runtime) = non_empty(&self.meta.runtime) {
-            facts.push(runtime);
-        }
         if let Some(year) = non_empty(&self.meta.release_info) {
             facts.push(year);
+        }
+        if let Some(runtime) = non_empty(&self.meta.runtime) {
+            facts.push(runtime);
         }
         if let Some(rating) = non_empty(&self.meta.imdb_rating) {
             facts.push(rating);
@@ -1020,9 +1060,71 @@ impl Detail {
         self.meta
             .genres
             .iter()
-            .take(4)
             .map(|genre| genre_in_turkish(genre))
             .collect()
+    }
+
+    /// The record's rows of pills -- TÜRÜ, OYUNCULAR, YÖNETMENLER -- laid
+    /// out as stremio-web's hero lays its `Links`: every name of each group
+    /// (Writers are left out, as there), the labels in a column as wide as
+    /// the widest, and a group's pills wrapped onto as many lines as they
+    /// need. Widths are shaped in the faces the page draws in; `width_rem`
+    /// is the record's width. Returns the lines and the label column's
+    /// width, both in rem.
+    pub fn link_lines(&self, width_rem: f32) -> (Vec<LinkLine>, f32) {
+        // .label: 0.8125rem, 700, letter-spacing 0.04em, min-width 3.5rem.
+        // .pill: 0.875rem, 500, padding 0 1.125rem; .pills gap 0.625rem;
+        // the grid's column gap 1.25rem.
+        let groups: Vec<(&str, Vec<String>)> = [
+            ("TÜRÜ", self.genres()),
+            ("OYUNCULAR", self.meta.cast.clone()),
+            ("YÖNETMENLER", self.meta.director.clone()),
+        ]
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .collect();
+        let label_rem = groups
+            .iter()
+            .map(|(label, _)| {
+                let chars = label.chars().count() as f32;
+                0.8125
+                    * (crate::textfit::shaped_em(label, crate::textfit::Face::Bold) + 0.04 * chars)
+            })
+            .fold(3.5f32, f32::max);
+        let room = width_rem - label_rem - 1.25;
+        let mut lines = Vec::new();
+        for (label, items) in groups {
+            let mut wrapped: Vec<Vec<slint::SharedString>> = vec![Vec::new()];
+            let mut used = 0.0f32;
+            for item in items {
+                let width =
+                    0.875 * crate::textfit::shaped_em(&item, crate::textfit::Face::Medium) + 2.25;
+                let line = wrapped.last_mut().expect("one line at least");
+                if !line.is_empty() && used + 0.625 + width > room {
+                    wrapped.push(Vec::new());
+                    used = 0.0;
+                }
+                let line = wrapped.last_mut().expect("one line at least");
+                used += if line.is_empty() {
+                    width
+                } else {
+                    0.625 + width
+                };
+                line.push(item.into());
+            }
+            // The label is centred on its group's lines, as the grid's
+            // `align-items: center` puts it; the first line carries it and
+            // how many lines it is centred on.
+            let span = wrapped.len() as i32;
+            for (index, line) in wrapped.into_iter().enumerate() {
+                lines.push(LinkLine {
+                    label: if index == 0 { label.into() } else { "".into() },
+                    span: if index == 0 { span } else { 0 },
+                    pills: slint::ModelRc::new(slint::VecModel::from(line)),
+                });
+            }
+        }
+        (lines, label_rem)
     }
 
     /// Which actions can be pressed.
@@ -1119,26 +1221,75 @@ impl Detail {
             .collect()
     }
 
-    /// The rows the column draws: the filtered list, in order.
-    ///
-    /// Both strings are the addon's own, untouched. The reference draws the
-    /// stream's name down the left of the row and its title down the right,
-    /// with the line breaks and the pictograms the addon put there, and that is
-    /// what a viewer choosing between two releases is reading.
+    /// The rows the column draws: the filtered list, in order, as
+    /// stremio-web's stream rows -- grouped under the addon that sent them,
+    /// the group's name over its first row; the stream's name on one line
+    /// and its description under it, line for line as the addon wrote it.
     pub fn rows_for_display(&self) -> Vec<SourceRow> {
+        let mut group = None;
         self.shown()
             .into_iter()
             .filter_map(|index| self.sources.get(index))
             .map(|source| {
-                let (title, meta) = source.parsed.file_lines();
+                let provider = Self::provider_key(source);
+                // Named only while every addon is shown: stremio-web
+                // labels its groups under "Tümü" alone (`showAddonName`).
+                let heads = self.provider == 0 && group.as_ref() != Some(&provider);
+                let label = if heads {
+                    provider.name.to_uppercase()
+                } else {
+                    String::new()
+                };
+                group = Some(provider);
                 SourceRow {
-                    name: source.parsed.addon_label().into(),
-                    title: title.into(),
-                    meta: meta.into(),
+                    group: label.into(),
+                    name: source.parsed.row_name().into(),
+                    description: source.parsed.row_description().into(),
                     playable: source.parsed.playable,
+                    external: !source.parsed.playable && source.parsed.external_url.is_some(),
+                    last_used: source.parsed.last_used,
+                    progress: self.progress_of(&source.parsed),
                 }
             })
             .collect()
+    }
+
+    /// A stream of the column started playing for `video` (`key`: its
+    /// `playedKey`): it is the one last used of the video now, and the
+    /// streams equal to it are the ones its progress shows on
+    /// (stremio-core's `StreamLoaded` puts it in the bucket at once; the
+    /// media core keeps it, `last_used`).
+    pub fn played(&mut self, key: &Value, video: &str) {
+        let part = |value: &Value, name: &str| value.get(name).cloned();
+        // One row, the first of the same source (`last_used::mark`).
+        let mut marked = false;
+        for source in &mut self.sources {
+            let mark = source.raw.get("playedKey");
+            let same = !marked
+                && mark.is_some_and(|mark| {
+                    part(mark, "addon") == part(key, "addon") && part(mark, "source") == part(key, "source")
+                });
+            marked |= same;
+            source.parsed.last_used = same;
+            source.parsed.used_for.retain(|used| used != video);
+            if mark.is_some_and(|mark| part(mark, "stream") == part(key, "stream")) {
+                source.parsed.used_for.push(video.to_string());
+            }
+        }
+    }
+
+    /// How far the account's record of the title got, on a stream last
+    /// played for the video the record is at (stremio-core-web's stream
+    /// `progress`: `LibraryItem::progress` over `resume_streams`), 0 to 1.
+    fn progress_of(&self, stream: &Stream) -> f32 {
+        let Some(watch) = &self.watch else { return 0.0 };
+        let (Some(video), Some(offset), Some(duration)) = (&watch.video_id, watch.time_offset, watch.duration) else {
+            return 0.0;
+        };
+        if offset == 0 || duration == 0 || !stream.used_for.iter().any(|used| used == video) {
+            return 0.0;
+        }
+        (offset as f32 / duration as f32).clamp(0.0, 1.0)
     }
 
     /// The technical panel: what the media core found and decided, never what a
@@ -1420,11 +1571,42 @@ fn runtime_seconds(text: &str) -> Option<u64> {
 
 /// Whether two sources are the same one: by the identity the media core gives
 /// every stream, or, for one without, by what it is.
+/// An addon as the source list tells addons apart: by its installation
+/// (the media core's `addonKey`), which stays itself when it is renamed or
+/// moved elsewhere between two answers; where that is not said, by its
+/// place in the collection and the name it is shown under together.
+#[derive(Debug, Clone)]
+struct ProviderKey {
+    installation: Option<String>,
+    order: Option<u32>,
+    name: String,
+}
+
+impl PartialEq for ProviderKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.installation, &other.installation) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.order == other.order && self.name == other.name,
+            _ => false,
+        }
+    }
+}
+
+/// Whether two of a title's sources are one: the same release from the same
+/// installation of an addon. Two addons may offer one release; the viewer
+/// was on one of them. The installation, not its place or its name, which a
+/// change made elsewhere moves between two answers.
 fn same_source(a: Option<&Value>, b: Option<&Value>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => match (a.get("identity"), b.get("identity")) {
-            (Some(x), Some(y)) => x == y,
+            (Some(x), Some(y)) => {
+                let installation = |v: &Value| match v.get("addonKey").filter(|key| !key.is_null()) {
+                    Some(key) => (Some(key.clone()), None, None),
+                    None => (None, v.get("addonOrder").cloned(), v.get("addonName").cloned()),
+                };
+                x == y && installation(a) == installation(b)
+            }
             _ => a == b,
         },
         _ => false,
@@ -1560,6 +1742,30 @@ mod filter_tests {
         json!({"identity": identity, "addonName": addon, "addonOrder": order, "name": identity, "playable": playable})
     }
 
+    /// The stream last played: the column opens on it, its row is
+    /// "Son kullanılan", and the one the account's record is at shows how
+    /// far it got; a stream played for another episode shows nothing.
+    #[test]
+    fn the_last_used_stream_is_where_the_column_opens_with_its_progress() {
+        let mut first = release("a", "x", 1, true);
+        first["usedFor"] = json!(["tt1:1:1"]);
+        let mut last = release("b", "x", 1, true);
+        last["lastUsed"] = json!(true);
+        last["usedFor"] = json!(["tt1:1:2"]);
+        let raws = vec![first, last, release("c", "x", 1, true)];
+        let mut film = Detail::seeded(&crate::state::Item::stub("tt1"));
+        film.watch = Some(serde_json::from_value(json!({
+            "videoId": "tt1:1:2", "timeOffset": 1_800_000, "duration": 7_200_000
+        })).unwrap());
+        film.take_streams(listed(&raws, &[]), raws.clone());
+        assert_eq!(film.selected, Some(1), "on the one last used");
+        assert_eq!(film.focused_source(), Some(1));
+        let rows = film.rows_for_display();
+        assert!(rows[1].last_used && !rows[0].last_used && !rows[2].last_used);
+        assert_eq!(rows[1].progress, 0.25);
+        assert_eq!(rows[0].progress, 0.0, "played for another episode");
+    }
+
     /// CR-04: every ask of an opening failed and its budget is spent -- the
     /// column stops loading and says why; a list that did come stays.
     #[test]
@@ -1593,7 +1799,7 @@ mod filter_tests {
 
         film.take_streams(listed(&[], &[]), Vec::new());
         assert!(!film.loading);
-        assert_eq!(film.note, "Bu başlık için kaynak yok");
+        assert_eq!(film.note, "Akışlar bulunamadı");
     }
 
     #[test]

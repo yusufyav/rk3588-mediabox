@@ -236,6 +236,19 @@ impl MediaClient {
         self.post(&["media", "session"], body).await
     }
 
+    /// A stream the viewer started is playing (`played`: its `playedKey`
+    /// from the source column, `watch`: the title's video): the one last
+    /// used of it. `account` is the session's account (`account`): a play
+    /// begun under another account is not kept.
+    /// `order`: its place in the order plays were accepted
+    /// (`daemon::tell_played`).
+    pub async fn stream_played(&self, watch: &mediabox_core::WatchRef, played: Value, account: Value, order: Value) {
+        let body = json!({"watch": watch, "played": played, "account": account, "order": order});
+        if let Err(error) = self.post(&["media", "played"], body).await {
+            eprintln!("mediaboxd-rs: the stream played was not kept: {error}");
+        }
+    }
+
     pub async fn search(&self, query: &str) -> Result<Value, MediaError> {
         self.get(&["media", "search"], &[("q", query)]).await
     }
@@ -269,6 +282,30 @@ impl MediaClient {
 
     pub async fn account(&self, action: &str, change: Value) -> Result<Value, MediaError> {
         self.post(&["media", "account", action], change).await
+    }
+
+    pub async fn content(&self) -> Result<Value, MediaError> {
+        self.get(&["media", "content"], &[]).await
+    }
+
+    pub async fn content_change(&self, change: Value) -> Result<Value, MediaError> {
+        self.post(&["media", "content"], change).await
+    }
+
+    pub async fn preset_create(&self, change: Value) -> Result<Value, MediaError> {
+        self.post(&["media", "presets"], change).await
+    }
+
+    pub async fn preset_select(&self, id: &str, uid: Option<&str>) -> Result<Value, MediaError> {
+        self.post(&["media", "presets", "select"], json!({"id": id, "uid": uid}))
+            .await
+    }
+
+    /// The id in the body: a preset's id is made from its name, and a path
+    /// keeps no segment that is `.` or `..`.
+    pub async fn preset_delete(&self, id: &str, uid: Option<&str>) -> Result<Value, MediaError> {
+        self.post(&["media", "presets", "delete"], json!({"id": id, "uid": uid}))
+            .await
     }
 
     pub async fn watch_state(&self, media_type: &str, id: &str) -> Result<Value, MediaError> {

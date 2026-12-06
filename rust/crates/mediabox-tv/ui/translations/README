@@ -1,0 +1,3 @@
+The interface's languages, besides Turkish (its source language): one gettext
+catalogue per locale, at <locale>/LC_MESSAGES/mediabox-tv.po, bundled by
+build.rs and chosen with "Kullanıcı Arayüzü Dili" (prefs::LANGUAGES).
