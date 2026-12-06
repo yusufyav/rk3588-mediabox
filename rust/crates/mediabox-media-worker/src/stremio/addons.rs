@@ -468,7 +468,7 @@ impl AddonClient {
     }
 
     pub fn manifest(&self, transport_url: &str) -> Result<Addon, MediaError> {
-        match http::get_json(transport_url, self.timeout_seconds, &self.access())? {
+        match http::get_addon_json(transport_url, self.timeout_seconds, &self.access())? {
             Value::Object(manifest) => Ok(parse_manifest(transport_url, &manifest)),
             _ => Err(MediaError::upstream(format!(
                 "{} is not a Stremio manifest",
@@ -485,15 +485,24 @@ impl AddonClient {
         extra: &[(String, String)],
     ) -> Result<Vec<MetaPreview>, MediaError> {
         let url = resource_url(addon, "catalog", type_name, catalog_id, extra);
-        let Value::Object(payload) = http::get_json(&url, self.timeout_seconds, &self.access())?
+        let Value::Object(payload) =
+            http::get_addon_json(&url, self.timeout_seconds, &self.access())?
         else {
             return Err(MediaError::upstream(format!(
                 "{} did not return a catalogue object",
                 http::redact(&url)
             )));
         };
+        // `metas: []` is a catalogue with nothing in it; no `metas`, or one
+        // that is not a list, is not a catalogue at all, and is an error --
+        // never an empty page, which would be kept as one (`catalog` in the
+        // adapter). An entry that is not a title is left out and the rest
+        // of the page stands.
         let Some(Value::Array(entries)) = payload.get("metas") else {
-            return Ok(Vec::new());
+            return Err(MediaError::upstream(format!(
+                "{} returned no catalogue list",
+                http::redact(&url)
+            )));
         };
         Ok(entries
             .iter()
@@ -509,7 +518,7 @@ impl AddonClient {
         item_id: &str,
     ) -> Result<Option<Meta>, MediaError> {
         let url = resource_url(addon, "meta", type_name, item_id, &[]);
-        let payload = http::get_json(&url, self.timeout_seconds, &self.access())?;
+        let payload = http::get_addon_json(&url, self.timeout_seconds, &self.access())?;
         Ok(payload
             .get("meta")
             .and_then(Value::as_object)
@@ -523,7 +532,7 @@ impl AddonClient {
         item_id: &str,
     ) -> Result<Vec<Stream>, MediaError> {
         let url = resource_url(addon, "stream", type_name, item_id, &[]);
-        let payload = http::get_json(&url, self.timeout_seconds, &self.access())?;
+        let payload = http::get_addon_json(&url, self.timeout_seconds, &self.access())?;
         let Some(Value::Array(entries)) = payload.get("streams") else {
             return Ok(Vec::new());
         };
@@ -542,7 +551,7 @@ impl AddonClient {
         extra: &[(String, String)],
     ) -> Result<Vec<Subtitle>, MediaError> {
         let url = resource_url(addon, "subtitles", type_name, item_id, extra);
-        let payload = http::get_json(&url, self.timeout_seconds, &self.access())?;
+        let payload = http::get_addon_json(&url, self.timeout_seconds, &self.access())?;
         Ok(parse_subtitles(
             payload.get("subtitles"),
             Some(&addon.id),

@@ -210,6 +210,10 @@ pub struct Request {
     /// `max_bytes` are returned and the rest is not read.
     pub truncate: bool,
     pub access: Access,
+    /// A small, repeatable GET -- an addon's catalogue, record or source
+    /// list: if no answer has begun after `HEDGE_AFTER`, it is asked again
+    /// on a new connection and the first answer is taken (`request`).
+    pub hedge: bool,
 }
 
 impl Default for Request {
@@ -223,6 +227,7 @@ impl Default for Request {
             allow_redirects: true,
             truncate: false,
             access: Access::default(),
+            hedge: false,
         }
     }
 }
@@ -253,6 +258,7 @@ impl reqwest::dns::Resolve for CheckedResolver {
             // thread until it returns, even if the HTTP future is dropped.
             let (sent, received) = tokio::sync::oneshot::channel();
             let name = host.clone();
+            let asked = std::time::Instant::now();
             cancel.spawn(
                 std::thread::Builder::new().name("media-dns".into()),
                 move || {
@@ -264,6 +270,13 @@ impl reqwest::dns::Resolve for CheckedResolver {
                 },
             )?;
             let found = received.await??;
+            let took = asked.elapsed();
+            if took >= Duration::from_millis(50) {
+                log::info(
+                    LOGGER,
+                    &format!("{host} resolved in {} ms", took.as_millis()),
+                );
+            }
             let Some(policy) = policy else {
                 return Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs);
             };
@@ -302,19 +315,61 @@ pub fn admit(
     (allowed, refused)
 }
 
+/// Idle connections kept per origin: the board asks one provider for up to
+/// four catalogues at once.
+const POOL_IDLE_PER_HOST: usize = 4;
+/// How long an idle connection is kept: past a board, a title and Discover.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a new connection is given before a second one is opened beside
+/// it. The kernel resends a lost SYN after 1 s, then 3 s, then 7 s, on the
+/// same flow; on the appliance's network an opening that lost its SYN lost
+/// the resends too (6-7 s in `SYN-SENT`) while openings on other ports went
+/// through at once. A fresh connection, on a fresh port, is what gets
+/// through: once, after this long, with the request's whole deadline.
+const FIRST_CONNECT: Duration = Duration::from_millis(1500);
+/// How long a hedged request waits for its answer to begin before it is
+/// asked again on a new connection. A connection that is open can stall the
+/// same way an opening does: on the appliance a catalogue request sent on a
+/// pooled connection went unacknowledged for 8.6 s, resent by the kernel at
+/// 0.26, 0.5, 1.1, 2.1, 4.2 and 8.5 s, while nine other connections to the
+/// same provider answered. Providers answer these in 0.05-0.5 s.
+const HEDGE_AFTER: Duration = Duration::from_millis(2000);
+
 /// One client per timeout and address policy: connect and read deadlines
-/// are the client's, as a socket timeout was the reference's. No pool is
-/// kept, as urllib kept none, and no proxy is ever used.
-fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, MediaError> {
+/// are the client's, as a socket timeout was the reference's. No proxy is
+/// ever used.
+///
+/// Connections are kept for reuse, a few per origin and briefly. The
+/// reference kept none (urllib), and every request then opened its own TCP
+/// and TLS connection: on the appliance's network one opening in a few dozen
+/// lost its SYN and waited out the kernel's retransmissions -- 1, 3, 7 s --
+/// which is how Discover's first page took 7.8 s while the provider answered
+/// in 0.35 s. A browser reuses its connection; this does too. A pooled
+/// connection is per origin and per client, and a client is per address
+/// policy, so reuse never carries a request past the policy that admitted
+/// its connection; a client whose cancel root stops is dropped with its pool.
+/// The client, and how long it took to build when this call built it.
+fn client(
+    timeout_seconds: f64,
+    access: &Access,
+    first_connect: bool,
+    pooled: bool,
+) -> Result<(reqwest::Client, Option<Duration>), MediaError> {
     type Clients = HashMap<String, (crate::cancel::Cancel, reqwest::Client)>;
     static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
     let timeout = Duration::from_secs_f64(timeout_seconds.max(0.001));
+    let connect = if first_connect {
+        timeout.min(FIRST_CONNECT)
+    } else {
+        timeout
+    };
     let policy = access.address_policy();
     let cancel = crate::cancel::Cancel::current().root();
     let key = format!(
-        "{}|{}|{:?}",
+        "{}|{}|{}|{pooled}|{:?}",
         cancel.root_id(),
         timeout.as_micros(),
+        connect.as_micros(),
         policy
             .as_ref()
             .map(|p| (p.allow_private, &p.extra_denied_hosts))
@@ -325,8 +380,9 @@ fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, Medi
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     clients.retain(|_, (cancel, _)| !cancel.stopped());
     if let Some((_, existing)) = clients.get(&key) {
-        return Ok(existing.clone());
+        return Ok((existing.clone(), None));
     }
+    let building = std::time::Instant::now();
     if clients.len() >= 64 {
         clients.clear();
     }
@@ -337,9 +393,10 @@ fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, Medi
             policy,
             cancel: cancel.clone(),
         })
-        .connect_timeout(timeout)
+        .connect_timeout(connect)
         .read_timeout(timeout)
-        .pool_max_idle_per_host(0)
+        .pool_max_idle_per_host(if pooled { POOL_IDLE_PER_HOST } else { 0 })
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build()
         .map_err(|error| {
             log::error(
@@ -349,7 +406,7 @@ fn client(timeout_seconds: f64, access: &Access) -> Result<reqwest::Client, Medi
             MediaError::internal()
         })?;
     clients.insert(key, (cancel, built.clone()));
-    Ok(built)
+    Ok((built, Some(building.elapsed())))
 }
 
 /// What went wrong, without the URL reqwest would otherwise print.
@@ -434,22 +491,117 @@ fn admit_target(url: &str, access: &Access) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// Performs one request and returns at most `max_bytes` of its body.
-///
-/// A body longer than that is an error, unless `truncate` says a span was
-/// asked for. A compressed body is decoded here, and its decoded size is
-/// held to the same ceiling. Every redirect is decided before the next
-/// request is sent: https never becomes http; a body, a non-idempotent
-/// method or a caller header never goes to another origin; the account and
-/// streaming-server roles never leave their origin; the public role never
-/// reaches an address its policy refuses.
-pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError> {
-    let cancel = crate::cancel::Cancel::current();
-    if cancel.stopped() {
-        return Err(MediaError::shutting_down());
+/// Requests under way to one origin at a time: each attempt -- the first
+/// connection, its replacement, a hedge, every redirect hop -- holds a place
+/// from sending its request until its answer has been read or dropped. The
+/// pool keeps at most as many idle connections (`POOL_IDLE_PER_HOST`); this is
+/// the bound on live ones.
+const ACTIVE_PER_ORIGIN: usize = 4;
+
+/// The places for requests to `origin`, shared by every request in the
+/// worker. A gate nobody holds or waits on is forgotten.
+fn origin_gate(origin: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    use std::sync::Arc;
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    Arc::clone(
+        gates
+            .entry(origin.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(ACTIVE_PER_ORIGIN))),
+    )
+}
+
+/// A place to send one request to `target`, within `wait`.
+async fn place_for(
+    target: &str,
+    wait: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, MediaError> {
+    let origin = origin_of(target)?;
+    match tokio::time::timeout(wait, origin_gate(&origin).acquire_owned()).await {
+        Ok(Ok(place)) => Ok(place),
+        Ok(Err(_)) => Err(MediaError::internal()),
+        Err(_) => Err(MediaError::upstream(format!(
+            "{} had {ACTIVE_PER_ORIGIN} requests under way for {:.1} s",
+            redact(target),
+            wait.as_secs_f64()
+        ))),
     }
+}
+
+/// An answer's status, headers and body, read whole up to one byte past
+/// `limit`, so an oversized body is detected rather than cut into malformed
+/// JSON. A redirect that is to be followed is answered without its body.
+type Answer = Result<(u16, HashMap<String, String>, Vec<u8>), MediaError>;
+
+async fn read_answer(
+    mut response: reqwest::Response,
+    limit: usize,
+    truncate: bool,
+    may_follow: bool,
+    current: &str,
+) -> Answer {
+    let status = response.status().as_u16();
+    let mut headers = HashMap::new();
+    for (name, value) in response.headers() {
+        headers.insert(
+            name.as_str().to_ascii_lowercase(),
+            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        );
+    }
+    if matches!(status, 301 | 302 | 303 | 307 | 308)
+        && may_follow
+        && headers.get("location").is_some_and(|l| !l.is_empty())
+    {
+        return Ok((status, headers, Vec::new()));
+    }
+    let mut raw = Vec::new();
+    while raw.len() <= limit {
+        match response.chunk().await {
+            Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(error) => return Err(unreachable(current, error)),
+        }
+    }
+    if raw.len() > limit && truncate {
+        raw.truncate(limit);
+    }
+    Ok((status, headers, raw))
+}
+
+fn out_of_time(target: &str, left: Duration) -> MediaError {
+    MediaError::upstream(format!(
+        "{} did not answer within {:.1} s",
+        redact(target),
+        left.as_secs_f64()
+    ))
+}
+
+/// The connections one attempt is made on: `first` for every hop, and
+/// `fallback` for a hop whose connection did not open within
+/// `FIRST_CONNECT`.
+struct Attempt<'a> {
+    first: &'a reqwest::Client,
+    fallback: Option<&'a reqwest::Client>,
+}
+
+/// One attempt at a request, to its end: every redirect decided and followed,
+/// the body read, its size held to the ceiling and decoded. What it returns is
+/// what `request` returns.
+///
+/// Every redirect is decided before the next request is sent: https never
+/// becomes http; a body, a non-idempotent method or a caller header never goes
+/// to another origin; the account and streaming-server roles never leave their
+/// origin; the public role never reaches an address its policy refuses.
+async fn attempt(
+    url: &str,
+    options: &Request,
+    on: Attempt<'_>,
+) -> Result<HttpResponse, MediaError> {
     let mut target = check_scheme(url)?.to_string();
-    admit_target(&target, &options.access)?;
     let mut remaining_redirects = if options.allow_redirects {
         MAX_REDIRECTS
     } else {
@@ -458,75 +610,77 @@ pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError>
     let mut method = options.method;
     let mut body = options.body.clone();
     let mut headers_out = options.headers.clone();
-    let client = client(options.timeout_seconds, &options.access)?;
-
+    let wait = Duration::from_secs_f64(options.timeout_seconds.max(0.001));
     loop {
-        let mut outgoing = client.request(
-            reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| MediaError::internal())?,
-            target.as_str(),
-        );
-        // urllib's `add_header` replaces: a caller's `Accept-Encoding:
-        // identity` (a range read of a film) is sent instead of the default,
-        // not beside it.
-        for (name, value) in [
-            ("User-Agent", USER_AGENT),
-            ("Accept-Encoding", "gzip, deflate"),
-        ] {
-            if !headers_out
-                .iter()
-                .any(|(given, _)| given.eq_ignore_ascii_case(name))
-            {
-                outgoing = outgoing.header(name, value);
-            }
-        }
-        for (name, value) in &headers_out {
-            outgoing = outgoing.header(name.as_str(), value.as_str());
-        }
-        if let Some(payload) = &body {
-            outgoing = outgoing.body(payload.clone());
-        }
-        let limit = options.max_bytes;
-        let truncate = options.truncate;
-        let current = target.clone();
-        let may_follow = remaining_redirects > 0;
-        let answered = block_on(cancel.race(async move {
-            let mut response = outgoing
-                .send()
-                .await
-                .map_err(|error| unreachable(&current, error))?;
-            let status = response.status().as_u16();
-            let mut headers = HashMap::new();
-            for (name, value) in response.headers() {
-                headers.insert(
-                    name.as_str().to_ascii_lowercase(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                );
-            }
-            // A redirect's body is skipped only when the redirect is to be
-            // followed; otherwise it is the answer, read as any other.
-            if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && may_follow
-                && headers.get("location").is_some_and(|l| !l.is_empty())
-            {
-                return Ok((status, headers, Vec::new()));
-            }
-            // One byte past the ceiling is read, so an oversized body is
-            // detected rather than cut into malformed JSON.
-            let mut raw = Vec::new();
-            while raw.len() <= limit {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
-                    Ok(None) => break,
-                    Err(error) => return Err(unreachable(&current, error)),
+        let verb =
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| MediaError::internal())?;
+        let build = |client: &reqwest::Client| {
+            let mut outgoing = client.request(verb.clone(), target.as_str());
+            // urllib's `add_header` replaces: a caller's `Accept-Encoding:
+            // identity` (a range read of a film) is sent instead of the
+            // default, not beside it.
+            for (name, value) in [
+                ("User-Agent", USER_AGENT),
+                ("Accept-Encoding", "gzip, deflate"),
+            ] {
+                if !headers_out
+                    .iter()
+                    .any(|(given, _)| given.eq_ignore_ascii_case(name))
+                {
+                    outgoing = outgoing.header(name, value);
                 }
             }
-            if raw.len() > limit && truncate {
-                raw.truncate(limit);
+            for (name, value) in &headers_out {
+                outgoing = outgoing.header(name.as_str(), value.as_str());
             }
-            Ok::<_, MediaError>((status, headers, raw))
-        }))
-        .ok_or_else(MediaError::shutting_down)??;
-        let (status, headers, raw) = answered;
+            if let Some(payload) = &body {
+                outgoing = outgoing.body(payload.clone());
+            }
+            outgoing
+        };
+        let may_follow = remaining_redirects > 0;
+        let answer = {
+            let _place = place_for(&target, wait).await?;
+            match build(on.first).send().await {
+                Ok(response) => {
+                    read_answer(
+                        response,
+                        options.max_bytes,
+                        options.truncate,
+                        may_follow,
+                        &target,
+                    )
+                    .await
+                }
+                // No connection within FIRST_CONNECT: nothing was sent, so
+                // asking again on a new connection repeats nothing.
+                Err(error) if error.is_connect() && error.is_timeout() && on.fallback.is_some() => {
+                    log::info(
+                        LOGGER,
+                        &format!(
+                            "{} did not connect within {} ms; opening another connection",
+                            redact(&target),
+                            FIRST_CONNECT.as_millis()
+                        ),
+                    );
+                    match build(on.fallback.expect("checked above")).send().await {
+                        Ok(response) => {
+                            read_answer(
+                                response,
+                                options.max_bytes,
+                                options.truncate,
+                                may_follow,
+                                &target,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(unreachable(&target, error)),
+                    }
+                }
+                Err(error) => Err(unreachable(&target, error)),
+            }
+        };
+        let (status, headers, raw) = answer?;
 
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && remaining_redirects > 0
@@ -598,6 +752,146 @@ pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError>
     }
 }
 
+/// Performs one request and returns at most `max_bytes` of its body.
+///
+/// A body longer than that is an error, unless `truncate` says a span was
+/// asked for. A compressed body is decoded here, and its decoded size is
+/// held to the same ceiling. Redirects are decided as `attempt` says.
+///
+/// A request that is not hedged is bounded as the reference bounded it: a
+/// connect deadline and a deadline on each read, so a large answer that keeps
+/// coming is read to its end. A hedged one (`Request::hedge`, an addon's
+/// JSON) has one deadline for everything it does -- its first connection,
+/// the one that replaces it, the hedge, every redirect -- and is settled by
+/// the first attempt whose whole answer `json_answer` takes.
+pub fn request(url: &str, options: &Request) -> Result<HttpResponse, MediaError> {
+    let cancel = crate::cancel::Cancel::current();
+    if cancel.stopped() {
+        return Err(MediaError::shutting_down());
+    }
+    let target = check_scheme(url)?.to_string();
+    admit_target(&target, &options.access)?;
+    let (again, _) = client(options.timeout_seconds, &options.access, false, true)?;
+    // A hedge is a connection of its own, never one from the pool: the
+    // pooled one is what may be stalled.
+    let hedged = options.hedge && options.method == "GET" && options.body.is_none();
+    let fresh = if hedged {
+        Some(client(options.timeout_seconds, &options.access, false, false)?.0)
+    } else {
+        None
+    };
+    let (client, built_in) = client(options.timeout_seconds, &options.access, true, true)?;
+    // The first request on a new client, timed: what a cold worker's first
+    // call to a provider costs, in parts (the resolver logs its own).
+    let first = built_in.map(|build| (build, std::time::Instant::now()));
+    let primary = attempt(
+        &target,
+        options,
+        Attempt {
+            first: &client,
+            fallback: Some(&again),
+        },
+    );
+
+    let answered = match &fresh {
+        None => block_on(cancel.race(primary)),
+        Some(fresh) => {
+            let left = Duration::from_secs_f64(options.timeout_seconds.max(0.001));
+            let duplicate = attempt(
+                &target,
+                options,
+                Attempt {
+                    first: fresh,
+                    fallback: None,
+                },
+            );
+            block_on(cancel.race(async {
+                tokio::time::timeout(left, hedge(&target, primary, duplicate))
+                    .await
+                    .unwrap_or_else(|_| Err(out_of_time(&target, left)))
+            }))
+        }
+    }
+    .ok_or_else(MediaError::shutting_down)??;
+
+    if let Some((build, at)) = first {
+        log::info(
+            LOGGER,
+            &format!(
+                "first request on a new client for {} to {}: client built in {} ms, answered in {} ms",
+                options.access.describe(),
+                redact(&answered.url),
+                build.as_millis(),
+                at.elapsed().as_millis()
+            ),
+        );
+    }
+    Ok(answered)
+}
+
+/// The race of a hedged request: `primary` alone until it has answered or
+/// `HEDGE_AFTER` has passed, then `duplicate` beside it. The first attempt
+/// whose whole answer `json_answer` takes settles it, and the other is
+/// dropped with its connection. When neither does, the original's answer is
+/// the one returned, as it would have been without a hedge.
+async fn hedge(
+    target: &str,
+    primary: impl Future<Output = Result<HttpResponse, MediaError>>,
+    duplicate: impl Future<Output = Result<HttpResponse, MediaError>>,
+) -> Result<HttpResponse, MediaError> {
+    let settles = |answer: &Result<HttpResponse, MediaError>| {
+        answer
+            .as_ref()
+            .is_ok_and(|response| json_answer(target, response).is_ok())
+    };
+    tokio::pin!(primary);
+    let early = tokio::select! {
+        answered = &mut primary => {
+            if settles(&answered) {
+                return answered;
+            }
+            Some(answered)
+        }
+        () = tokio::time::sleep(HEDGE_AFTER) => None,
+    };
+    log::info(
+        LOGGER,
+        &format!(
+            "{} had not {} within {} ms; asked again on a new connection",
+            redact(target),
+            if early.is_some() {
+                "answered acceptably"
+            } else {
+                "begun to answer"
+            },
+            HEDGE_AFTER.as_millis()
+        ),
+    );
+    tokio::pin!(duplicate);
+    let (mut first_answer, mut second_answer) = (early, None);
+    loop {
+        tokio::select! {
+            answered = &mut primary, if first_answer.is_none() => {
+                if settles(&answered) {
+                    return answered;
+                }
+                first_answer = Some(answered);
+            }
+            answered = &mut duplicate, if second_answer.is_none() => {
+                if settles(&answered) {
+                    return answered;
+                }
+                second_answer = Some(answered);
+            }
+        }
+        if second_answer.is_some()
+            && let Some(first) = first_answer.take()
+        {
+            return first;
+        }
+    }
+}
+
 /// A `gzip` or `deflate` body decoded, to at most `limit` bytes. A body that
 /// does not decode is used as it came, as the reference used it.
 fn decode(
@@ -647,11 +941,41 @@ pub fn get_json(url: &str, timeout_seconds: f64, access: &Access) -> Result<Valu
         &Request {
             timeout_seconds,
             access: access.clone(),
+            hedge: false,
             ..Request::default()
         },
     )?;
-    if response.status >= 400 {
-        return Err(failed_status(url, &response));
+    json_answer(url, &response)
+}
+
+/// An addon's JSON -- manifest, catalogue, record, source or subtitle list:
+/// small, repeatable GETs, the only requests that are hedged (`Request::hedge`).
+/// The streaming server's hash, settings and statistics are read with
+/// `get_json` and never sent twice.
+pub fn get_addon_json(
+    url: &str,
+    timeout_seconds: f64,
+    access: &Access,
+) -> Result<Value, MediaError> {
+    let response = request(
+        url,
+        &Request {
+            timeout_seconds,
+            access: access.clone(),
+            hedge: true,
+            ..Request::default()
+        },
+    )?;
+    json_answer(url, &response)
+}
+
+/// The JSON contract's success: a 2xx answer whose body is JSON. A redirect
+/// that ended the request -- not followed (no `Location`, too many) -- is not
+/// one, nor is any other status, whatever its body parses as. The one rule a
+/// hedged request is settled by and every JSON answer is returned by.
+fn json_answer(url: &str, response: &HttpResponse) -> Result<Value, MediaError> {
+    if !(200..300).contains(&response.status) {
+        return Err(failed_status(url, response));
     }
     response.json()
 }
@@ -673,10 +997,7 @@ pub fn post_json(
             ..Request::default()
         },
     )?;
-    if response.status >= 400 {
-        return Err(failed_status(url, &response));
-    }
-    response.json()
+    json_answer(url, &response)
 }
 
 #[cfg(test)]

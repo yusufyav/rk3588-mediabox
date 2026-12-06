@@ -8,7 +8,8 @@
 use mediabox_media_worker::error::MediaError;
 use mediabox_media_worker::stremio::StremioConfig;
 use mediabox_media_worker::stremio::adapter::{
-    Account, AddonSource, HeadlessStremio, SUBTITLE_ADDON_SUSPEND_SECONDS, video_id_for,
+    Account, AddonSource, CATALOG_CACHE_SECONDS, HeadlessStremio, STREAM_QUERIES_MAX,
+    STREAM_QUERY_BUDGET, SUBTITLE_ADDON_SUSPEND_SECONDS, video_id_for,
 };
 use mediabox_media_worker::stremio::addons::{
     addons_supporting, base_url_of, encode_extra, parse_manifest, parse_stream, parse_subtitles,
@@ -816,6 +817,257 @@ fn test_an_addon_that_failed_is_asked_again_next_time() {
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
 }
 
+// ------------------------------------------------ StreamQuery (WP-02)
+
+/// "a" waits behind `gate`; "b" and "c" answer at once (Mulholland Falls:
+/// the addons that answer, and one that is late).
+fn three_stream_adapter(gate: Arc<Gate>) -> (HeadlessStremio, Arc<FakeAddons>) {
+    let (mut adapter, fake) = adapter_with(
+        &[
+            simple("a", "stream", "movie"),
+            simple("b", "stream", "movie"),
+            simple("c", "stream", "movie"),
+        ],
+        FakeAddons {
+            streams: ["a", "b", "c"]
+                .iter()
+                .map(|id| {
+                    (
+                        key(id, "movie", "tt1"),
+                        vec![stream(
+                            json!({"url": format!("https://cdn/{id}.mkv")}),
+                            None,
+                        )],
+                    )
+                })
+                .collect(),
+            stream_gate: Some(("a".into(), gate)),
+            ..FakeAddons::default()
+        },
+    );
+    with_stream_deadline(&mut adapter, 0.02);
+    (adapter, fake)
+}
+
+#[test]
+fn test_a_query_never_asks_an_addon_that_answered_again_and_never_shrinks() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    for _ in 0..10 {
+        let listing = adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap();
+        assert_eq!(
+            stream_urls(&listing.streams),
+            ["https://cdn/b.mkv", "https://cdn/c.mkv"]
+        );
+        assert_eq!(listing.loading, ["a"]);
+        assert!(!listing.complete);
+    }
+    assert_eq!(fake.called("stream", "b", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "c", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+    gate.set();
+}
+
+#[test]
+fn test_late_sources_arrive_after_five_quick_partial_answers() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    for _ in 0..6 {
+        adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap();
+    }
+    gate.set();
+    std::thread::sleep(Duration::from_millis(50));
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert_eq!(
+        stream_urls(&listing.streams),
+        [
+            "https://cdn/a.mkv",
+            "https://cdn/b.mkv",
+            "https://cdn/c.mkv"
+        ]
+    );
+    assert!(listing.complete && listing.loading.is_empty());
+    let states: Vec<&str> = listing
+        .addons
+        .iter()
+        .map(|a| a["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["ok", "ok", "ok"]);
+    // Complete: asked again, nobody is asked.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    for id in ["a", "b", "c"] {
+        assert_eq!(fake.called("stream", id, "movie", "tt1"), 1, "{id}");
+    }
+}
+
+#[test]
+fn test_a_later_ask_answers_as_soon_as_the_late_addon_does() {
+    let gate = Arc::new(Gate::default());
+    let (mut adapter, _) = three_stream_adapter(gate.clone());
+    adapter.timings.stream_deadline = 5.0;
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    let opener = gate.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        opener.set();
+    });
+    let began = Instant::now();
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(listing.complete);
+}
+
+#[test]
+fn test_a_new_query_asks_afresh_but_shares_a_request_in_flight() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, fake) = three_stream_adapter(gate.clone());
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    // The title opened again while "a" is still being asked.
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q2"))
+        .unwrap();
+    assert_eq!(listing.loading, ["a"]);
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+    assert_eq!(fake.called("stream", "b", "movie", "tt1"), 2);
+    gate.set();
+    std::thread::sleep(Duration::from_millis(50));
+    for query in ["q1", "q2"] {
+        assert!(
+            adapter
+                .stream_query("movie", "tt1", None, Some(query))
+                .unwrap()
+                .complete
+        );
+    }
+    // Opened a third time, after it all came in: asked again.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q3"))
+        .unwrap();
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
+}
+
+#[test]
+fn test_a_query_for_one_title_does_not_answer_for_another() {
+    let gate = Arc::new(Gate::default());
+    let (adapter, _) = three_stream_adapter(gate.clone());
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    let other = adapter
+        .stream_query("movie", "tt2", None, Some("q1"))
+        .unwrap();
+    assert!(other.streams.is_empty());
+    let episode = adapter
+        .stream_query("movie", "tt1", Some("tt1:1:2"), Some("q1"))
+        .unwrap();
+    assert!(episode.streams.is_empty());
+    gate.set();
+}
+
+#[test]
+fn test_an_addon_still_loading_past_the_budget_times_out() {
+    let gate = Arc::new(Gate::default());
+    let now: Shared = Arc::new(Mutex::new(1000.0));
+    let clock = Arc::clone(&now);
+    let (fake_adapter, fake) = three_stream_adapter(gate.clone());
+    let mut adapter = HeadlessStremio::with_clock(
+        &StremioConfig::default(),
+        Arc::new(move || *clock.lock().unwrap()),
+    );
+    adapter.api = Arc::new(Offline);
+    adapter.addons_client = fake.clone();
+    adapter.set_addons(fake_adapter.addons(false).unwrap().to_vec());
+    with_stream_deadline(&mut adapter, 0.02);
+    assert!(
+        !adapter
+            .stream_query("movie", "tt1", None, Some("q1"))
+            .unwrap()
+            .complete
+    );
+    *now.lock().unwrap() += STREAM_QUERY_BUDGET;
+    let began = Instant::now();
+    let listing = adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(listing.complete && listing.loading.is_empty());
+    assert_eq!(listing.addons[0]["state"], "timeout");
+    assert_eq!(listing.streams.len(), 2);
+    gate.set();
+}
+
+#[test]
+fn test_a_changed_addon_configuration_is_asked_within_the_same_query() {
+    let (adapter, fake) = adapter_with(
+        &[simple("a", "stream", "movie")],
+        FakeAddons {
+            streams: [(
+                key("a", "movie", "tt1"),
+                vec![stream(json!({"url": "https://cdn/a.mkv"}), None)],
+            )]
+            .into(),
+            ..FakeAddons::default()
+        },
+    );
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    // The same addon, installed for another account: its own transport URL.
+    adapter.set_addons(vec![parse_manifest(
+        "https://addon0/other-account/manifest.json",
+        &simple("a", "stream", "movie"),
+    )]);
+    adapter
+        .stream_query("movie", "tt1", None, Some("q1"))
+        .unwrap();
+    assert_eq!(fake.called("stream", "a", "movie", "tt1"), 2);
+}
+
+#[test]
+fn test_discoveries_are_bounded_and_the_oldest_goes_first() {
+    let (adapter, fake) = adapter_with(&[simple("a", "stream", "movie")], FakeAddons::default());
+    for query in 0..=STREAM_QUERIES_MAX {
+        adapter
+            .stream_query("movie", "tt1", None, Some(&format!("q{query}")))
+            .unwrap();
+    }
+    assert_eq!(
+        fake.called("stream", "a", "movie", "tt1"),
+        STREAM_QUERIES_MAX + 1
+    );
+    // q0 was the least recently asked and is gone: asking it is a new
+    // discovery. The newest is still held.
+    adapter
+        .stream_query("movie", "tt1", None, Some("q0"))
+        .unwrap();
+    adapter
+        .stream_query(
+            "movie",
+            "tt1",
+            None,
+            Some(&format!("q{STREAM_QUERIES_MAX}")),
+        )
+        .unwrap();
+    assert_eq!(
+        fake.called("stream", "a", "movie", "tt1"),
+        STREAM_QUERIES_MAX + 2
+    );
+}
+
 #[test]
 fn test_an_episode_is_asked_for_by_its_video_id() {
     let (adapter, fake) = adapter_with(&[simple("a", "stream", "series")], FakeAddons::default());
@@ -1151,7 +1403,7 @@ fn test_a_catalogue_that_refuses_quickly_is_asked_again() {
         },
     );
     adapter.home(&movie_types()).unwrap();
-    assert!(!adapter.home_penalised("a"));
+    assert!(!adapter.home_penalised("a", "top"));
 }
 
 #[test]
@@ -1169,9 +1421,77 @@ fn test_a_hanging_catalogue_is_penalised_only_on_the_home_surface() {
     adapter.timings.home_deadline = 0.05;
     let rows = adapter.home(&movie_types()).unwrap();
     assert!(rows.is_empty());
-    assert!(adapter.home_penalised("a"));
+    assert!(adapter.home_penalised("a", "top"));
     assert!(adapter.streams("movie", "tt1", None).unwrap().is_empty());
     assert_eq!(fake.called("stream", "a", "movie", "tt1"), 1);
+}
+
+fn two_catalogues() -> Map<String, Value> {
+    manifest(
+        "a",
+        "A",
+        json!(["catalog"]),
+        json!(["movie"]),
+        json!([
+            {"type": "movie", "id": "slow", "name": "Slow"},
+            {"type": "movie", "id": "fast", "name": "Fast"},
+            {"type": "movie", "id": "genre", "name": "By genre",
+             "extra": [{"name": "genre", "isRequired": true, "options": ["Drama"]}]},
+        ]),
+    )
+}
+
+#[test]
+fn test_one_hanging_catalogue_does_not_leave_out_the_addons_others() {
+    let (mut adapter, fake) = adapter_with(
+        &[two_catalogues()],
+        FakeAddons {
+            catalog_hook: Some(Box::new(|_, _, id| {
+                if id == "slow" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Ok(vec![preview(id, id)])
+            })),
+            ..FakeAddons::default()
+        },
+    );
+    adapter.timings.home_deadline = 0.1;
+    let ids = |rows: Vec<mediabox_media_worker::stremio::adapter::CatalogRow>| {
+        rows.into_iter().map(|r| r.catalog_id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(adapter.home(&movie_types()).unwrap()), ["fast"]);
+    assert!(adapter.home_penalised("a", "slow"));
+    assert!(!adapter.home_penalised("a", "fast"));
+    assert_eq!(ids(adapter.home(&movie_types()).unwrap()), ["fast"]);
+    assert_eq!(fake.called("catalog", "a", "movie", "slow"), 1);
+    assert_eq!(fake.called("catalog", "a", "movie", "fast"), 2);
+}
+
+#[test]
+fn test_the_board_plan_keeps_order_and_leaves_no_catalogue_out() {
+    let (mut adapter, _) = adapter_with(
+        &[two_catalogues(), simple("b", "stream", "movie")],
+        FakeAddons {
+            catalog_hook: Some(Box::new(|_, _, id| {
+                if id == "slow" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Ok(Vec::new())
+            })),
+            ..FakeAddons::default()
+        },
+    );
+    adapter.timings.home_deadline = 0.05;
+    adapter.home(&movie_types()).unwrap();
+    assert!(adapter.home_penalised("a", "slow"));
+    let plan = adapter.home_catalogs(&movie_types()).unwrap();
+    let ids: Vec<&str> = plan
+        .iter()
+        .map(|c| c["catalogId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["slow", "fast"]);
+    assert_eq!(plan[0]["addonId"], "a");
+    assert_eq!(plan[0]["name"], "Slow");
 }
 
 #[test]
@@ -1272,4 +1592,67 @@ fn subtitle_addons() -> Vec<Addon> {
         .enumerate()
         .map(|(i, m)| parse_manifest(&format!("https://addon{i}/manifest.json"), m))
         .collect()
+}
+
+// ------------------------------------------------------- catalogue page cache
+
+/// Discover opened after the board asks the page the board already has. On
+/// the appliance it was asked from the network again and waited 8-9 s on a
+/// stalled connection, with an empty screen.
+#[test]
+fn test_a_catalogue_page_the_board_fetched_is_discover_s_first_page() {
+    let now: Shared = Arc::new(Mutex::new(1000.0));
+    let clock = Arc::clone(&now);
+    let mut adapter = HeadlessStremio::with_clock(
+        &StremioConfig::default(),
+        Arc::new(move || *clock.lock().unwrap()),
+    );
+    adapter.api = Arc::new(Offline);
+    let page: Vec<MetaPreview> = (0..50)
+        .map(|i| preview(&format!("tt{i}"), &format!("Film {i}")))
+        .collect();
+    let fake = Arc::new(FakeAddons {
+        catalogs: [(key("a", "movie", "top"), page)].into(),
+        ..FakeAddons::default()
+    });
+    adapter.addons_client = fake.clone();
+    let install = |adapter: &mut HeadlessStremio, transport: &str| {
+        adapter.set_addons(vec![parse_manifest(transport, &catalog_and_stream())]);
+    };
+    install(&mut adapter, "https://addon/config-1/manifest.json");
+
+    // The board: twenty titles of the first page.
+    let row = adapter
+        .catalog("movie", "top", Some("a"), &[], Some(20))
+        .unwrap();
+    assert_eq!(row.len(), 20);
+    // Discover: the whole page, without asking the addon again.
+    let first = adapter
+        .catalog("movie", "top", Some("a"), &[], None)
+        .unwrap();
+    assert_eq!(first.len(), 50);
+    assert_eq!(fake.called("catalog", "a", "movie", "top"), 1);
+
+    // A genre is another page.
+    let genre = [("genre".to_string(), "Comedy".to_string())];
+    adapter
+        .catalog("movie", "top", Some("a"), &genre, None)
+        .unwrap();
+    assert_eq!(fake.called("catalog", "a", "movie", "top"), 2);
+
+    // Past its freshness the page is asked again.
+    *now.lock().unwrap() += CATALOG_CACHE_SECONDS + 1.0;
+    // (The addon list itself is re-read on the same clock.)
+    install(&mut adapter, "https://addon/config-1/manifest.json");
+    adapter
+        .catalog("movie", "top", Some("a"), &[], None)
+        .unwrap();
+    assert_eq!(fake.called("catalog", "a", "movie", "top"), 3);
+
+    // Another configuration of the addon is another account's page.
+    install(&mut adapter, "https://addon/config-2/manifest.json");
+    adapter
+        .catalog("movie", "top", Some("a"), &[], None)
+        .unwrap();
+    assert_eq!(fake.called("catalog", "a", "movie", "top"), 4);
 }

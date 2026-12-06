@@ -735,3 +735,227 @@ fn a_range_read_keeps_its_range_across_a_redirect_to_another_origin() {
         "{seen:?}"
     );
 }
+
+// ------------------------------------------------- connection reuse (catalogue)
+
+/// Discover's first page took 7.8 s on the appliance while the provider
+/// answered in 0.35 s: every request opened its own connection, and an
+/// opening whose SYN was lost waited out the kernel's retransmissions. A
+/// provider asked again soon is asked over the connection already open.
+#[test]
+fn a_provider_asked_again_is_asked_over_the_open_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let opened = Arc::new(Mutex::new(0usize));
+    let counted = Arc::clone(&opened);
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let Ok(stream) = connection else { continue };
+            *counted.lock().unwrap() += 1;
+            std::thread::spawn(move || {
+                // HTTP/1.1 keep-alive: answer every request on this
+                // connection until the client closes it.
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if header.trim_end().is_empty() {
+                            break;
+                        }
+                    }
+                    let body = br#"{"metas": []}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if writer.write_all(head.as_bytes()).is_err() || writer.write_all(body).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let access = Access::Public(stand_in(std::slice::from_ref(&origin)));
+    for page in ["top", "top?skip=50", "imdbRating"] {
+        let answer = http::request(
+            &format!("{origin}/catalog/movie/{page}.json"),
+            &Request {
+                access: access.clone(),
+                ..Request::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(answer.status, 200);
+    }
+    assert_eq!(
+        *opened.lock().unwrap(),
+        1,
+        "three requests to one provider open one connection"
+    );
+}
+
+/// A connection that does not open is replaced rather than waited out. On
+/// the appliance's network an opening that lost its SYN lost the kernel's
+/// resends on the same flow too (6-7 s in `SYN-SENT`) while openings on
+/// other ports went through at once. Here the first connection to the
+/// provider never completes its handshake, as such a flow never does; every
+/// later one is put through to the provider.
+#[test]
+fn a_connection_that_does_not_open_is_replaced_rather_than_waited_out() {
+    trust_test_ca();
+    let provider = trusted(ok_json());
+    let upstream = format!("127.0.0.1:{}", provider.port);
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://127.0.0.1:{}", front.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for (index, connection) in front.incoming().enumerate() {
+            let Ok(client) = connection else { continue };
+            if index == 0 {
+                // The flow that never opens: nothing is ever answered on it.
+                held.push(client);
+                continue;
+            }
+            let server = std::net::TcpStream::connect(&upstream).unwrap();
+            let (mut client_in, mut server_out) =
+                (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_in, &mut server_out);
+            });
+            let (mut server_in, mut client_out) = (server, client);
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut server_in, &mut client_out);
+            });
+        }
+    });
+    let began = std::time::Instant::now();
+    let answer = http::get_json(
+        &format!("{origin}/x"),
+        10.0,
+        &Access::Account {
+            origin: origin.clone(),
+        },
+    )
+    .unwrap();
+    let took = began.elapsed();
+    assert_eq!(answer["result"]["ok"], true);
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "answered in {took:?}: the connection that did not open was waited out"
+    );
+}
+
+/// An addon request on a connection that is open but has stopped carrying
+/// anything -- on the appliance, a pooled connection whose request went
+/// unacknowledged for 8.6 s while the provider's other connections answered
+/// -- is asked again on a new connection, and the first answer is taken.
+#[test]
+fn an_addon_request_whose_connection_stalls_is_asked_again_on_a_new_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let opened = Arc::new(Mutex::new(0usize));
+    let counted = Arc::clone(&opened);
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for connection in listener.incoming() {
+            let Ok(stream) = connection else { continue };
+            let index = {
+                let mut opened = counted.lock().unwrap();
+                *opened += 1;
+                *opened
+            };
+            if index == 1 {
+                // The stalled connection: the request is taken, nothing
+                // ever comes back. Whether the loser is let go is watched.
+                let closed = closed_tx.clone();
+                held.push(std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buffer = [0u8; 4096];
+                    while matches!(std::io::Read::read(&mut stream, &mut buffer), Ok(n) if n > 0) {}
+                    let _ = closed.send(std::time::Instant::now());
+                }));
+                continue;
+            }
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let body = br#"{"metas": [{"id": "tt0117107"}]}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body);
+            });
+        }
+    });
+    let began = std::time::Instant::now();
+    let answer = http::get_addon_json(
+        &format!("{origin}/catalog/movie/top.json"),
+        10.0,
+        &Access::Public(stand_in(std::slice::from_ref(&origin))),
+    )
+    .unwrap();
+    let took = began.elapsed();
+    assert_eq!(answer["metas"][0]["id"], "tt0117107");
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "answered in {took:?}: the stalled connection was waited out"
+    );
+    assert_eq!(*opened.lock().unwrap(), 2, "one more connection, not more");
+    // The attempt that lost is dropped: its connection is closed, not left
+    // open for the read timeout.
+    let closed = closed_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the stalled connection was closed once the hedge answered");
+    assert!(closed.duration_since(began) < std::time::Duration::from_secs(5));
+}
+
+/// A provider that answers at once, gzip-compressed, is asked once: the
+/// hedge judges the body as the request does, decompressed within its limit.
+#[test]
+fn a_compressed_answer_that_comes_at_once_is_not_asked_again() {
+    use flate2::write::GzEncoder;
+    let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(br#"{"metas": [{"id": "tt1", "name": "x"}]}"#)
+        .unwrap();
+    let gz = Arc::new(encoder.finish().unwrap());
+    let server = MockServer::start(Arc::new(move |_, s| {
+        respond(
+            s,
+            200,
+            &[
+                ("Content-Type", "application/json".into()),
+                ("Content-Encoding", "gzip".into()),
+                ("Content-Length", gz.len().to_string()),
+            ],
+            &gz,
+        )
+    }));
+    let access = Access::Public(stand_in(std::slice::from_ref(&server.origin())));
+    let answer =
+        http::get_addon_json(&server.url("/catalog/movie/top.json"), 5.0, &access).unwrap();
+    assert_eq!(answer["metas"][0]["id"], "tt1");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(server.seen().len(), 1, "asked once");
+}

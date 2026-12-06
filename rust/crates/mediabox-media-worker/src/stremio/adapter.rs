@@ -38,9 +38,15 @@ pub const CONTINUE_WATCHING_SIZE: usize = 100;
 pub const STREAM_FIRST_REPLY: f64 = 2.0;
 /// The longest a reply waits for an addon a previous reply went out without.
 pub const STREAM_DEADLINE: f64 = 6.0;
-/// How long a late answer is kept for the next request for the same title.
+/// How long a title's source discovery is kept after its last ask: what its
+/// addons answered, late or in time, is part of it until then.
 pub const LATE_ANSWER_SECONDS: f64 = 120.0;
-/// How long an addon whose catalogue just hung is left off the home screen.
+/// How long after a discovery began an addon still loading is reported as
+/// timed out, so a discovery is complete in bounded time.
+pub const STREAM_QUERY_BUDGET: f64 = 20.0;
+/// Discoveries kept at once; the least recently asked goes first.
+pub const STREAM_QUERIES_MAX: usize = 32;
+/// How long a catalogue that just hung is left off the home screen.
 pub const ADDON_PENALTY_SECONDS: f64 = 300.0;
 /// How long the addon collection is reused before it is fetched again.
 pub const ADDON_CACHE_SECONDS: f64 = 300.0;
@@ -56,6 +62,15 @@ pub const HOME_DEADLINE: f64 = 6.0;
 pub const SEARCH_RESULTS_PER_CATALOG: usize = 20;
 pub const META_CACHE_SECONDS: f64 = 600.0;
 pub const META_CACHE_SIZE: usize = 64;
+/// How long a catalogue page an addon answered is reused. The board asks a
+/// catalogue's first page and keeps 20 titles of it; Discover opened after
+/// the board asks the same page in full. Asked again from the network, it
+/// waited out a stalled connection for 8-9 s while the page was already
+/// here. Freshness: a catalogue older than this is asked again; the board
+/// is re-read every time it opens, so a change shows within this long.
+pub const CATALOG_CACHE_SECONDS: f64 = 300.0;
+/// Pages kept at most; the oldest goes first.
+pub const CATALOG_CACHE_SIZE: usize = 64;
 pub const SEARCH_FAN_OUT: usize = 8;
 pub const SEARCH_DEADLINE: f64 = 8.0;
 
@@ -77,6 +92,11 @@ impl Default for Timings {
             search_deadline: SEARCH_DEADLINE,
         }
     }
+}
+
+/// The home surface's record of one catalogue that hung.
+fn penalty_key(addon_id: &str, catalog_id: &str) -> String {
+    format!("{addon_id}\n{catalog_id}")
 }
 
 /// A series episode id is `{seriesId}:{season}:{episode}`.
@@ -122,6 +142,16 @@ fn in_continue_watching(record: &Map<String, Value>, removed: bool, temp: bool) 
 }
 
 /// One library record in the catalogue preview shape, or nothing.
+/// What an operation begun for one account returns once the account has
+/// changed under it: its result belongs to no one now.
+pub fn account_changed() -> MediaError {
+    MediaError::new(
+        "ACCOUNT_CHANGED",
+        "the account changed while this was being fetched",
+        409,
+    )
+}
+
 pub fn library_preview(record: &Map<String, Value>) -> Option<Value> {
     let item_id = match record.get("_id") {
         Some(value) if py::truthy(value) => value,
@@ -388,7 +418,39 @@ impl CatalogRow {
     }
 }
 
+/// (addon transport URL, type, item): one request in flight.
 type AskKey = (String, String, String);
+/// (query, type, item): one title's source discovery.
+type QueryKey = (String, String, String);
+
+/// One title's source discovery: the request each addon has in it, by
+/// transport URL.
+#[derive(Debug)]
+struct StreamQuery {
+    /// Unique per discovery opened (`State::next_query_id`).
+    id: u64,
+    asks: HashMap<String, Arc<StreamAsk>>,
+    started: f64,
+    touched: f64,
+    /// A reply has gone out for it.
+    replied: bool,
+}
+
+/// What one ask of a discovery answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamListing {
+    /// Every addon's answer so far, in addon order.
+    pub streams: Vec<Stream>,
+    /// The ids of the addons still loading.
+    pub loading: Vec<String>,
+    /// `{id, name, state, count}` per addon; `state` is `loading`, `ok`,
+    /// `error` or `timeout`.
+    pub addons: Vec<Value>,
+    /// No addon is loading: asking again changes nothing.
+    pub complete: bool,
+    /// Seconds since the discovery began.
+    pub elapsed: f64,
+}
 
 #[derive(Debug, Default)]
 struct AskState {
@@ -422,14 +484,48 @@ struct State {
     avatar: Option<(Option<String>, f64, String)>,
     addons: Arc<Vec<Addon>>,
     addons_fetched_at: Option<f64>,
-    /// Catalogues that just hung on the home screen, and when.
+    /// Catalogues (addon, catalogue) that just hung on the home screen, and
+    /// when.
     home_failures: HashMap<String, f64>,
+    /// Requests in flight, shared by every discovery that wants them.
     stream_asks: HashMap<AskKey, Arc<StreamAsk>>,
+    stream_queries: HashMap<QueryKey, StreamQuery>,
     meta_cache: HashMap<(String, String), (f64, Meta)>,
+    /// Catalogue pages by addon transport URL (which carries the account's
+    /// addon configuration), type, catalogue and extras: one account's or
+    /// configuration's page is never another's.
+    catalog_cache: HashMap<CatalogKey, (f64, Arc<Vec<MetaPreview>>)>,
+    /// A catalogue page being fetched, shared by everyone who asks for it
+    /// meanwhile: one request, one answer.
+    catalog_inflight: HashMap<CatalogKey, Arc<CatalogFetch>>,
+    /// Which account (sign-in) the cached and in-flight work belongs to.
+    /// Bumped on every sign-in and sign-out: work begun under an older one
+    /// may finish, but neither publishes nor caches anything.
+    account_generation: u64,
+    /// Sign-ins and sign-outs under way. While one is, the addon list is
+    /// neither read from nor written to the cache: what a read gets is the
+    /// account as it is at that moment, and nothing of it outlives the
+    /// change (`end_account_change`).
+    account_changing: u32,
+    /// The id the next source discovery is given: a discovery that was
+    /// evicted and opened again is a new one, and the old one's callers
+    /// never write into it.
+    next_query_id: u64,
     /// Subtitle addons left out: id -> (until, why).
     subtitle_suspended: HashMap<String, (f64, String)>,
     /// What each subtitle addon did on the last search, in order.
     subtitle_sources: Vec<Value>,
+}
+
+/// (addon transport URL, the page's request URL): what the addon is
+/// actually asked, extras normalised as the request encodes them.
+type CatalogKey = (String, String);
+
+/// One catalogue page being fetched.
+#[derive(Default)]
+struct CatalogFetch {
+    answer: Mutex<Option<Result<Arc<Vec<MetaPreview>>, MediaError>>>,
+    ready: Condvar,
 }
 
 struct Shared {
@@ -439,6 +535,34 @@ struct Shared {
 }
 
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// The request for one addon's streams: one still in flight for the same
+/// addon (by its transport URL, which carries the account's own
+/// configuration) and item, or a new one, recorded under the caller's lock.
+/// True when it is new and has yet to be started (`start_ask`).
+fn claim_ask(
+    state: &mut State,
+    addon: &Addon,
+    type_name: &str,
+    target: &str,
+) -> (Arc<StreamAsk>, bool) {
+    let key = (
+        addon.transport_url.clone(),
+        type_name.to_string(),
+        target.to_string(),
+    );
+    if let Some(held) = state.stream_asks.get(&key)
+        && !held.state().done
+    {
+        return (Arc::clone(held), false);
+    }
+    let ask = Arc::new(StreamAsk {
+        key: key.clone(),
+        state: Mutex::default(),
+    });
+    state.stream_asks.insert(key, Arc::clone(&ask));
+    (ask, true)
+}
 
 fn monotonic() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -564,11 +688,24 @@ impl HeadlessStremio {
 
     // ------------------------------------------------------------- session
 
+    /// The account's status, read whole under one account: if the account
+    /// changes while it is read, it is read again for the new one, and what
+    /// was read of the one before is not answered.
     pub fn session_status(&self) -> Result<SessionStatus, MediaError> {
+        for _ in 0..3 {
+            match self.session_status_for(self.account_generation()) {
+                Err(error) if error.code == "ACCOUNT_CHANGED" => continue,
+                answer => return answer,
+            }
+        }
+        Err(account_changed())
+    }
+
+    fn session_status_for(&self, generation: u64) -> Result<SessionStatus, MediaError> {
         let stored = self.api.session();
         let mut notes = Vec::new();
         let mut api_reachable = true;
-        let addons = match self.addons(false) {
+        let addons = match self.addons_for(generation, false) {
             Ok(addons) => addons.len(),
             Err(error) if is_upstream(&error) => {
                 api_reachable = false;
@@ -577,6 +714,7 @@ impl HeadlessStremio {
             }
             Err(error) => return Err(error),
         };
+        let avatar = self.account_avatar(stored.auth_key.as_deref())?;
         let version = self.server.version()?;
         if version.is_none() {
             notes.push(
@@ -594,11 +732,16 @@ impl HeadlessStremio {
                     .into(),
             );
         }
+        self.same_account(generation)?;
+        // The session it was read under is still the one signed in.
+        if self.api.session().auth_key != stored.auth_key {
+            return Err(account_changed());
+        }
         Ok(SessionStatus {
             authenticated: signed_in,
             user_id: stored.user_id.clone(),
             email: stored.email.clone(),
-            avatar: self.account_avatar(stored.auth_key.as_deref())?,
+            avatar,
             addon_count: addons,
             streaming_server_reachable: version.is_some(),
             streaming_server_version: version,
@@ -645,35 +788,134 @@ impl HeadlessStremio {
         email: Option<&Value>,
         password: Option<&Value>,
     ) -> Result<SessionStatus, MediaError> {
-        self.api.login(email, password)?;
-        self.invalidate_addons();
+        self.begin_account_change();
+        let changed = self.api.login(email, password);
+        self.end_account_change();
+        changed?;
         self.session_status()
     }
 
     pub fn logout(&self) -> Result<SessionStatus, MediaError> {
+        self.begin_account_change();
         self.api.logout();
-        self.invalidate_addons();
+        self.end_account_change();
         self.session_status()
     }
 
     // -------------------------------------------------------------- addons
 
-    pub fn invalidate_addons(&self) {
-        let mut state = self.lock();
-        state.addons = Arc::default();
-        state.addons_fetched_at = None;
+    /// The account changed (sign-in, sign-out): nothing the previous one
+    /// fetched or asked is kept, and nothing still under way for it is
+    /// published or cached when it finishes.
+    /// A sign-in or sign-out begins: nothing kept for the account before is
+    /// left to a read that begins while it is under way, and nothing read
+    /// meanwhile is kept.
+    fn begin_account_change(&self) {
+        self.invalidate_addons();
+        self.lock().account_changing += 1;
     }
 
+    /// The change is over: what was read during it, or begun before it,
+    /// is neither kept nor answered.
+    fn end_account_change(&self) {
+        {
+            let mut state = self.lock();
+            state.account_changing = state.account_changing.saturating_sub(1);
+        }
+        self.invalidate_addons();
+    }
+
+    pub fn invalidate_addons(&self) {
+        let mut state = self.lock();
+        state.account_generation += 1;
+        state.addons = Arc::default();
+        state.addons_fetched_at = None;
+        state.catalog_cache.clear();
+        state.catalog_inflight.clear();
+        state.stream_queries.clear();
+        state.stream_asks.clear();
+        state.meta_cache.clear();
+        state.home_failures.clear();
+        state.subtitle_suspended.clear();
+        state.subtitle_sources.clear();
+    }
+
+    /// Which account the worker is on: moves on every sign-in and sign-out.
+    /// An operation takes it when it begins and publishes nothing once it
+    /// has moved.
+    pub fn account_generation(&self) -> u64 {
+        self.lock().account_generation
+    }
+
+    /// What a read for the account is checked against when it is answered:
+    /// the generation, and the session it was begun under. A sign-out clears
+    /// the session before the change is over; a read that began before that
+    /// and ends after it is the previous account's even within one generation.
+    pub fn account_mark(&self) -> (u64, Option<String>) {
+        (self.account_generation(), self.api.session().auth_key)
+    }
+
+    /// Whether a sign-in or sign-out is under way.
+    pub fn account_changing(&self) -> bool {
+        self.lock().account_changing > 0
+    }
+
+    /// Whether the account is still the one `mark` was taken under.
+    pub fn same_account_mark(&self, mark: &(u64, Option<String>)) -> Result<(), MediaError> {
+        self.same_account(mark.0)?;
+        if self.api.session().auth_key != mark.1 {
+            return Err(account_changed());
+        }
+        Ok(())
+    }
+
+    /// Whether `generation` is still the account's; an error otherwise, so
+    /// that what was gathered for the previous account reaches no one.
+    pub fn same_account(&self, generation: u64) -> Result<(), MediaError> {
+        if self.lock().account_generation == generation {
+            Ok(())
+        } else {
+            Err(account_changed())
+        }
+    }
+
+    /// The installed addons. A list fetched while the account changed is
+    /// returned to the caller that asked for it and kept by no one. No
+    /// production path calls this: every read done for the account goes
+    /// through `addons_for`, which refuses a list of an account that is gone.
     pub fn addons(&self, refresh: bool) -> Result<Arc<Vec<Addon>>, MediaError> {
+        self.load_addons(self.account_generation(), refresh)
+            .map(|(addons, _)| addons)
+    }
+
+    /// The installed addons of the account `generation` names; an error once
+    /// the account has changed, whether the list was kept or fetched.
+    fn addons_for(&self, generation: u64, refresh: bool) -> Result<Arc<Vec<Addon>>, MediaError> {
+        match self.load_addons(generation, refresh)? {
+            (addons, true) => Ok(addons),
+            (_, false) => Err(account_changed()),
+        }
+    }
+
+    /// The addon list and whether it still is the account's.
+    fn load_addons(
+        &self,
+        generation: u64,
+        refresh: bool,
+    ) -> Result<(Arc<Vec<Addon>>, bool), MediaError> {
         let now = self.now();
         {
             let state = self.lock();
-            let fresh = !state.addons.is_empty()
+            if state.account_generation != generation {
+                return Err(account_changed());
+            }
+            let fresh = state.account_changing == 0
+                && !state.addons.is_empty()
                 && state
                     .addons_fetched_at
                     .is_some_and(|at| now - at < ADDON_CACHE_SECONDS);
             if fresh && !refresh {
-                return Ok(Arc::clone(&state.addons));
+                return Ok((Arc::clone(&state.addons), true));
             }
         }
         let entries = self.api.addon_collection()?;
@@ -688,13 +930,26 @@ impl HeadlessStremio {
         }
         let parsed = Arc::new(parsed);
         let mut state = self.lock();
+        // The account changed while this was asked: the answer is the old
+        // account's and is kept by no one.
+        if state.account_generation != generation {
+            return Ok((parsed, false));
+        }
+        if state.account_changing > 0 {
+            // Read during a sign-in or sign-out: answered, never kept.
+            return Ok((parsed, true));
+        }
         state.addons = Arc::clone(&parsed);
         state.addons_fetched_at = Some(now);
-        Ok(parsed)
+        Ok((parsed, true))
     }
 
     pub fn addon_by_id(&self, addon_id: &str) -> Result<Addon, MediaError> {
-        self.addons(false)?
+        self.addon_by_id_for(self.account_generation(), addon_id)
+    }
+
+    fn addon_by_id_for(&self, generation: u64, addon_id: &str) -> Result<Addon, MediaError> {
+        self.addons_for(generation, false)?
             .iter()
             .find(|addon| addon.id == addon_id)
             .cloned()
@@ -716,10 +971,11 @@ impl HeadlessStremio {
         extra: &[(String, String)],
         limit: Option<usize>,
     ) -> Result<Vec<MetaPreview>, MediaError> {
+        let generation = self.account_generation();
         let candidates: Vec<Addon> = match addon_id.filter(|id| !id.is_empty()) {
-            Some(addon_id) => vec![self.addon_by_id(addon_id)?],
+            Some(addon_id) => vec![self.addon_by_id_for(generation, addon_id)?],
             None => self
-                .addons(false)?
+                .addons_for(generation, false)?
                 .iter()
                 .filter(|addon| {
                     addon
@@ -736,17 +992,21 @@ impl HeadlessStremio {
             )));
         }
         let mut errors = Vec::new();
+        let cut = |items: &[MetaPreview]| -> Vec<MetaPreview> {
+            match limit.filter(|limit| *limit > 0) {
+                Some(limit) => items.iter().take(limit).cloned().collect(),
+                None => items.to_vec(),
+            }
+        };
         for addon in &candidates {
-            match self
-                .addons_client
-                .catalog(addon, type_name, catalog_id, extra)
-            {
-                Ok(mut items) => {
-                    if let Some(limit) = limit.filter(|limit| *limit > 0) {
-                        items.truncate(limit);
-                    }
-                    return Ok(items);
-                }
+            let key: CatalogKey = (
+                addon.transport_url.clone(),
+                crate::stremio::addons::resource_url(
+                    addon, "catalog", type_name, catalog_id, extra,
+                ),
+            );
+            match self.catalog_page(generation, key, addon, type_name, catalog_id, extra) {
+                Ok(items) => return Ok(cut(&items)),
                 Err(error) if is_upstream(&error) => {
                     errors.push(format!("{}: {}", addon.name, error.message));
                 }
@@ -759,30 +1019,114 @@ impl HeadlessStremio {
         .with_details(json!({"errors": errors})))
     }
 
+    /// One catalogue page: kept, being fetched by someone else (whose answer
+    /// is waited for), or fetched here. Only a page fetched under the
+    /// account `generation` names, while it still is the account, and
+    /// answered successfully is kept or returned.
+    fn catalog_page(
+        &self,
+        generation: u64,
+        key: CatalogKey,
+        addon: &Addon,
+        type_name: &str,
+        catalog_id: &str,
+        extra: &[(String, String)],
+    ) -> Result<Arc<Vec<MetaPreview>>, MediaError> {
+        let (fetch, fetching) = {
+            let mut state = self.lock();
+            if state.account_generation != generation {
+                return Err(account_changed());
+            }
+            if state.account_changing > 0 {
+                // During a sign-in or sign-out nothing is kept or shared:
+                // the page is asked of the account as it is now.
+                drop(state);
+                return self
+                    .addons_client
+                    .catalog(addon, type_name, catalog_id, extra)
+                    .map(Arc::new);
+            }
+            if let Some((at, items)) = state.catalog_cache.get(&key)
+                && self.now() - at < CATALOG_CACHE_SECONDS
+            {
+                return Ok(Arc::clone(items));
+            }
+            match state.catalog_inflight.get(&key) {
+                Some(fetch) => (Arc::clone(fetch), false),
+                None => {
+                    let fetch = Arc::new(CatalogFetch::default());
+                    state
+                        .catalog_inflight
+                        .insert(key.clone(), Arc::clone(&fetch));
+                    (fetch, true)
+                }
+            }
+        };
+        if !fetching {
+            let mut answer = fetch.answer.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(answer) = answer.as_ref() {
+                    return answer.clone();
+                }
+                if crate::cancel::Cancel::current().stopped() {
+                    return Err(MediaError::shutting_down());
+                }
+                answer = fetch
+                    .ready
+                    .wait_timeout(answer, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        let mut answer = self
+            .addons_client
+            .catalog(addon, type_name, catalog_id, extra)
+            .map(Arc::new);
+        {
+            let now = self.now();
+            let mut state = self.lock();
+            if state.account_generation != generation {
+                // Asked for the previous account: neither kept nor handed to
+                // anyone still waiting for it.
+                answer = Err(account_changed());
+            }
+            if state
+                .catalog_inflight
+                .get(&key)
+                .is_some_and(|held| Arc::ptr_eq(held, &fetch))
+            {
+                state.catalog_inflight.remove(&key);
+            }
+            if let Ok(items) = &answer
+                && state.account_changing == 0
+            {
+                state.catalog_cache.insert(key, (now, Arc::clone(items)));
+                if state.catalog_cache.len() > CATALOG_CACHE_SIZE
+                    && let Some(oldest) = state
+                        .catalog_cache
+                        .iter()
+                        .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                        .map(|(key, _)| key.clone())
+                {
+                    state.catalog_cache.remove(&oldest);
+                }
+            }
+        }
+        *fetch.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer.clone());
+        fetch.ready.notify_all();
+        answer
+    }
+
     /// Catalogue rows for a home surface, gathered from every addon at once,
     /// in the order the manifests declare them. A failing addon costs its own
     /// rows; one that hangs past the deadline is left off for a while.
     pub fn home(&self, types: &[String]) -> Result<Vec<CatalogRow>, MediaError> {
-        let mut jobs: Vec<(Addon, AddonCatalog)> = Vec::new();
-        for addon in self.addons(false)?.iter() {
-            if self.home_penalised(&addon.id) {
-                continue;
-            }
-            let mut taken = 0;
-            for catalog in &addon.catalogs {
-                if taken >= HOME_CATALOGS_PER_ADDON {
-                    break;
-                }
-                if !types.is_empty() && !types.contains(&catalog.kind) {
-                    continue;
-                }
-                if !catalog.extra_required.is_empty() {
-                    continue;
-                }
-                jobs.push((addon.clone(), catalog.clone()));
-                taken += 1;
-            }
-        }
+        let generation = self.account_generation();
+        let jobs: Vec<(Addon, AddonCatalog)> = self
+            .home_selection(generation, types)?
+            .into_iter()
+            .filter(|(addon, catalog)| !self.home_penalised(&addon.id, &catalog.id))
+            .collect();
 
         let client = Arc::clone(&self.addons_client);
         let clock = Arc::clone(&self.clock);
@@ -823,9 +1167,15 @@ impl HeadlessStremio {
                     ),
                 );
                 let now = self.now();
-                self.lock().home_failures.insert(addon.id.clone(), now);
+                let mut state = self.lock();
+                if state.account_generation == generation && state.account_changing == 0 {
+                    state
+                        .home_failures
+                        .insert(penalty_key(&addon.id, &catalog.id), now);
+                }
             }
         }
+        self.same_account(generation)?;
 
         let mut rows = Vec::new();
         for ((addon, catalog), result) in jobs.into_iter().zip(results) {
@@ -853,6 +1203,61 @@ impl HeadlessStremio {
         Ok(rows)
     }
 
+    /// The catalogues of a home surface, in the order the manifests declare
+    /// them: up to `HOME_CATALOGS_PER_ADDON` per addon, of the wanted types,
+    /// none that needs an extra to be asked.
+    fn home_selection(
+        &self,
+        generation: u64,
+        types: &[String],
+    ) -> Result<Vec<(Addon, AddonCatalog)>, MediaError> {
+        let mut jobs = Vec::new();
+        for addon in self.addons_for(generation, false)?.iter() {
+            let mut taken = 0;
+            for catalog in &addon.catalogs {
+                if taken >= HOME_CATALOGS_PER_ADDON {
+                    break;
+                }
+                if !types.is_empty() && !types.contains(&catalog.kind) {
+                    continue;
+                }
+                if !catalog.extra_required.is_empty() {
+                    continue;
+                }
+                jobs.push((addon.clone(), catalog.clone()));
+                taken += 1;
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The rows of a home surface without their items, for a caller that
+    /// asks each catalogue itself and shows each as it comes (stremio-core's
+    /// board: one loadable per catalogue). No catalogue is left out for
+    /// having been slow: a slow one is late, it does not hold the others.
+    pub fn home_catalogs(&self, types: &[String]) -> Result<Vec<Value>, MediaError> {
+        let generation = self.account_generation();
+        let plan = self
+            .home_selection(generation, types)?
+            .into_iter()
+            .map(|(addon, catalog)| {
+                json!({
+                    "addonId": addon.id,
+                    "addonName": addon.name,
+                    "catalogId": catalog.id,
+                    "type": catalog.kind,
+                    "name": catalog
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| format!("{} {}", addon.name, catalog.kind)),
+                })
+            })
+            .collect();
+        self.same_account(generation)?;
+        Ok(plan)
+    }
+
     /// Every searchable catalogue asked once, all at the same time. A
     /// catalogue that answered with nothing is left out; one that failed or
     /// did not answer keeps its row with the reason.
@@ -866,8 +1271,9 @@ impl HeadlessStremio {
         };
         let text: String = py::strip(query).chars().take(200).collect();
         let wanted = types.filter(|types| !types.is_empty());
+        let generation = self.account_generation();
         let mut jobs = Vec::new();
-        for addon in self.addons(false)?.iter() {
+        for addon in self.addons_for(generation, false)?.iter() {
             for catalog in &addon.catalogs {
                 if catalog.supports_search() && wanted.is_none_or(|w| w.contains(&catalog.kind)) {
                     jobs.push((addon.clone(), catalog.clone()));
@@ -923,6 +1329,7 @@ impl HeadlessStremio {
                 error,
             });
         }
+        self.same_account(generation)?;
         Ok(rows)
     }
 
@@ -930,8 +1337,9 @@ impl HeadlessStremio {
     /// all be given their first option, with the extras that can be chosen
     /// (those with options, less `skip`).
     pub fn discover_catalogs(&self) -> Result<Vec<Value>, MediaError> {
+        let generation = self.account_generation();
         let mut found = Vec::new();
-        for addon in self.addons(false)?.iter() {
+        for addon in self.addons_for(generation, false)?.iter() {
             'catalogs: for catalog in &addon.catalogs {
                 let mut defaults = Map::new();
                 for name in &catalog.extra_required {
@@ -964,6 +1372,7 @@ impl HeadlessStremio {
                 }));
             }
         }
+        self.same_account(generation)?;
         Ok(found)
     }
 
@@ -1054,17 +1463,26 @@ impl HeadlessStremio {
 
     pub fn meta(&self, type_name: &str, item_id: &str) -> Result<Meta, MediaError> {
         let key = (type_name.to_string(), item_id.to_string());
+        let generation = self.account_generation();
         {
             let state = self.lock();
-            if let Some((at, meta)) = state.meta_cache.get(&key)
+            if state.account_changing == 0
+                && let Some((at, meta)) = state.meta_cache.get(&key)
                 && self.now() - at < META_CACHE_SECONDS
             {
                 return Ok(meta.clone());
             }
         }
-        let found = self.meta_uncached(type_name, item_id)?;
+        let found = self.meta_uncached(generation, type_name, item_id)?;
         let now = self.now();
         let mut state = self.lock();
+        if state.account_generation != generation {
+            return Err(account_changed());
+        }
+        if state.account_changing > 0 {
+            // Read during a sign-in or sign-out: answered, never kept.
+            return Ok(found);
+        }
         state.meta_cache.insert(key, (now, found.clone()));
         if state.meta_cache.len() > META_CACHE_SIZE
             && let Some(oldest) = state
@@ -1082,8 +1500,13 @@ impl HeadlessStremio {
         Ok(found)
     }
 
-    fn meta_uncached(&self, type_name: &str, item_id: &str) -> Result<Meta, MediaError> {
-        let addons = self.addons(false)?;
+    fn meta_uncached(
+        &self,
+        generation: u64,
+        type_name: &str,
+        item_id: &str,
+    ) -> Result<Meta, MediaError> {
+        let addons = self.addons_for(generation, false)?;
         for addon in addons_supporting(&addons, "meta", type_name, Some(item_id)) {
             match self.addons_client.meta(addon, type_name, item_id) {
                 Ok(Some(found)) => return Ok(found),
@@ -1400,79 +1823,153 @@ impl HeadlessStremio {
         Ok(self.stream_listing(type_name, item_id, video_id)?.0)
     }
 
-    /// As [`Self::streams`], with the ids of the addons still loading. A
-    /// still-loading addon has not failed: its request goes on and its answer
-    /// is in the reply to the next request for the title.
+    /// As [`Self::streams`], with the ids of the addons still loading, for a
+    /// caller that names no query of its own.
     pub fn stream_listing(
         &self,
         type_name: &str,
         item_id: &str,
         video_id: Option<&str>,
     ) -> Result<(Vec<Stream>, Vec<String>), MediaError> {
+        let listing = self.stream_query(type_name, item_id, video_id, None)?;
+        Ok((listing.streams, listing.loading))
+    }
+
+    /// One step of a title's source discovery (stremio-core's
+    /// `ResourceLoadable` per addon, kept by the media core).
+    ///
+    /// `query` names the discovery: the page that opened the title makes one
+    /// and sends it with every ask. Within a query every addon is asked once;
+    /// what it answered, or that it failed, is kept for as long as the query
+    /// lives, so the listing of a query only ever grows and an addon that
+    /// answered is never asked again by it. A new query (the title opened
+    /// again, another episode) asks every addon afresh, sharing a request
+    /// still in flight rather than sending a second one. A caller that names
+    /// no query has one per title.
+    ///
+    /// The first ask of a query waits up to `stream_first_reply` for every
+    /// addon; each later ask waits up to `stream_deadline` for the next of
+    /// those still loading. An addon still loading `STREAM_QUERY_BUDGET`
+    /// after the query began is reported as timed out, and the query is
+    /// complete when no addon is loading.
+    pub fn stream_query(
+        &self,
+        type_name: &str,
+        item_id: &str,
+        video_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<StreamListing, MediaError> {
         let target = video_id.filter(|v| !v.is_empty()).unwrap_or(item_id);
-        let collection = self.addons(false)?;
+        let generation = self.account_generation();
+        let collection = self.addons_for(generation, false)?;
         let addons: Vec<Addon> = addons_supporting(&collection, "stream", type_name, Some(target))
             .into_iter()
             .cloned()
             .collect();
-        let (answers, loading) = self.gather_streams(&addons, type_name, target);
+        let key: QueryKey = (
+            query.unwrap_or("").chars().take(128).collect(),
+            type_name.to_string(),
+            target.to_string(),
+        );
 
-        let mut found = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        // Addon order, not answer order.
-        for (position, (addon, streams)) in addons.iter().zip(answers).enumerate() {
-            for mut stream in streams {
-                if !seen.insert(stream.identity()) {
-                    continue;
-                }
-                stream.addon_name = Some(addon.name.clone());
-                stream.addon_order = Some(position as i64);
-                found.push(stream);
+        // The query, and the request each addon has in it -- chosen under one
+        // lock, so two asks of one query always share one request per addon.
+        let (asks, first, started, id, to_start) = {
+            let now = self.now();
+            let mut state = self.lock();
+            // A discovery is kept between asks; none is begun or joined
+            // while the account is changing -- asked again after it.
+            if state.account_generation != generation || state.account_changing > 0 {
+                return Err(account_changed());
             }
+            state
+                .stream_queries
+                .retain(|_, held| now - held.touched < LATE_ANSWER_SECONDS);
+            if !state.stream_queries.contains_key(&key)
+                && state.stream_queries.len() >= STREAM_QUERIES_MAX
+                && let Some(oldest) = state
+                    .stream_queries
+                    .iter()
+                    .min_by(|a, b| a.1.touched.total_cmp(&b.1.touched))
+                    .map(|(key, _)| key.clone())
+            {
+                state.stream_queries.remove(&oldest);
+            }
+            if !state.stream_queries.contains_key(&key) {
+                state.next_query_id += 1;
+                let id = state.next_query_id;
+                state.stream_queries.insert(
+                    key.clone(),
+                    StreamQuery {
+                        id,
+                        asks: HashMap::new(),
+                        started: now,
+                        touched: now,
+                        replied: false,
+                    },
+                );
+            }
+            let (first, started, id, known) = {
+                let held = state.stream_queries.get_mut(&key).expect("just inserted");
+                held.touched = now;
+                let id = held.id;
+                let known: Vec<Option<Arc<StreamAsk>>> = addons
+                    .iter()
+                    .map(|addon| held.asks.get(&addon.transport_url).cloned())
+                    .collect();
+                (!held.replied, held.started, id, known)
+            };
+            let mut to_start = Vec::new();
+            let asks: Vec<Arc<StreamAsk>> = addons
+                .iter()
+                .zip(known)
+                .map(|(addon, known)| {
+                    known.unwrap_or_else(|| {
+                        let (ask, new) = claim_ask(&mut state, addon, type_name, target);
+                        if new {
+                            to_start.push((addon.clone(), Arc::clone(&ask)));
+                        }
+                        ask
+                    })
+                })
+                .collect();
+            let held = state.stream_queries.get_mut(&key).expect("held above");
+            for (addon, ask) in addons.iter().zip(&asks) {
+                held.asks
+                    .entry(addon.transport_url.clone())
+                    .or_insert_with(|| Arc::clone(ask));
+            }
+            (asks, first, started, id, to_start)
+        };
+        for (addon, ask) in to_start {
+            self.start_ask(&addon, type_name, target, ask);
         }
-        Ok((
-            found,
-            loading
-                .into_iter()
-                .map(|index| addons[index].id.clone())
-                .collect(),
-        ))
-    }
 
-    /// Ask every addon at once, and do not let one hold the rest. Whatever
-    /// has not answered by the first reply is named as loading.
-    fn gather_streams(
-        &self,
-        addons: &[Addon],
-        type_name: &str,
-        target: &str,
-    ) -> (Vec<Vec<Stream>>, Vec<usize>) {
-        let asks: Vec<Arc<StreamAsk>> = addons
-            .iter()
-            .map(|addon| self.ask_for_streams(addon, type_name, target))
-            .collect();
-        let mut results: Vec<Vec<Stream>> = vec![Vec::new(); addons.len()];
-        let mut loading = Vec::new();
-        let mut state = self.lock();
-        // Requests a reply already went out without: this one is asking
-        // again, and waits for the next of them rather than for all.
-        let earlier: Vec<Arc<StreamAsk>> = asks
-            .iter()
-            .filter(|ask| {
-                let ask = ask.state();
-                ask.outlived && !ask.done
-            })
-            .cloned()
-            .collect();
-        let wait = if earlier.is_empty() {
+        let timed_out = |now: f64| now - started >= STREAM_QUERY_BUDGET;
+        let wait = if first {
             self.timings.stream_first_reply
         } else {
             self.timings.stream_deadline
         };
-        let deadline = self.now() + wait;
+        let mut state = self.lock();
+        // A later ask waits for the next of the addons that were loading when
+        // the last reply went out, not for all of them.
+        let earlier: Vec<Arc<StreamAsk>> = if first || timed_out(self.now()) {
+            Vec::new()
+        } else {
+            asks.iter()
+                .filter(|ask| !ask.state().done)
+                .cloned()
+                .collect()
+        };
+        // No ask waits past the query's own budget: one begun just before it
+        // ends answers when it ends.
+        let budget_end = started + STREAM_QUERY_BUDGET;
+        let deadline = (self.now() + wait).min(budget_end);
         let began = std::time::Instant::now();
         let settled = |asks: &[Arc<StreamAsk>], earlier: &[Arc<StreamAsk>]| {
-            asks.iter().all(|ask| ask.state().done) || earlier.iter().any(|ask| ask.state().done)
+            asks.iter().all(|ask| ask.state().done)
+                || (!first && (earlier.is_empty() || earlier.iter().any(|ask| ask.state().done)))
         };
         while !settled(&asks, &earlier) {
             let left = (deadline - self.now()).min(wait - began.elapsed().as_secs_f64());
@@ -1486,64 +1983,92 @@ impl HeadlessStremio {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
-        for (index, ask) in asks.iter().enumerate() {
-            let mut held = ask.state();
-            if !held.done {
-                held.outlived = true;
-                loading.push(index);
-                continue;
-            }
-            if held.outlived
-                && state
-                    .stream_asks
-                    .get(&ask.key)
-                    .is_some_and(|current| Arc::ptr_eq(current, ask))
-            {
-                // A late answer is handed over once.
-                state.stream_asks.remove(&ask.key);
-            }
-            results[index] = held.streams.clone().unwrap_or_default();
+        let all_done = asks.iter().all(|ask| ask.state().done);
+        // The discovery this ask was in may have been evicted and opened
+        // again meanwhile: the new one is not this ask's to change.
+        let still_ours = state
+            .stream_queries
+            .get(&key)
+            .is_some_and(|held| held.id == id);
+        if still_ours && query.is_none() && (all_done || timed_out(self.now())) {
+            // A caller with no query of its own opens the title afresh once
+            // the opening it was in has nothing more to give.
+            state.stream_queries.remove(&key);
+        } else if still_ours && let Some(held) = state.stream_queries.get_mut(&key) {
+            held.replied = true;
         }
         drop(state);
-        for index in &loading {
+
+        let now = self.now();
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut loading = Vec::new();
+        let mut states = Vec::new();
+        // Addon order, not answer order.
+        for (position, (addon, ask)) in addons.iter().zip(&asks).enumerate() {
+            let mut held = ask.state();
+            // An answer that came after the budget ended is a timeout, and
+            // stays one: a query that said so does not take it back.
+            let late = held.finished_at.is_some_and(|at| at > budget_end);
+            let status = if !held.done {
+                if timed_out(now) {
+                    "timeout"
+                } else {
+                    held.outlived = true;
+                    loading.push(addon.id.clone());
+                    "loading"
+                }
+            } else if late {
+                "timeout"
+            } else if held.streams.is_some() {
+                "ok"
+            } else {
+                "error"
+            };
+            let streams = if status == "ok" {
+                held.streams.clone().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            drop(held);
+            states.push(json!({
+                "id": addon.id,
+                "name": addon.name,
+                "state": status,
+                "count": streams.len(),
+            }));
+            for mut stream in streams {
+                if !seen.insert(stream.identity()) {
+                    continue;
+                }
+                stream.addon_name = Some(addon.name.clone());
+                stream.addon_order = Some(position as i64);
+                found.push(stream);
+            }
+        }
+        for id in &loading {
             log::info(
                 LOGGER,
-                &format!(
-                    "Streams from {} did not answer within {wait:.0}s; still loading",
-                    addons[*index].id
-                ),
+                &format!("Streams from {id} did not answer within {wait:.0}s; still loading"),
             );
         }
-        (results, loading)
+        self.same_account(generation)?;
+        Ok(StreamListing {
+            streams: found,
+            complete: loading.is_empty(),
+            loading,
+            addons: states,
+            elapsed: now - started,
+        })
     }
 
-    /// The request for one addon's streams: the one already running or
-    /// holding a late answer, or a new one.
-    fn ask_for_streams(&self, addon: &Addon, type_name: &str, target: &str) -> Arc<StreamAsk> {
-        let key = (addon.id.clone(), type_name.to_string(), target.to_string());
-        let ask = {
-            let mut state = self.lock();
-            let now = self.now();
-            state.stream_asks.retain(|_, held| {
-                held.state()
-                    .finished_at
-                    .is_none_or(|at| now - at < LATE_ANSWER_SECONDS)
-            });
-            if let Some(held) = state.stream_asks.get(&key) {
-                let current = held.state();
-                if !current.done || current.streams.is_some() {
-                    drop(current);
-                    return Arc::clone(held);
-                }
-            }
-            let ask = Arc::new(StreamAsk {
-                key: key.clone(),
-                state: Mutex::default(),
-            });
-            state.stream_asks.insert(key.clone(), Arc::clone(&ask));
-            ask
-        };
-
+    /// Starts the request `claim_ask` made for one addon's streams. Answers
+    /// are kept by the queries that asked, not here.
+    fn start_ask(&self, addon: &Addon, type_name: &str, target: &str, ask: Arc<StreamAsk>) {
+        let key = ask.key.clone();
+        // Named for the addon's id: its transport URL carries the account's
+        // own tokens and does not belong in a thread name.
+        let thread_name: String = format!("streams-{}", addon.id).chars().take(60).collect();
         let client = Arc::clone(&self.addons_client);
         let shared = Arc::clone(&self.shared);
         let clock = Arc::clone(&self.clock);
@@ -1579,7 +2104,6 @@ impl HeadlessStremio {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let failed = streams.is_none();
             let outlived = {
                 let mut held = running.state();
                 held.streams = streams;
@@ -1587,27 +2111,25 @@ impl HeadlessStremio {
                 held.done = true;
                 held.outlived
             };
+            if state
+                .stream_asks
+                .get(&running.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &running))
+            {
+                state.stream_asks.remove(&running.key);
+            }
+            drop(state);
             shared.stream_answered.notify_all();
             if outlived {
                 log::info(
                     LOGGER,
                     &format!(
-                        "Streams from {} answered late, kept for the next request",
+                        "Streams from {} answered late, kept by the queries that asked",
                         addon.id
                     ),
                 );
             }
-            // Nobody waits for an answer that came in time, or for a failure.
-            if (!outlived || failed)
-                && state
-                    .stream_asks
-                    .get(&running.key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &running))
-            {
-                state.stream_asks.remove(&running.key);
-            }
         };
-        let thread_name: String = format!("streams-{}", ask.key.0).chars().take(60).collect();
         // Late addon replies intentionally outlive the HTTP request, but
         // are owned by the worker's root cancellation scope.
         let cancel = crate::cancel::Cancel::current().root();
@@ -1630,18 +2152,19 @@ impl HeadlessStremio {
                 state.stream_asks.remove(&key);
             }
         }
-        ask
     }
 
-    /// Whether the home surface is leaving this addon out for now.
-    pub fn home_penalised(&self, addon_id: &str) -> bool {
+    /// Whether the home surface is leaving this catalogue out for now. Only
+    /// the catalogue that hung is left out: the addon's others answered.
+    pub fn home_penalised(&self, addon_id: &str, catalog_id: &str) -> bool {
+        let key = penalty_key(addon_id, catalog_id);
         let now = self.now();
         let mut state = self.lock();
-        let Some(at) = state.home_failures.get(addon_id).copied() else {
+        let Some(at) = state.home_failures.get(&key).copied() else {
             return false;
         };
         if now - at >= ADDON_PENALTY_SECONDS {
-            state.home_failures.remove(addon_id);
+            state.home_failures.remove(&key);
             return false;
         }
         true
@@ -1690,7 +2213,10 @@ impl HeadlessStremio {
                 Some(entry) => entry.1 = value,
                 None => sources.push((id.to_string(), value)),
             };
-        let collection = self.addons(false)?;
+        // The addons, what is learnt of them and what is found are all the
+        // account's that was signed in when the search began.
+        let generation = self.account_generation();
+        let collection = self.addons_for(generation, false)?;
         for addon in addons_supporting(&collection, "subtitles", type_name, Some(target)) {
             let now = self.now();
             let suspended = self.lock().subtitle_suspended.get(&addon.id).cloned();
@@ -1706,7 +2232,11 @@ impl HeadlessStremio {
                 .subtitles(addon, type_name, target, extra)
             {
                 Ok(subtitles) => {
-                    self.lock().subtitle_suspended.remove(&addon.id);
+                    let mut state = self.lock();
+                    if state.account_generation == generation && state.account_changing == 0 {
+                        state.subtitle_suspended.remove(&addon.id);
+                    }
+                    drop(state);
                     note(
                         &addon.id,
                         json!({"id": addon.id, "name": addon.name, "state": "ok", "count": subtitles.len()}),
@@ -1719,10 +2249,14 @@ impl HeadlessStremio {
                 }
                 Err(error) if is_upstream(&error) => match dead_subtitle_answer(&error) {
                     Some(why) => {
-                        self.lock().subtitle_suspended.insert(
-                            addon.id.clone(),
-                            (now + SUBTITLE_ADDON_SUSPEND_SECONDS, why.clone()),
-                        );
+                        let mut state = self.lock();
+                        if state.account_generation == generation && state.account_changing == 0 {
+                            state.subtitle_suspended.insert(
+                                addon.id.clone(),
+                                (now + SUBTITLE_ADDON_SUSPEND_SECONDS, why.clone()),
+                            );
+                        }
+                        drop(state);
                         log::warning(
                             LOGGER,
                             &format!(
@@ -1749,7 +2283,14 @@ impl HeadlessStremio {
                 Err(error) => return Err(error),
             }
         }
-        self.lock().subtitle_sources = sources.into_iter().map(|(_, value)| value).collect();
+        let mut state = self.lock();
+        if state.account_generation != generation {
+            return Err(account_changed());
+        }
+        if state.account_changing > 0 {
+            return Ok(found);
+        }
+        state.subtitle_sources = sources.into_iter().map(|(_, value)| value).collect();
         Ok(found)
     }
 

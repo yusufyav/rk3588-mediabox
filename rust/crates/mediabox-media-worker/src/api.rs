@@ -60,6 +60,25 @@ pub const RELAY_READ_TIMEOUT_SECONDS: f64 = 30.0;
 
 const LOGGER: &str = "media.api";
 
+/// Reads whose answer belongs to the signed-in account: its addons, catalogues,
+/// library, titles and sources. One that began before a sign-in or sign-out is
+/// not answered with what it gathered.
+const ACCOUNT_READS: &[&str] = &[
+    "home", "library", "search", "discover", "suggest", "catalog", "meta", "state", "streams",
+];
+
+/// Whether a GET is one of the account's reads: `ACCOUNT_READS`, and the
+/// subtitle routes but a session's own file and sync job (which are the
+/// session's, whatever account is signed in).
+fn account_read(parts: &[&str]) -> bool {
+    match parts {
+        ["subtitles", "file" | "sync", ..] => false,
+        ["subtitles", ..] => true,
+        [head, ..] => ACCOUNT_READS.contains(head),
+        [] => false,
+    }
+}
+
 /// One answer: a whole body, or a stream produced while it is sent.
 pub struct Response {
     pub status: u16,
@@ -617,6 +636,25 @@ impl MediaCore {
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let params = py::parse_qs(query);
         match method {
+            "GET" if account_read(&parts) => {
+                // What the account sees, read for the account that was signed
+                // in when the request began: answered only if it still is.
+                // What it gathered is never answered. A read the session
+                // changed under while a sign-in or sign-out is still under way
+                // is read again, as the account is now (reads during a change
+                // take it as it is); one that a finished change crossed is
+                // refused, and its caller asks again under the new account.
+                for _ in 0..3 {
+                    let mark = self.stremio.account_mark();
+                    let response = self.get(&parts, &params, headers);
+                    match self.stremio.same_account_mark(&mark) {
+                        Ok(()) => return response,
+                        Err(_) if self.stremio.account_changing() => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(crate::stremio::adapter::account_changed())
+            }
             "GET" => self.get(&parts, &params, headers),
             "POST" => {
                 let body = json_body(body)?;
@@ -647,6 +685,16 @@ impl MediaCore {
         match (head, n) {
             ("status", 1) => Ok(json_response(200, &self.status()?)),
             ("capabilities", 1) => Ok(json_response(200, &self.profile.as_json())),
+            ("home", 2) if parts[1] == "catalogs" => {
+                let mut types = split_csv(values(params, "type"));
+                if types.is_empty() {
+                    types = vec!["movie".into(), "series".into()];
+                }
+                Ok(json_response(
+                    200,
+                    &json!({"catalogs": self.stremio.home_catalogs(&types)?}),
+                ))
+            }
             ("home", 1) => {
                 let mut types = split_csv(values(params, "type"));
                 if types.is_empty() {
@@ -761,15 +809,22 @@ impl MediaCore {
                 &json!({"state": self.stremio.watch_state(parts[1], parts[2])?}),
             )),
             ("streams", 3) => {
-                let (streams, loading) =
-                    self.stremio
-                        .stream_listing(parts[1], parts[2], one(params, "videoId"))?;
+                let listing = self.stremio.stream_query(
+                    parts[1],
+                    parts[2],
+                    one(params, "videoId"),
+                    one(params, "query"),
+                )?;
+                let streams = &listing.streams;
                 Ok(json_response(
                     200,
                     &json!({
                         "streams": streams.iter().map(|stream| stream.as_json()).collect::<Vec<_>>(),
                         "playable": streams.iter().filter(|stream| stream.is_playable()).count(),
-                        "loading": loading,
+                        "loading": listing.loading,
+                        "addons": listing.addons,
+                        "complete": listing.complete,
+                        "elapsed": listing.elapsed,
                     }),
                 ))
             }

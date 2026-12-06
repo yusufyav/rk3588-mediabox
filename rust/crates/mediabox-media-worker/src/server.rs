@@ -258,6 +258,9 @@ async fn serve(
         .unwrap_or_else(|| "/".into());
     let version = format!("{:?}", request.version());
     let request_line = format!("{method} {target} {version}");
+    // How long the request took, at the end of its access line: a catalogue
+    // that took ten seconds was otherwise only a time stamp.
+    let began = std::time::Instant::now();
 
     if !matches!(method.as_str(), "GET" | "POST" | "DELETE") {
         let (response, message) = unsupported_method(&method);
@@ -327,9 +330,10 @@ async fn serve(
     log::info(
         LOGGER,
         &format!(
-            "{} \"{request_line}\" {} -",
+            "{} \"{request_line}\" {} - {} ms",
             peer.ip(),
-            response.status().as_u16()
+            response.status().as_u16(),
+            began.elapsed().as_millis()
         ),
     );
     response

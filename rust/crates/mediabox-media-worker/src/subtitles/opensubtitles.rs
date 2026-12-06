@@ -418,6 +418,7 @@ pub fn network_transport() -> Transport {
                 allow_redirects: false,
                 truncate: false,
                 access: Access::Public(SourcePolicy::default()),
+                hedge: false,
             },
         )
     })

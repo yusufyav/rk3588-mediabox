@@ -1301,7 +1301,8 @@ impl SubtitleService {
             let url = validate_source_url(&subtitle.url, &self.policy)?;
             get(url)?
         };
-        if response.status >= 400 {
+        // A 2xx answer only: an ended redirect is not the subtitle.
+        if !(200..300).contains(&response.status) {
             return Err(MediaError::upstream(format!(
                 "the subtitle answered HTTP {}",
                 response.status

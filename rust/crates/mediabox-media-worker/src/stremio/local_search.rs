@@ -301,7 +301,8 @@ pub fn fetch_feed() -> Result<Value, MediaError> {
             ..http::Request::default()
         },
     )?;
-    if response.status >= 400 {
+    // A 2xx answer only: an ended redirect is not the feed.
+    if !(200..300).contains(&response.status) {
         return Err(MediaError::upstream(format!(
             "{FEED_URL} returned HTTP {}",
             response.status
