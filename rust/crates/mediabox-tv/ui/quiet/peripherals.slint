@@ -1,0 +1,194 @@
+import { PeripheralItem } from "../components.slint";
+import { Quiet } from "core.slint";
+import { QuietMotion, QuietCurves } from "motion.slint";
+
+// Quiet OS's word on the devices around the box: the card that says one has
+// come or gone, over any screen, and the marks of the ones connected on the
+// home screen's bar (controls.slint, `QuietBar`). What is connected, and
+// what each is, is bluez's (src/main.rs, `peripherals_read`).
+
+// Each kind's line mark, on the 24-unit grid every mark here uses.
+export global DeviceMarks {
+    public pure function path(kind: string) -> string {
+        return kind == "keyboard" ? "M3.5 6.5h17a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z M6.5 10h.01 M9.5 10h.01 M12.5 10h.01 M15.5 10h.01 M18 10h.01 M7.5 14h9"
+             : kind == "mouse" ? "M12 3.5a5.5 5.5 0 0 1 5.5 5.5v6a5.5 5.5 0 0 1-11 0V9A5.5 5.5 0 0 1 12 3.5z M12 6.5v3"
+             : kind == "headphones" ? "M4.5 15v-3a7.5 7.5 0 0 1 15 0v3 M4.5 14.5H7a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1z M19.5 14.5H17a1 1 0 0 0-1 1V19a1 1 0 0 0 1 1h1.5a1 1 0 0 0 1-1z"
+             : kind == "gamepad" ? "M7.5 8h9a4 4 0 0 1 3.9 4.8l-.8 3.9a1.8 1.8 0 0 1-3.1.8L14.6 15H9.4l-1.9 2.5a1.8 1.8 0 0 1-3.1-.8l-.8-3.9A4 4 0 0 1 7.5 8z M8 10.6v2.8 M6.6 12h2.8 M15.6 11.2h.01 M17.4 12.8h.01"
+             : kind == "speaker" ? "M3.5 9.3h3.8l5-4.3v14l-5-4.3H3.5z M16 9a4.2 4.2 0 0 1 0 6 M18.6 6.4a7.8 7.8 0 0 1 0 11.2"
+             : "M6.8 7.2l10.4 9.6-5.2 4.7V2.5l5.2 4.7L6.8 16.8";
+    }
+    // A battery worth saying in the warning tone.
+    public pure function low(battery: int) -> bool { return battery >= 0 && battery <= 15; }
+}
+
+component Mark inherits Path {
+    in property <string> kind;
+    in property <color> ink;
+    in property <length> line;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: DeviceMarks.path(kind);
+    fill: transparent;
+    stroke: ink;
+    stroke-width: line;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+// A device came or went: a pane of Quiet OS's glass at the top right, under
+// the bar -- never the middle, where the focus is. The device's mark in a
+// disc whose ring draws itself round as the card arrives, its name, and
+// what happened, in the calm green or in grey; its battery where it has
+// one. It slides in a little from the right and fades, and goes by fading;
+// at a film's pace (`QuietMotion.slow-panel`) it only fades, and the ring
+// is there whole. Each event (`seq`) plays it again, even over one still
+// shown.
+export component QuietDeviceToast inherits Rectangle {
+    in property <string> title;
+    in property <string> kind;
+    in property <bool> connected: true;
+    in property <int> battery: -1;
+    in property <bool> shown;
+    in property <int> seq;
+    in property <length> screen-width;
+
+    property <float> u: Quiet.u;
+    property <bool> slow: QuietMotion.slow-panel;
+    property <color> tone: connected ? #9bbfae : Quiet.muted;
+
+    property <float> on: 0;
+    animate on { duration: shown ? QuietMotion.t-enter : QuietMotion.t-sheet; easing: QuietCurves.glide; }
+    property <bool> snap: true;
+    property <float> ring: 1;
+    animate ring { duration: snap ? 0ms : QuietMotion.t-aura; easing: QuietCurves.camera; }
+    function play() {
+        on = 1;
+        snap = true;
+        ring = slow ? 1 : 0;
+        snap = false;
+        ring = 1;
+    }
+    changed shown => { if shown { play(); } else { on = 0; } }
+    changed seq => { if shown { play(); } }
+
+    property <length> pad: 14px * u;
+    property <length> disc: 52px * u;
+    height: disc + pad * 2;
+    width: min(560px * u, disc + pad * 3 + max(name.preferred-width, state.preferred-width) + 18px * u);
+    x: screen-width - 100px * u - self.width + (slow ? 0px : (1 - on) * 28px * u);
+    y: 120px * u;
+    opacity: on;
+    visible: on > 0;
+    border-radius: self.height / 2;
+    background: @linear-gradient(180deg, #171e25f2 0%, #10161cf2 100%);
+    border-width: 1px;
+    border-color: Quiet.hair;
+
+    // The pane's top light.
+    Rectangle {
+        x: parent.height / 2;
+        y: 0;
+        width: parent.width - parent.height;
+        height: 1px;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff1c 50%, #ffffff00 100%);
+    }
+
+    Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.disc;
+        height: root.disc;
+        border-radius: self.width / 2;
+        background: root.tone.with-alpha(0.08);
+        // The ring under, and the ring drawn round over it from the top.
+        Rectangle {
+            border-radius: self.width / 2;
+            border-width: 1.5px * root.u;
+            border-color: root.tone.with-alpha(0.16);
+        }
+        if root.ring > 0: Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 52;
+            viewbox-height: 52;
+            fill: transparent;
+            stroke: root.tone.with-alpha(0.85);
+            stroke-width: 1.5px * root.u;
+            stroke-line-cap: round;
+            property <float> a: min(359.5, 360 * root.ring);
+            MoveTo { x: 26; y: 1.5; }
+            ArcTo {
+                x: 26 + 24.5 * sin(parent.a * 1deg);
+                y: 26 - 24.5 * cos(parent.a * 1deg);
+                radius-x: 24.5;
+                radius-y: 24.5;
+                large-arc: parent.a > 180;
+                sweep: true;
+            }
+        }
+        Mark {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.u;
+            height: 24px * root.u;
+            kind: root.kind;
+            ink: root.connected ? Quiet.warm-hi : Quiet.muted;
+            line: 1.6px * root.u;
+        }
+    }
+    name := Text {
+        x: root.pad * 2 + root.disc;
+        y: root.pad + 5px * root.u;
+        width: root.width - self.x - root.pad - 18px * root.u;
+        text: root.title;
+        color: root.connected ? Quiet.ink : Quiet.muted;
+        font-size: 19px * root.u;
+        font-weight: 560;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    state := Text {
+        x: name.x;
+        y: root.pad + 31px * root.u;
+        width: name.width;
+        text: (root.connected ? "Bağlandı" : "Bağlantı kesildi")
+            + (root.connected && root.battery >= 0 ? "  ·  %" + root.battery : "");
+        color: root.connected && DeviceMarks.low(root.battery) ? #dcc08a : root.tone;
+        font-size: Quiet.t-small;
+        font-weight: 500;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+}
+
+// The devices connected, for the home screen's bar: each its mark and its
+// name, and its battery where it says one -- in the warning tone when low.
+// Past two, the marks alone, so the bar stays a line.
+export component PeripheralPresence inherits HorizontalLayout {
+    in property <[PeripheralItem]> items;
+    property <float> u: Quiet.u;
+    spacing: 18px * u;
+    for p in items: HorizontalLayout {
+        spacing: 7px * u;
+        VerticalLayout {
+            alignment: center;
+            Mark {
+                width: 14px * root.u;
+                height: 14px * root.u;
+                kind: p.kind;
+                ink: DeviceMarks.low(p.battery) ? #dcc08a : #7f8d97;
+                line: 1.5px * root.u;
+            }
+        }
+        if root.items.length <= 2: Text {
+            text: p.name + (p.battery >= 0 ? "  %" + p.battery : "");
+            color: DeviceMarks.low(p.battery) ? #dcc08a : #8a97a1;
+            font-size: Quiet.t-small;
+            font-weight: 450;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+            max-width: 220px * root.u;
+        }
+    }
+}

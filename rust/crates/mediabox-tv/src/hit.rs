@@ -3199,3 +3199,62 @@ fn the_first_screen_waits_for_the_catalogues_where_the_remote_is_kept() {
         assert!(app.board_first_screen());
     });
 }
+
+/// Quiet OS's power buttons are round, and so is what a pointer takes of
+/// them: the corner of the square one stands in is the menu's ground, where a
+/// click is Back -- not the television put to sleep.
+#[test]
+fn a_quiet_power_button_is_taken_on_its_dial_and_nowhere_else() {
+    let panel = Panel::open();
+    let ui = &panel.ui;
+    ui.set_layout("quiet".into());
+    ui.set_screen("home".into());
+    let button = |mark: &str| crate::SheetRow { mark: mark.into(), ..Default::default() };
+    ui.set_sheet_rows(model(vec![button("tv"), button("restart"), button("power")]));
+    ui.set_sheet_kind("power".into());
+    ui.set_sheet_open(true);
+    panel.settle_eased();
+    let at = |x: f32, y: f32| {
+        panel.log.borrow_mut().clear();
+        let window = ui.window();
+        let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        panel.log.borrow().clone()
+    };
+    let middle = H as f32 / 2.0;
+    let dial = |index: i32| {
+        let on: Vec<f32> = (0..W).map(|x| x as f32).filter(|&x| has(&at(x, middle), "sheet", index)).collect();
+        ((on[0] + on[on.len() - 1]) / 2.0, (on[on.len() - 1] - on[0]) / 2.0)
+    };
+    let (centre, radius) = dial(0);
+    // The dial as drawn: whole under the remote, 0.84 of it elsewhere. A
+    // button and the gap to the next are 210 and 48.
+    let pitch = dial(1).0 - centre;
+    for (index, drawn) in [(0, 1.0), (1, 0.84), (2, 0.84)] {
+        let of_pitch = 2.0 * dial(index).1 / pitch;
+        assert!((of_pitch - drawn * 210.0 / 258.0).abs() < 0.02, "button {index}: {of_pitch}");
+    }
+    let reach = radius * 0.6;
+    assert!(has(&at(centre - reach, middle - reach), "sheet", 0), "inside the dial");
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = at(centre + dx * radius * 0.9, middle + dy * radius * 0.9);
+        assert_eq!(zones(&corner), BTreeSet::from(["shield"]), "off the dial: {corner:?}");
+    }
+}
+
+/// The open sheet keeps the rows it was drawn with: painted again, or the
+/// focus moved, its buttons are the same ones, and play on.
+#[test]
+fn an_open_sheet_keeps_its_buttons_when_it_is_painted_again() {
+    let (ui, _scratch) = driven();
+    wear(crate::layout::Layout::Quiet);
+    app(|app| app.act(mediabox_core::InputAction::Power));
+    assert_eq!(ui.get_sheet_kind(), "power");
+    let rows = ui.get_sheet_rows();
+    app(|app| app.paint());
+    app(|app| app.act(mediabox_core::InputAction::Right));
+    assert_eq!(ui.get_sheet_index(), 1);
+    assert!(ui.get_sheet_rows() == rows, "the same model");
+}

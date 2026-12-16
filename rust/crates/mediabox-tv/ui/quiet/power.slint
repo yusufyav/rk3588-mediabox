@@ -1,0 +1,421 @@
+import { SheetRow } from "../components.slint";
+import { PointerHub, PointerTarget, PointerShield } from "../pointer.slint";
+import { Quiet } from "core.slint";
+import { QuietMotion, QuietCurves } from "motion.slint";
+
+// The power menu under Quiet OS, and the question that guards its two
+// destructive buttons (screens/power.rs). The same zone ("sheet") and
+// indices as the classic sheet (components.slint, `Sheet`); another
+// composition.
+//
+// Its buttons are drawings, side by side in the middle of the screen, each
+// in the colour of what it does: the television's sleep in moonlit blue,
+// the restart in amber, the shutdown in coral. A drawing says what it does,
+// so there is no name under it, and there is no "Vazgeç" -- Back closes the
+// menu: the remote's, the keyboard's, the mouse's, or a click anywhere off
+// the buttons (`PointerShield`).
+//
+// The one the remote is on comes forward and plays what it does, once: the
+// television's picture closes to a line, the line to a point, the point
+// goes down to the standby light and the picture comes back; the two arrows
+// go round; the power stem sinks into its ring, the ring closes on it and
+// both light again. A movement is one number from 0 to 1 and a drawing is
+// at rest -- the same -- at both ends of it, as the launcher's marks are
+// (marks.slint): nothing is played backwards, and one cut short finishes the
+// nearer way. Nothing moves while nothing changes, and under reduced motion
+// a drawing is simply there.
+//
+// On a panel at a film's pace (24, 25 or 30 frames a second,
+// `QuietMotion.slow-panel`) a turn or a growth steps, so there the drawings
+// stand still, the buttons keep one size and the menu fades in where it
+// rises: the focus is told by its light alone. At 60 nothing of this changes.
+//
+// The question keeps the chosen drawing in the middle and asks under it,
+// "Vazgeç" and "Evet" side by side, the remote starting on "Vazgeç".
+
+global Phase {
+    // 0 to 1 over [from, to] of the way, eased in and out.
+    public pure function ramp(p: float, from: float, to: float) -> float {
+        let x = clamp((p - from) / (to - from), 0, 1);
+        return x * x * (3 - 2 * x);
+    }
+    // 0 at both ends of [from, to], 1 half way.
+    public pure function swell(p: float, from: float, to: float) -> float {
+        let x = clamp((p - from) / (to - from), 0, 1);
+        return 4 * x * (1 - x);
+    }
+    public pure function of(mark: string) -> string {
+        return mark == "tv" ? "standby" : mark == "restart" ? "restart" : "shutdown";
+    }
+    // What each does, in colour: the line, and its light.
+    public pure function ink(what: string) -> color {
+        return what == "standby" ? #a9c6e8 : what == "restart" ? #e6cd96 : #eba899;
+    }
+    public pure function light(what: string) -> color {
+        return what == "standby" ? #5f8fc4 : what == "restart" ? #d6b26a : #e0806c;
+    }
+}
+
+// A stroke on the drawing's 100-unit grid.
+component Line inherits Path {
+    in property <color> ink;
+    in property <length> line;
+    width: 100%;
+    height: 100%;
+    viewbox-width: 100;
+    viewbox-height: 100;
+    fill: transparent;
+    stroke: ink;
+    stroke-width: line;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+// Televizyonu kapat.
+component Standby inherits Rectangle {
+    in property <float> p;
+    in property <color> ink;
+    in property <length> line;
+    property <length> vu: self.width / 100;
+    // The picture closes to a line, the line to a point, the point goes
+    // out; the standby light comes up and lets go; the picture returns.
+    property <float> close: Phase.ramp(p, 0, 0.28);
+    property <float> narrow: Phase.ramp(p, 0.26, 0.48);
+    property <float> out: Phase.ramp(p, 0.48, 0.62);
+    property <float> led: Phase.swell(p, 0.5, 1);
+    property <float> back: Phase.ramp(p, 0.74, 1);
+    property <bool> rests: p <= 0 || p >= 1;
+    property <float> pw: rests ? 52 : 52 * (1 - narrow) + 1.4 * narrow;
+    property <float> ph: rests ? 30 : 30 * (1 - close) + 1.4 * close;
+
+    Line {
+        ink: root.ink;
+        line: root.line;
+        commands: "M21 25H79A3 3 0 0 1 82 28V64A3 3 0 0 1 79 67H21A3 3 0 0 1 18 64V28A3 3 0 0 1 21 25ZM40 77H60M50 67V77";
+    }
+    // The picture.
+    Rectangle {
+        width: root.pw * root.vu;
+        height: root.ph * root.vu;
+        x: (50 - root.pw / 2) * root.vu;
+        y: (46 - root.ph / 2) * root.vu;
+        border-radius: min(2 * root.vu, min(self.width, self.height) / 2);
+        background: root.rests ? root.ink.with-alpha(0.14)
+            : root.ink.with-alpha((0.14 + 0.76 * root.close) * (1 - root.out) + 0.14 * root.back);
+    }
+    // The picture coming back, under the point going out.
+    if !root.rests && root.back > 0: Rectangle {
+        width: 52 * root.vu;
+        height: 30 * root.vu;
+        x: 24 * root.vu;
+        y: 31 * root.vu;
+        border-radius: 2 * root.vu;
+        background: root.ink.with-alpha(0.14 * root.back);
+    }
+    // The standby light, under the screen's right-hand corner.
+    Rectangle {
+        width: 3.4 * root.vu;
+        height: self.width;
+        x: 74 * root.vu - self.width / 2;
+        y: 72 * root.vu - self.height / 2;
+        border-radius: self.width / 2;
+        background: root.ink.with-alpha(root.rests ? 0 : root.led);
+    }
+}
+
+// Cihazı yeniden başlat.
+component Restart inherits Rectangle {
+    in property <float> p;
+    in property <color> ink;
+    in property <length> line;
+    property <length> vu: self.width / 100;
+    property <bool> rests: p <= 0 || p >= 1;
+    // Half a turn brings the two arrows each to the other's place.
+    Line {
+        ink: root.ink;
+        line: root.line;
+        transform-rotation: root.rests ? 0deg : root.p * 180deg;
+        commands: "M72.55 58.21A24 24 0 0 1 27.45 58.21M33.05 63.09L27.45 58.21L26.29 65.55M27.45 41.79A24 24 0 0 1 72.55 41.79M66.95 36.91L72.55 41.79L73.71 34.45";
+    }
+    // The hub, which swells as they pass.
+    property <float> r: 3.4 + 2.6 * (root.rests ? 0 : Phase.swell(root.p, 0, 1));
+    Rectangle {
+        width: 2 * root.r * root.vu;
+        height: self.width;
+        x: 50 * root.vu - self.width / 2;
+        y: 50 * root.vu - self.height / 2;
+        border-radius: self.width / 2;
+        border-width: root.line * 0.8;
+        border-color: root.ink.with-alpha(0.8);
+    }
+}
+
+// Cihazı kapat.
+component Shutdown inherits Rectangle {
+    in property <float> p;
+    in property <color> ink;
+    in property <length> line;
+    property <bool> rests: p <= 0 || p >= 1;
+    // The stem sinks into the ring and the ring closes over it; both dim,
+    // then light again and open.
+    property <float> s: rests ? 0 : Phase.swell(p, 0, 0.82);
+    property <float> dim: rests ? 0 : Phase.swell(p, 0.18, 1);
+    property <float> gap: 36 * (1 - 0.88 * s);
+    property <color> tone: root.ink.with-alpha(1 - 0.5 * dim);
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fill: transparent;
+        stroke: root.tone;
+        stroke-width: root.line;
+        stroke-line-cap: round;
+        MoveTo { x: 50 + 24 * sin(root.gap * 1deg); y: 53 - 24 * cos(root.gap * 1deg); }
+        ArcTo { x: 50 - 24 * sin(root.gap * 1deg); y: 53 - 24 * cos(root.gap * 1deg); radius-x: 24; radius-y: 24; large-arc: true; sweep: true; }
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fill: transparent;
+        stroke: root.tone;
+        stroke-width: root.line;
+        stroke-line-cap: round;
+        MoveTo { x: 50; y: 22 + 26 * root.s; }
+        LineTo { x: 50; y: 51; }
+    }
+}
+
+// One button: its dial, its drawing, and its movement.
+component PowerButton inherits Rectangle {
+    in property <string> what;
+    in property <bool> focused;
+    in property <bool> lit;
+    property <float> u: Quiet.u;
+    property <color> ink: Phase.ink(what);
+    property <color> light: Phase.light(what);
+
+    // The movement: from the beginning when it is taken, or on from where
+    // it was being left; to rest the nearer way when it is left.
+    property <bool> snap: true;
+    property <bool> leaving;
+    property <float> t;
+    property <bool> still: t <= 0 || t >= 1;
+    animate t {
+        duration: snap ? 0ms : leaving ? QuietMotion.t-sheet : QuietMotion.t-aura * 1.25;
+        easing: leaving ? QuietCurves.ease : ease-in-out;
+    }
+    function play() {
+        if QuietMotion.slow-panel {
+            snap = true;
+            t = 0;
+            return;
+        }
+        if still {
+            snap = true;
+            t = 0;
+        }
+        snap = false;
+        leaving = false;
+        t = 1;
+    }
+    function leave() {
+        if !still {
+            leaving = true;
+            t = t > 0.5 ? 1 : 0;
+        }
+    }
+    init => { if focused { play(); } }
+    changed focused => { if focused { play(); } else { leave(); } }
+
+    // Forward when taken.
+    property <float> near: focused ? 1 : 0;
+    animate near { duration: QuietMotion.t-control * 1.4; easing: QuietCurves.glide; }
+    property <float> on: max(near, lit ? 0.45 : 0);
+    // The dial as it is drawn: what a pointer takes of the button.
+    out property <length> dial: face.width;
+
+    // Its light, pooled behind it.
+    Rectangle {
+        width: parent.width * 1.6;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        opacity: root.on;
+        background: @radial-gradient(circle, root.light.with-alpha(0.22) 0%, root.light.with-alpha(0.07) 40%, root.light.with-alpha(0) 68%);
+    }
+    face := Rectangle {
+        property <float> k: QuietMotion.slow-panel ? 0.92 : 0.84 + 0.16 * root.near;
+        width: parent.width * k;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: @radial-gradient(circle, root.light.with-alpha(0.05 + 0.10 * root.on) 0%, root.light.with-alpha(0.02 + 0.03 * root.on) 70%);
+        border-width: 1.5px * root.u;
+        border-color: root.ink.with-alpha(0.16 + 0.5 * root.on);
+
+        // The dial's ticks, which go on by one as it plays.
+        Line {
+            ink: root.ink.with-alpha(0.14 + 0.36 * root.on);
+            line: 1.2px * root.u;
+            transform-rotation: root.still ? 0deg : root.t * 30deg;
+            commands: "M50 3.5V7.5M73.25 9.73L71.25 13.2M90.27 26.75L86.8 28.75M96.5 50H92.5M90.27 73.25L86.8 71.25M73.25 90.27L71.25 86.8M50 96.5V92.5M26.75 90.27L28.75 86.8M9.73 73.25L13.2 71.25M3.5 50H7.5M9.73 26.75L13.2 28.75M26.75 9.73L28.75 13.2";
+        }
+        Rectangle {
+            width: 72%;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            property <color> ink: root.ink.with-alpha(0.5 + 0.5 * root.on);
+            property <length> line: (2.0 + 0.4 * root.near) * 1px * root.u;
+            if root.what == "standby": Standby { width: 100%; height: 100%; p: root.t; ink: parent.ink; line: parent.line; }
+            if root.what == "restart": Restart { width: 100%; height: 100%; p: root.t; ink: parent.ink; line: parent.line; }
+            if root.what == "shutdown": Shutdown { width: 100%; height: 100%; p: root.t; ink: parent.ink; line: parent.line; }
+        }
+    }
+}
+
+// A button's target is its dial, not the square it stands in: off the round
+// is off the button, where a click is Back as it is on the ground
+// (`PointerShield`).
+component DialTarget inherits TouchArea {
+    in property <int> index;
+    in property <length> dial;
+    out property <bool> lit: PointerHub.shown && PointerHub.lit-index == index && PointerHub.lit-zone == "sheet";
+    property <length> dx: self.mouse-x - self.width / 2;
+    property <length> dy: self.mouse-y - self.height / 2;
+    property <bool> round: dx * dx + dy * dy <= dial * dial / 4;
+    property <bool> over: self.has-hover && round;
+
+    changed over => { PointerHub.hover("sheet", index, over); }
+    pointer-event(event) => {
+        if event.button == PointerEventButton.left {
+            if event.kind == PointerEventKind.cancel {
+                PointerHub.cancel();
+            } else if event.kind != PointerEventKind.move {
+                PointerHub.press(round ? "sheet" : "shield", round ? index : 0, event.kind == PointerEventKind.down);
+            }
+        }
+    }
+}
+
+export component QuietPowerSheet inherits Rectangle {
+    in property <string> title;
+    // "power" (the menu) or "power-confirm" (its question).
+    in property <string> kind;
+    in property <[SheetRow]> rows;
+    in property <int> index;
+
+    property <float> u: Quiet.u;
+    property <bool> asking: kind == "power-confirm";
+    property <length> tile: 210px * u;
+    property <length> gap: 48px * u;
+    property <length> mid: root.height / 2;
+    property <string> asked: Phase.of(rows.length > 1 ? rows[1].mark : "power");
+
+    // 0 the moment it opens, 1 in place.
+    property <float> rise: 0;
+    animate rise { duration: QuietMotion.t-sheet; easing: QuietCurves.glide; }
+    init => { rise = 1; }
+
+    width: 100%;
+    height: 100%;
+    background: #04070a.with-alpha(0.985 * rise);
+
+    PointerShield { }
+
+    // ------------------------------------------------------------ the menu
+    if !root.asking: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.mid - root.tile / 2 + (QuietMotion.slow-panel ? 0px : (1 - root.rise) * 24px * root.u);
+        width: root.rows.length * root.tile + max(0, root.rows.length - 1) * root.gap;
+        height: root.tile;
+        opacity: root.rise;
+
+        for row[i] in root.rows: Rectangle {
+            x: i * (root.tile + root.gap);
+            width: root.tile;
+            height: root.tile;
+            button := PowerButton {
+                what: Phase.of(row.mark);
+                focused: i == root.index;
+                lit: tap.lit;
+            }
+            tap := DialTarget { index: i; dial: button.dial; }
+        }
+    }
+
+    // -------------------------------------------------------- the question
+    if root.asking: Rectangle {
+        width: 100%;
+        height: 100%;
+        opacity: root.rise;
+
+        PowerButton {
+            x: (parent.width - self.width) / 2;
+            y: root.mid - 30px * root.u - self.height;
+            width: root.tile;
+            height: root.tile;
+            what: root.asked;
+            focused: true;
+        }
+        Text {
+            // As wide as its words: the group fades as one layer, the size
+            // of what is in it (materials.slint).
+            x: (parent.width - self.width) / 2;
+            y: root.mid + 4px * root.u;
+            width: self.preferred-width;
+            height: 48px * root.u;
+            text: root.title;
+            color: Quiet.ink;
+            font-size: Quiet.t-heading;
+            font-weight: 540;
+            letter-spacing: -32px * root.u * 0.02;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+        HorizontalLayout {
+            x: (parent.width - self.width) / 2;
+            y: root.mid + 88px * root.u;
+            width: self.preferred-width;
+            height: 58px * root.u;
+            spacing: 16px * root.u;
+            for row[i] in root.rows: answer := Rectangle {
+                property <bool> focused: i == root.index;
+                // "Evet" in the colour of what it does.
+                property <bool> yes: row.tone == "bad";
+                property <color> hue: Phase.ink(root.asked);
+                width: max(170px * root.u, caption.preferred-width + 64px * root.u);
+                border-radius: self.height / 2;
+                // Quiet OS's buttons (kit.slint, `ActionButton`): glass with
+                // a hairline, solid under the remote.
+                background: focused ? (yes ? hue : #f2e5d0)
+                    : (yes ? hue.with-alpha(0.10) : (hit.lit ? #ffffff14 : #ffffff0b));
+                border-width: focused ? 0px : 1px;
+                border-color: yes ? hue.with-alpha(0.28) : #d0dce21c;
+                animate background { duration: QuietMotion.t-wash; easing: QuietCurves.ease; }
+                caption := Text {
+                    width: 100%;
+                    height: 100%;
+                    text: row.label;
+                    color: answer.focused ? #15191d : (answer.yes ? answer.hue : #e2e5e7);
+                    font-size: 19px * root.u;
+                    font-weight: 560;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                hit := PointerTarget {
+                    radius: answer.border-radius;
+                    zone: "sheet";
+                    index: i;
+                    veil: false;
+                }
+            }
+        }
+    }
+}

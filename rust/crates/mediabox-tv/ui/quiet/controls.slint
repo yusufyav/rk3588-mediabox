@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
-import { VitalsModel } from "../components.slint";
+import { VitalsModel, PeripheralItem } from "../components.slint";
+import { PeripheralPresence } from "peripherals.slint";
 import { PointerTarget, PointerPanArea, PanState, PointerShield, PointerSwallow, PointerClose } from "../pointer.slint";
 import { Icon, ChoiceItem, NetGlyph } from "../kit.slint";
 import { Quiet } from "core.slint";
@@ -118,14 +119,30 @@ component Presence inherits HorizontalLayout {
 
 // The mark, the name, where you are; whether the box is on a network, and
 // the time. On the home screen (`details`) the time carries System Presence
-// under it, as a watch face carries its complications: which network the box
-// is on, what is left on its disk and how warm its SoC is. Every one of them
+// under it, as a watch face carries its complications: the devices connected,
+// which network the box is on, what is left on its disk and how warm its SoC
+// is -- and the network's mark is there, not beside the time. Every one of them
 // is the device's own reading (`VitalsModel`); one it does not have says
 // "—" rather than a number.
 export component QuietBar inherits Rectangle {
     in property <VitalsModel> vitals;
     in property <string> crumb;
     in property <bool> details;
+    // The Bluetooth devices connected, said on the home screen with the rest
+    // of System Presence (peripherals.slint).
+    in property <[PeripheralItem]> peripherals;
+    // Where the network's mark stands (`net`): 0 in the line under the time,
+    // where the home screen has it; 1 beside the time, where every other
+    // screen has it. The settings and the home screen give it their camera's
+    // flight (motion.slint, `QuietRig`), so it travels with the settings'
+    // emblem, on the same curve, both ways; without motion it is there.
+    in property <float> lift: details ? 0 : 1;
+    // `lift` as last changed: assigned, not bound -- the camera is one value
+    // that moves on every frame of the home screen's travel, and a binding to
+    // any part of it would have the kept groups drawn again on every one.
+    property <float> at;
+    init => { at = lift; }
+    changed lift => { at = lift; }
     property <float> u: Quiet.u;
     property <bool> online: vitals.eth-up || vitals.wifi-up;
 
@@ -197,27 +214,22 @@ export component QuietBar inherits Rectangle {
             }
         }
     }
-    Still {
+    // The right-hand group: the time, and on the home screen System
+    // Presence under it.
+    right := Still {
         x: Quiet.px(root.width - 1092px * u);
         y: Quiet.px(26px * u);
         width: Quiet.px(1000px * u);
         height: Quiet.px(78px * u);
-        HorizontalLayout {
+        clock-line := HorizontalLayout {
             x: root.width - 100px * u - self.width - parent.x;
             y: 30px * u - parent.y;
             width: self.preferred-width;
             height: 44px * u;
             spacing: 14px * u;
 
-            VerticalLayout {
-                alignment: center;
-                NetGlyph {
-                    size: 22px * u;
-                    eth-up: vitals.eth-up;
-                    wifi-up: vitals.wifi-up;
-                    bars: vitals.wifi-bars;
-                }
-            }
+            // Where the network's mark stands beside the time (`net`).
+            beside := Rectangle { width: 22px * u; }
             Text {
                 text: vitals.time;
                 color: Quiet.ink;
@@ -228,30 +240,84 @@ export component QuietBar inherits Rectangle {
             }
         }
 
-        if details: HorizontalLayout {
+        // Under the time on the home screen; on the settings' way in, it
+        // fades in the first half of the network's mark leaving it, and
+        // comes back in the last half of its return.
+        presence-line := Rectangle {
             x: root.width - 100px * u - self.width - parent.x;
             y: 78px * u - parent.y;
-            width: self.preferred-width;
+            width: line.preferred-width;
             height: 20px * u;
-            spacing: 18px * u;
-            Presence {
-                mark: vitals.eth-up ? "M9 3.5h6v5H9z M3.5 15.5h6v5h-6z M14.5 15.5h6v5h-6z M12 8.5v3.5 M6.5 15.5V12h11v3.5"
-                    : "M2.8 9.2a13.5 13.5 0 0 1 18.4 0 M5.9 12.6a9 9 0 0 1 12.2 0 M9 16a4.6 4.6 0 0 1 6 0 M11.2 19.4a.8.8 0 1 0 1.6 0a.8.8 0 1 0-1.6 0";
-                text: vitals.eth-up ? "Ethernet" : vitals.wifi-up ? (vitals.wifi-ssid != "" ? vitals.wifi-ssid : "Wi-Fi") : "Ağ yok";
-                warn: !online;
+            visible: root.at < 0.5;
+            opacity: max(0, 1 - 2 * root.at);
+            line := HorizontalLayout {
+                spacing: 18px * u;
+                if peripherals.length > 0: PeripheralPresence {
+                    items: root.peripherals;
+                }
+                if peripherals.length > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 12px * u;
+                        background: Quiet.hair;
+                    }
+                }
+                // Where the network's mark and name stand in the line.
+                in-line := Rectangle { width: 14px * u + 7px * u + net-name.preferred-width; }
+                Presence {
+                    mark: "M4 6.5h16v11H4z M4 13.5h16 M16.5 15.6h.01";
+                    text: vitals.storage-free == "" || vitals.storage-free == "—" ? "—"
+                        : vitals.storage-low ? "Disk dolmak üzere · " + vitals.storage-free + " boş"
+                        : vitals.storage-free + " boş";
+                    warn: vitals.storage-low;
+                }
+                Presence {
+                    mark: "M10 4.5a2 2 0 0 1 4 0v9.3a4 4 0 1 1-4 0z M12 10v6.5";
+                    text: vitals.temperature == "" ? "—" : vitals.temperature-warm ? "Sıcak · " + vitals.temperature : vitals.temperature;
+                    warn: vitals.temperature-warm;
+                }
             }
-            Presence {
-                mark: "M4 6.5h16v11H4z M4 13.5h16 M16.5 15.6h.01";
-                text: vitals.storage-free == "" || vitals.storage-free == "—" ? "—"
-                    : vitals.storage-low ? "Disk dolmak üzere · " + vitals.storage-free + " boş"
-                    : vitals.storage-free + " boş";
-                warn: vitals.storage-low;
-            }
-            Presence {
-                mark: "M10 4.5a2 2 0 0 1 4 0v9.3a4 4 0 1 1-4 0z M12 10v6.5";
-                text: vitals.temperature == "" ? "—" : vitals.temperature-warm ? "Sıcak · " + vitals.temperature : vitals.temperature;
-                warn: vitals.temperature-warm;
-            }
+        }
+    }
+
+    // Whether the box is on a network: its mark -- the cable's plug, or the
+    // radio's arcs lit as far as its signal reaches, or struck through --
+    // and on the home screen its name. One element that travels: in System
+    // Presence's line under the time at `lift` 0, beside the time at 1,
+    // growing and leaving its name behind as it rises.
+    net := Rectangle {
+        property <length> low-x: right.x + presence-line.x + in-line.x;
+        property <length> low-y: right.y + presence-line.y + (20px * u - 14px * u) / 2;
+        property <length> high-x: right.x + clock-line.x + beside.x;
+        property <length> high-y: right.y + clock-line.y + (44px * u - 22px * u) / 2;
+        property <length> size: 14px * u + 8px * u * root.at;
+        x: low-x + (high-x - low-x) * root.at;
+        y: low-y + (high-y - low-y) * root.at;
+        width: size + 7px * u + net-name.preferred-width;
+        height: size;
+        NetGlyph {
+            x: 0;
+            y: 0;
+            size: parent.size;
+            eth-up: vitals.eth-up;
+            wifi-up: vitals.wifi-up;
+            bars: vitals.wifi-bars;
+            ink: #c9d0d4.mix(#7f8d97, root.at);
+        }
+        net-name := Text {
+            x: parent.size + 7px * root.u;
+            height: parent.height;
+            // Gone in the first third of the way, so it never crosses the
+            // time or the line it leaves; back in the last third.
+            visible: root.at < 0.34;
+            opacity: max(0, 1 - 3 * root.at);
+            text: vitals.eth-up ? "Ethernet" : vitals.wifi-up ? (vitals.wifi-ssid != "" ? vitals.wifi-ssid : "Wi-Fi") : "Ağ yok";
+            color: root.online ? #8a97a1 : #dcc08a;
+            font-size: Quiet.t-small;
+            font-weight: root.online ? 450 : 560;
+            vertical-alignment: center;
+            wrap: no-wrap;
         }
     }
 }

@@ -105,8 +105,9 @@ pub fn intent_for(_route: Route, modal: bool, action: InputAction) -> Intent {
         InputAction::VolumeUp => Intent::Transport(Transport::VolumeUp),
         InputAction::VolumeDown => Intent::Transport(Transport::VolumeDown),
         InputAction::Mute => Intent::Transport(Transport::Mute),
-        // Offering, not doing. The sheet this opens starts with the remote on
-        // "Vazgeç", and the destructive rows need a second, deliberate press.
+        // Offering, not doing. The classic sheet starts with the remote on
+        // "Vazgeç"; Quiet OS's has none and starts on its first button. Under
+        // both, what ends the session is asked again, starting on "no".
         InputAction::Power => Intent::OfferPower,
         InputAction::Menu => Intent::Options,
         // Answered above, before the modal gate. Listed rather than left to a

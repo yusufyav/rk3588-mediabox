@@ -537,6 +537,34 @@ struct App {
     notice_until: Option<Instant>,
     /// When the Bluetooth glyph goes away.
     device_toast_until: Option<Instant>,
+    /// The Bluetooth links the kernel has open (`/sys/class/bluetooth`,
+    /// `hci0:<handle>`), as last looked at; `None` before the first look.
+    bt_links: Option<Vec<String>>,
+    /// The devices bluez says are connected, for Quiet OS's home bar and its
+    /// card when one comes or goes (`peripherals_read`).
+    peripherals: Vec<Peripheral>,
+    /// Whether there has been a look to compare the next one with: what the
+    /// first finds was there already, and is not said.
+    peripherals_known: bool,
+    /// A look at them asked of the daemon and not answered; and whether the
+    /// links changed again meanwhile.
+    peripherals_reading: bool,
+    peripherals_again: bool,
+    /// Moves on when the face changes: an answer asked before that is not
+    /// this watch's (`forget_peripherals`).
+    peripherals_era: u32,
+    /// Moves on with each of Quiet OS's device cards, and the ones waiting
+    /// for the card on the panel to go: one look can find several devices
+    /// gone (the radio switched off), and each is said.
+    device_toast_seq: i32,
+    device_cards: std::collections::VecDeque<(Peripheral, bool)>,
+    /// When bluez is next asked again without a link changing, and how many
+    /// of the near follow-ups after a change are left: a device can be
+    /// missing from bluez's first answer after its link is up, its battery
+    /// nearly always is, and it drains while the device stays
+    /// (`watch_links`).
+    peripherals_due: Option<Instant>,
+    peripherals_follow_ups: u8,
     /// The volume indicator: until when it is up, and what it shows.
     volume_osd: Option<VolumeOsd>,
     detail_fade: f32,
@@ -659,7 +687,7 @@ impl App {
             Intent::OfferPower => {
                 let television = screens::settings::cec_settings(self.status.as_ref())
                     .is_some_and(|settings| settings.enabled);
-                self.open_sheet(Sheet::power_with(television))
+                self.open_sheet(Sheet::power_with(television, self.layout == layout::Layout::Quiet))
             }
             Intent::Options => self.options(),
             Intent::Transport(transport) => self.transport(transport),
@@ -2444,6 +2472,7 @@ impl App {
                 platform::keep_drawing(Duration::from_millis(300));
                 window.set_device_toast_shown(false);
             }
+            self.next_device_card();
         }
     }
 
@@ -2451,12 +2480,171 @@ impl App {
     /// device's name come up in the top right corner, over whatever is on it,
     /// and go on their own.
     pub fn device_changed(&mut self, name: &str, connected: bool) {
+        // Quiet OS says it from bluez, with what the device is
+        // (`watch_links`): a headset as well as a keyboard.
+        if self.layout == layout::Layout::Quiet {
+            return;
+        }
         let Some(window) = self.window.upgrade() else { return };
         window.set_device_toast_title(name.into());
         window.set_device_toast_connected(connected);
         platform::keep_drawing(Duration::from_millis(300));
         window.set_device_toast_shown(true);
         self.device_toast_until = Some(Instant::now() + DEVICE_TOAST_LIFETIME);
+    }
+
+    /// Whether the Bluetooth links the kernel has open have changed: one
+    /// directory listed, four times a second, no process started. The
+    /// kernel adds `hci0:<handle>` under `/sys/class/bluetooth` for each
+    /// connection, classic or LE, the moment it is up, and takes it away
+    /// when it goes (net/bluetooth/hci_sysfs.c) -- a headset as soon as a
+    /// keyboard. What is on the other end is then asked of bluez.
+    ///
+    /// Only Quiet OS shows it: the classic face asks nothing, and the devices
+    /// are looked at afresh when Quiet OS is worn again.
+    fn watch_links(&mut self) {
+        if self.layout != layout::Layout::Quiet {
+            return;
+        }
+        // One that could not be read says nothing: looked at again at once.
+        let Ok(links) = bluetooth_links(std::path::Path::new("/sys/class/bluetooth")) else { return };
+        if self.bt_links.as_ref() != Some(&links) {
+            let first = self.bt_links.is_none();
+            self.bt_links = Some(links);
+            if first && !self.linked() {
+                // Nothing open at the start: nothing to ask, and whatever
+                // comes is new.
+                self.peripherals_known = true;
+                return;
+            }
+            // A change: asked now, and twice again soon.
+            self.peripherals_due = Some(Instant::now() + PERIPHERALS_FOLLOW_UP);
+            self.peripherals_follow_ups = 2;
+            self.read_peripherals();
+        } else if self.peripherals_due.is_some_and(|due| due <= Instant::now()) && !self.peripherals_reading {
+            // Nothing came or went: the follow-ups to the last change, then
+            // the batteries, when they are due.
+            self.peripherals_follow_ups = self.peripherals_follow_ups.saturating_sub(1);
+            self.peripherals_due = if self.peripherals_follow_ups > 0 {
+                Some(Instant::now() + PERIPHERALS_FOLLOW_UP_LATER)
+            } else if self.linked() {
+                Some(Instant::now() + PERIPHERALS_EVERY)
+            } else {
+                None
+            };
+            self.read_peripherals();
+        }
+    }
+
+    /// Whether the kernel has any Bluetooth link open.
+    fn linked(&self) -> bool {
+        self.bt_links.as_ref().is_some_and(|links| !links.is_empty())
+    }
+
+    /// The face changed: nothing of this watch outlives it -- not the card on
+    /// the panel, the ones waiting, nor an answer on its way.
+    fn forget_peripherals(&mut self) {
+        self.bt_links = None;
+        self.peripherals_known = false;
+        self.peripherals_reading = false;
+        self.peripherals_again = false;
+        self.peripherals_era = self.peripherals_era.wrapping_add(1);
+        self.peripherals_due = None;
+        self.device_cards.clear();
+        self.device_toast_until = None;
+        if let Some(window) = self.window.upgrade() {
+            window.set_device_toast_shown(false);
+        }
+        self.set_peripherals(Vec::new());
+    }
+
+    fn read_peripherals(&mut self) {
+        if self.peripherals_reading {
+            self.peripherals_again = true;
+            return;
+        }
+        self.peripherals_reading = true;
+        let era = self.peripherals_era;
+        detached("mediabox-tv-peripherals", async move {
+            let answer = rpc::Client::new(socket_path()).bluetooth_status().await.ok();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| app.peripherals_read(answer, era));
+            });
+        });
+    }
+
+    /// bluez's answer: the devices connected now. One that came or went since
+    /// the last answer is said with a card (quiet/peripherals.slint), and the
+    /// home bar lists them. An answer that could not be read changes nothing;
+    /// the next look is already due.
+    fn peripherals_read(&mut self, answer: Option<Value>, era: u32) {
+        if era != self.peripherals_era {
+            return;
+        }
+        self.peripherals_reading = false;
+        // No link in the kernel is nothing connected, whatever bluez said or
+        // failed to say.
+        let now = if self.linked() { answer.as_ref().and_then(connected_peripherals) } else { Some(Vec::new()) };
+        if let Some(now) = now {
+            if self.peripherals_known {
+                for (p, connected) in peripheral_changes(&self.peripherals, &now) {
+                    // What was still to be said of this device is overtaken.
+                    self.device_cards.retain(|(waiting, _)| waiting.address != p.address);
+                    self.device_cards.push_back((p, connected));
+                }
+                self.next_device_card();
+            }
+            self.peripherals_known = true;
+            let changed = now.len() != self.peripherals.len()
+                || now.iter().zip(&self.peripherals).any(|(a, b)| a.address != b.address || a.battery != b.battery);
+            if changed {
+                let said: Vec<String> = now.iter().map(|p| format!("{}:{}", p.name, p.battery)).collect();
+                eprintln!("mediabox-tv.peripherals connected [{}]", said.join(", "));
+            }
+            self.set_peripherals(now);
+        }
+        if std::mem::take(&mut self.peripherals_again) {
+            self.read_peripherals();
+        }
+    }
+
+    fn set_peripherals(&mut self, now: Vec<Peripheral>) {
+        self.peripherals = now;
+        if let Some(window) = self.window.upgrade() {
+            let items: Vec<PeripheralItem> = self
+                .peripherals
+                .iter()
+                .map(|p| PeripheralItem { name: p.name.clone().into(), kind: p.kind.into(), battery: p.battery })
+                .collect();
+            if !refresh(&window.get_peripherals(), &items) {
+                window.set_peripherals(slint::ModelRc::new(slint::VecModel::from(items)));
+            }
+        }
+    }
+
+    /// The next device waiting to be said, once the card before it has had
+    /// its time.
+    fn next_device_card(&mut self) {
+        if self.device_toast_until.is_some() {
+            return;
+        }
+        if let Some((p, connected)) = self.device_cards.pop_front() {
+            self.peripheral_card(&p, connected);
+        }
+    }
+
+    fn peripheral_card(&mut self, p: &Peripheral, connected: bool) {
+        let Some(window) = self.window.upgrade() else { return };
+        eprintln!("mediabox-tv.input bluetooth {} {:?} kind={}", if connected { "connected" } else { "disconnected" }, p.name, p.kind);
+        window.set_device_toast_title(p.name.clone().into());
+        window.set_device_toast_kind(p.kind.into());
+        window.set_device_toast_battery(if connected { p.battery } else { -1 });
+        window.set_device_toast_connected(connected);
+        self.device_toast_seq += 1;
+        window.set_device_toast_seq(self.device_toast_seq);
+        platform::keep_drawing(Duration::from_millis(400));
+        window.set_device_toast_shown(true);
+        self.device_toast_until = Some(Instant::now() + QUIET_DEVICE_CARD_LIFETIME);
     }
 
     /// Takes that line away again.
@@ -8380,6 +8568,7 @@ impl App {
                 // restarted and no focus moves. Kept before it is drawn, so a
                 // restart after this frame comes back to it.
                 self.layout = layout;
+                self.forget_peripherals();
                 self.settings.set_layout(layout);
                 self.keep_appearance();
                 self.clear_notice();
@@ -9742,15 +9931,17 @@ impl App {
         window.set_sheet_title(sheet.title().into());
 
         match sheet {
-            Sheet::Power { index, television } => {
+            Sheet::Power { index, television, across } => {
                 window.set_sheet_kind("power".into());
                 window.set_sheet_index(*index as i32);
-                window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(
-                    screens::power::choices(*television)
+                set_sheet_rows(
+                    window,
+                    screens::power::choices(*television, *across)
                         .iter()
                         .map(|choice| SheetRow {
                             label: choice.label().into(),
                             hint: choice.hint().into(),
+                            mark: choice.mark().into(),
                             tone: if choice.destructive() {
                                 "bad".into()
                             } else {
@@ -9758,70 +9949,85 @@ impl App {
                             },
                         })
                         .collect::<Vec<_>>(),
-                )));
+                );
             }
             Sheet::Resume { at, index } => {
                 // The power sheet's shape: rows, one under the other.
-                window.set_sheet_kind("power".into());
+                window.set_sheet_kind("list".into());
                 window.set_sheet_index(*index as i32);
-                window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+                set_sheet_rows(window, vec![
                     SheetRow {
                         label: "Kaldığın yerden devam et".into(),
                         hint: screens::now_playing::timecode(*at).into(),
                         tone: "".into(),
+                        mark: "".into(),
                     },
                     SheetRow {
                         label: "Baştan başla".into(),
                         hint: "".into(),
                         tone: "".into(),
+                        mark: "".into(),
                     },
-                ])));
+                ]);
             }
             Sheet::Player { index, .. } => {
-                window.set_sheet_kind("power".into());
+                window.set_sheet_kind("list".into());
                 window.set_sheet_index(*index as i32);
-                window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+                set_sheet_rows(window, vec![
                     SheetRow {
                         label: "MediaBox".into(),
                         hint: "Bu cihazın oynatıcısı, Ayarlar'daki altyazı ve ses ile".into(),
                         tone: "".into(),
+                        mark: "".into(),
                     },
                     SheetRow {
                         label: "Kodi".into(),
                         hint: "Televizyon Kodi'ye geçer".into(),
                         tone: "".into(),
+                        mark: "".into(),
                     },
-                ])));
+                ]);
             }
             Sheet::Peer { choices, index, .. } => {
-                window.set_sheet_kind("power".into());
+                window.set_sheet_kind("list".into());
                 window.set_sheet_index(*index as i32);
-                window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(
+                set_sheet_rows(
+                    window,
                     choices
                         .iter()
                         .map(|choice| SheetRow {
                             label: choice.label.into(),
                             hint: choice.value.clone().into(),
                             tone: "".into(),
+                            mark: "".into(),
                         })
                         .collect::<Vec<_>>(),
-                )));
+                );
             }
             Sheet::Confirm { yes, .. } | Sheet::ConfirmPeer { yes, .. } => {
-                window.set_sheet_kind("confirm".into());
+                // A question over the appliance's power state wears the power
+                // sheet's face under Quiet OS (ui/quiet/power.slint).
+                let power = match sheet {
+                    Sheet::Confirm { action: Action::Restart, .. } => "restart",
+                    Sheet::Confirm { action: Action::Shutdown, .. } => "power",
+                    _ => "",
+                };
+                window.set_sheet_kind(if power.is_empty() { "confirm" } else { "power-confirm" }.into());
                 window.set_sheet_index(i32::from(*yes));
-                window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+                set_sheet_rows(window, vec![
                     SheetRow {
                         label: "Vazgeç".into(),
                         hint: "".into(),
                         tone: "".into(),
+                        mark: "".into(),
                     },
                     SheetRow {
                         label: "Evet".into(),
                         hint: "".into(),
                         tone: "bad".into(),
+                        mark: power.into(),
                     },
-                ])));
+                ]);
             }
         }
     }
@@ -11063,6 +11269,15 @@ fn refresh<T: Clone + PartialEq + 'static>(model: &slint::ModelRc<T>, rows: &[T]
     true
 }
 
+/// The sheet's rows, in the model it already has where that can be: a new
+/// one makes every button of the open sheet again, and a power button taken
+/// or left plays its movement in the button that is there.
+fn set_sheet_rows(window: &MediaBoxWindow, rows: Vec<SheetRow>) {
+    if !refresh(&window.get_sheet_rows(), &rows) {
+        window.set_sheet_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    }
+}
+
 fn out_screen(view: &screens::output::ScreenView) -> OutScreen {
     OutScreen {
         known: view.known,
@@ -11401,6 +11616,16 @@ impl App {
             detail_logo: None,
             notice_until: None,
             device_toast_until: None,
+            bt_links: None,
+            peripherals: Vec::new(),
+            peripherals_known: false,
+            peripherals_reading: false,
+            peripherals_again: false,
+            peripherals_era: 0,
+            device_toast_seq: 0,
+            device_cards: Default::default(),
+            peripherals_due: None,
+            peripherals_follow_ups: 0,
             volume_osd: None,
             detail_fade: 0.0,
             detail_entering: false,
@@ -11721,6 +11946,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.expire_volume();
                 app.tick_output();
                 app.tick_ethernet();
+                app.watch_links();
+                // The panel's pace, for Quiet OS's motion over a film.
+                if let Some(window) = app.window.upgrade() {
+                    let (_, _, hz) = platform::active_mode();
+                    window.global::<QuietMotion>().set_slow_panel(hz > 0 && hz <= 30);
+                }
             });
         },
     );
@@ -12469,6 +12700,92 @@ const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 
 /// How long the Bluetooth card stays up before it slides away.
 const DEVICE_TOAST_LIFETIME: Duration = Duration::from_millis(1800);
+/// Quiet OS's device card carries a name and what happened: long enough to
+/// read both.
+const QUIET_DEVICE_CARD_LIFETIME: Duration = Duration::from_millis(3200);
+/// After a device comes or goes, bluez is asked again at these two times:
+/// its battery is not in the first answer.
+const PERIPHERALS_FOLLOW_UP: Duration = Duration::from_secs(4);
+const PERIPHERALS_FOLLOW_UP_LATER: Duration = Duration::from_secs(11);
+/// And while any stays connected, this often, for the battery.
+const PERIPHERALS_EVERY: Duration = Duration::from_secs(120);
+
+/// A Bluetooth device connected to the box (`App::peripherals_read`).
+#[derive(Clone, Debug)]
+struct Peripheral {
+    address: String,
+    name: String,
+    kind: &'static str,
+    battery: i32,
+}
+
+/// The kernel's open Bluetooth links, `hci0:<handle>`. No such directory is
+/// a box without Bluetooth, and no link; any other failure is not an answer.
+fn bluetooth_links(class: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let dir = match std::fs::read_dir(class) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut links = Vec::new();
+    for entry in dir {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.contains(':') {
+            links.push(name);
+        }
+    }
+    links.sort();
+    Ok(links)
+}
+
+/// The devices connected in the daemon's answer, or none where it says it
+/// could not read them (`devicesKnown`): that is not "nothing connected".
+/// Only asked while the kernel has a link open, so a daemon too old to say
+/// is not believed when it has no device connected: a listing that failed
+/// looks just so from there.
+fn connected_peripherals(answer: &Value) -> Option<Vec<Peripheral>> {
+    let known = answer.get("devicesKnown").and_then(Value::as_bool);
+    let devices = answer.get("devices")?.as_array()?;
+    let connected: Vec<Peripheral> = devices
+        .iter()
+        .filter(|device| device.get("connected").and_then(Value::as_bool) == Some(true))
+        .map(|device| {
+            let address = device.get("address").and_then(Value::as_str).unwrap_or_default().to_string();
+            Peripheral {
+                name: device
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(crate::input::device_title)
+                    .unwrap_or_else(|| address.clone()),
+                kind: peripheral_kind(device.get("icon").and_then(Value::as_str)),
+                battery: device.get("battery").and_then(Value::as_u64).map_or(-1, |level| level.min(100) as i32),
+                address,
+            }
+        })
+        .collect();
+    known.unwrap_or(!connected.is_empty()).then_some(connected)
+}
+
+/// What is different between two looks at the devices connected: each one
+/// that came (true), then each that went.
+fn peripheral_changes(before: &[Peripheral], now: &[Peripheral]) -> Vec<(Peripheral, bool)> {
+    let missing = |from: &[Peripheral], p: &Peripheral| !from.iter().any(|q| q.address == p.address);
+    let came = now.iter().filter(|p| missing(before, p)).map(|p| (p.clone(), true));
+    let went = before.iter().filter(|p| missing(now, p)).map(|p| (p.clone(), false));
+    came.chain(went).collect()
+}
+
+/// What a device is, from bluez's class icon (its `Icon` property).
+fn peripheral_kind(icon: Option<&str>) -> &'static str {
+    match icon {
+        Some("input-keyboard") => "keyboard",
+        Some("input-mouse" | "input-tablet") => "mouse",
+        Some("input-gaming") => "gamepad",
+        Some("audio-headset" | "audio-headphones") => "headphones",
+        Some("audio-card" | "audio-speakers") => "speaker",
+        _ => "bluetooth",
+    }
+}
 
 /// How long the controls stay up after the last press.
 const CONTROLS_LINGER: Duration = Duration::from_secs(5);
@@ -13984,6 +14301,38 @@ fn deliver(line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::{Peripheral, connected_peripherals, peripheral_changes};
+
+    /// One look at bluez can find several devices come and gone, and each
+    /// is said; one whose battery alone moved is not.
+    #[test]
+    fn every_device_that_came_or_went_is_a_change() {
+        let device = |address: &str, battery| Peripheral {
+            address: address.into(),
+            name: address.into(),
+            kind: "bluetooth",
+            battery,
+        };
+        let said = |before: &[Peripheral], now: &[Peripheral]| -> Vec<(String, bool)> {
+            peripheral_changes(before, now).into_iter().map(|(p, came)| (p.address, came)).collect()
+        };
+        let two = [device("a", 80), device("b", -1)];
+        assert_eq!(said(&two, &[]), [("a".to_string(), false), ("b".to_string(), false)]);
+        assert_eq!(said(&two, &[device("b", 40), device("c", -1)]), [("c".to_string(), true), ("a".to_string(), false)]);
+        assert!(said(&two, &[device("a", 79), device("b", 10)]).is_empty());
+    }
+
+    /// A list the daemon could not read is no news; an empty one it could is.
+    #[test]
+    fn devices_that_could_not_be_read_are_not_devices_gone() {
+        let device = serde_json::json!({"address": "a", "name": "Kulaklık", "connected": true, "battery": 80});
+        let read = |answer| connected_peripherals(&answer).map(|now| now.len());
+        assert_eq!(read(serde_json::json!({"devices": [], "devicesKnown": false})), None);
+        assert_eq!(read(serde_json::json!({"devices": [], "devicesKnown": true})), Some(0));
+        assert_eq!(read(serde_json::json!({"devices": [device]})), Some(1), "a daemon that does not say");
+        assert_eq!(read(serde_json::json!({"devices": []})), None, "nor whether it could read them");
+    }
+
     #[test]
     fn a_new_board_load_supersedes_the_one_before_at_once_and_shares_its_gate() {
         use std::sync::atomic::Ordering;

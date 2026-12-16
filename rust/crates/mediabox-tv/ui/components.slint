@@ -117,6 +117,9 @@ export struct SheetRow {
     label: string,
     hint: string,
     tone: string,
+    // The line mark Quiet OS's power sheet draws for it (ui/quiet/power.slint);
+    // empty elsewhere.
+    mark: string,
 }
 
 export struct KeyCap {
@@ -167,6 +170,16 @@ export struct VitalsModel {
     wifi-address: string,
     // 0 when there is no link; 1 to 4 otherwise.
     wifi-bars: int,
+}
+
+// A Bluetooth device connected to the box, as Quiet OS's home says it is
+// (src/main.rs, `peripherals_read`): its name, what it is by bluez's class
+// ("keyboard", "mouse", "gamepad", "headphones", "speaker", "bluetooth")
+// and its battery, or -1 where it reports none.
+export struct PeripheralItem {
+    name: string,
+    kind: string,
+    battery: int,
 }
 
 // ------------------------------------------------------------------ the pieces
@@ -1421,11 +1434,11 @@ export component Sheet inherits Dialog {
         text: root.title;
         color: Theme.text;
         font-size: Metrics.t-section;
-        font-weight: 750;
+        font-weight: Theme.quiet ? 560 : 750;
         wrap: word-wrap;
     }
 
-    if kind == "confirm": HorizontalLayout {
+    if kind == "confirm" || kind == "power-confirm": HorizontalLayout {
         padding-top: Metrics.row-gap;
         spacing: Metrics.row-gap * 1.2;
         alignment: start;
@@ -1439,7 +1452,7 @@ export component Sheet inherits Dialog {
         }
     }
 
-    if kind != "confirm": VerticalLayout {
+    if kind != "confirm" && kind != "power-confirm": VerticalLayout {
         spacing: Metrics.row-gap;
 
         for row[i] in rows: SettingCard {

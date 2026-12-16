@@ -1,4 +1,4 @@
-import { VitalsModel, SettingRow } from "../components.slint";
+import { VitalsModel, SettingRow, PeripheralItem } from "../components.slint";
 import { PointerTarget, PointerPanArea, PanState } from "../pointer.slint";
 import { SettingNav, Icon, ChoiceItem } from "../kit.slint";
 import { CoolingPane, CoolingView } from "../cooling.slint";
@@ -525,6 +525,7 @@ export component QuietSettings inherits Rectangle {
     in property <bool> audio;
     in property <AudioView> audio-view;
     in property <VitalsModel> vitals;
+    in property <[PeripheralItem]> peripherals;
     in property <bool> choice-open;
     in property <string> choice-title;
     in property <[ChoiceItem]> choice;
@@ -609,6 +610,8 @@ export component QuietSettings inherits Rectangle {
         height: 104px * u;
         vitals: root.vitals;
         crumb: page == "" ? "Ayarlar" : "Ayarlar  /  " + section-label;
+        peripherals: root.peripherals;
+        lift: root.camera.flight;
     }
 
     SettingsEmblem {

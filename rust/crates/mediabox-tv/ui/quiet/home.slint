@@ -1,4 +1,4 @@
-import { AppTile, VitalsModel } from "../components.slint";
+import { AppTile, VitalsModel, PeripheralItem } from "../components.slint";
 import { PointerTarget, PointerPanArea, PanState } from "../pointer.slint";
 import { Quiet } from "core.slint";
 import { QuietMotion, QuietCurves, QuietCam, QuietReach, QuietDeck, QuietDecks } from "motion.slint";
@@ -175,6 +175,7 @@ component NameBlock inherits Rectangle {
 export component QuietHome inherits Rectangle {
     in property <[AppTile]> apps;
     in property <VitalsModel> vitals;
+    in property <[PeripheralItem]> peripherals;
     in property <int> focus-col;
     // The screen the panel showed before this one (src/main.rs, `show`):
     // back from the settings, their emblem flies home into its scene.
@@ -370,6 +371,8 @@ export component QuietHome inherits Rectangle {
         height: 104px * u;
         vitals: root.vitals;
         details: true;
+        peripherals: root.peripherals;
+        lift: root.camera.flight;
     }
 
     // ---- the applications

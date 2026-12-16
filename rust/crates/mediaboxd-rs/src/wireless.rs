@@ -1452,12 +1452,16 @@ fn info_battery(info: &str) -> Option<u8> {
 /// Three listings and an `info` only where one is needed -- a connected
 /// device, for its battery, and a device met for the first time, for its
 /// icon -- where this used to ask `info` of every device on every look.
-async fn device_list() -> Vec<Value> {
+///
+/// With them, whether bluez answered what is there and what is connected: a
+/// listing that failed reads as empty here, and is not "nothing connected".
+async fn device_list() -> (Vec<Value>, bool) {
     let (all, paired, connected) = tokio::join!(
         bctl(BT_QUERY, &["devices"]),
         bctl(BT_QUERY, &["devices", "Paired"]),
         bctl(BT_QUERY, &["devices", "Connected"]),
     );
+    let known = all.is_ok() && connected.is_ok();
     let addresses = |text: Result<String, String>| -> BTreeSet<String> {
         parse_devices(&text.unwrap_or_default())
             .into_iter()
@@ -1516,7 +1520,7 @@ async fn device_list() -> Vec<Value> {
             "inRange": false,
         }));
     }
-    devices
+    (devices, known)
 }
 
 async fn bluetooth_blocked() -> Option<bool> {
@@ -1673,20 +1677,21 @@ async fn start_search() -> Result<(), String> {
 }
 
 pub async fn bluetooth_status() -> Value {
-    let controller = bctl(BT_QUERY, &["show"])
-        .await
-        .map(|text| parse_controller(&text))
-        .unwrap_or_else(|_| json!({}));
+    let shown = bctl(BT_QUERY, &["show"]).await;
+    let answered = shown.is_ok();
+    let controller = shown.map(|text| parse_controller(&text)).unwrap_or_else(|_| json!({}));
     let present = controller
         .get("address")
         .and_then(Value::as_str)
         .is_some_and(|address| !address.is_empty());
+    let (devices, known) = if present { device_list().await } else { (Vec::new(), answered) };
     json!({
         "present": present,
         "blocked": bluetooth_blocked().await,
         "controller": controller,
         "scanning": searching(),
-        "devices": if present { device_list().await } else { Vec::new() },
+        "devices": devices,
+        "devicesKnown": known,
     })
 }
 

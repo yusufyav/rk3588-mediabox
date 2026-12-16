@@ -41,6 +41,16 @@ impl Choice {
         }
     }
 
+    /// The line mark Quiet OS's power sheet draws for it (theme.slint `Icons`).
+    pub fn mark(self) -> &'static str {
+        match self {
+            Choice::Cancel => "back",
+            Choice::StandbyTelevision => "tv",
+            Choice::Restart => "restart",
+            Choice::Shutdown => "power",
+        }
+    }
+
     pub fn destructive(self) -> bool {
         matches!(self, Choice::Restart | Choice::Shutdown)
     }
@@ -62,11 +72,14 @@ pub const CHOICES: [Choice; 4] = [
     Choice::Shutdown,
 ];
 
-/// The power menu's rows, without the television's when CEC is off.
-pub fn choices(television: bool) -> Vec<Choice> {
+/// The power menu's rows, without the television's when CEC is off. Quiet
+/// OS's (`across`) has no "Vazgeç": its marks stand in a row and Back -- the
+/// remote's, the keyboard's, the mouse's -- is how it closes.
+pub fn choices(television: bool, across: bool) -> Vec<Choice> {
     CHOICES
         .into_iter()
         .filter(|choice| television || *choice != Choice::StandbyTelevision)
+        .filter(|choice| !across || *choice != Choice::Cancel)
         .collect()
 }
 
@@ -78,6 +91,9 @@ pub enum Sheet {
         /// Whether HDMI-CEC is on. Off, "Televizyonu kapat" is not on the
         /// sheet at all: it would only be refused.
         television: bool,
+        /// Quiet OS's: marks side by side, Left and Right between them, no
+        /// "Vazgeç" (`choices`).
+        across: bool,
     },
     Confirm {
         question: String,
@@ -121,11 +137,11 @@ pub enum Sheet {
 impl Sheet {
     #[cfg(test)]
     pub fn power() -> Self {
-        Self::power_with(true)
+        Self::power_with(true, false)
     }
 
-    pub fn power_with(television: bool) -> Self {
-        Sheet::Power { index: 0, television }
+    pub fn power_with(television: bool, across: bool) -> Self {
+        Sheet::Power { index: 0, television, across }
     }
 
     pub fn confirm(action: Action, question: &str) -> Self {
@@ -161,12 +177,13 @@ impl Sheet {
 
     pub fn step(&mut self, dx: i32, dy: i32) -> bool {
         match self {
-            Sheet::Power { index, television } => {
-                if dy == 0 {
+            Sheet::Power { index, television, across } => {
+                let along = if *across { dx } else { dy };
+                if along == 0 {
                     return false;
                 }
-                let count = choices(*television).len();
-                let next = (*index as i32 + dy).clamp(0, count as i32 - 1) as usize;
+                let count = choices(*television, *across).len();
+                let next = (*index as i32 + along).clamp(0, count as i32 - 1) as usize;
                 if next == *index {
                     return false;
                 }
@@ -214,8 +231,8 @@ impl Sheet {
     pub fn point(&mut self, at: usize) -> crate::pointer::Aim {
         use crate::pointer::Aim;
         let (index, count) = match self {
-            Sheet::Power { index, television } => {
-                let count = choices(*television).len();
+            Sheet::Power { index, television, across } => {
+                let count = choices(*television, *across).len();
                 (index, count)
             }
             Sheet::Resume { index, .. } | Sheet::Player { index, .. } => (index, 2),
@@ -235,8 +252,8 @@ impl Sheet {
     /// from a confirmation whose focus was deliberately moved to "Evet".
     pub fn press(&self) -> Press {
         match self {
-            Sheet::Power { index, television } => {
-                let choices = choices(*television);
+            Sheet::Power { index, television, across } => {
+                let choices = choices(*television, *across);
                 let choice = choices[(*index).min(choices.len() - 1)];
                 match choice.action() {
                     None => Press::Close,
@@ -310,7 +327,7 @@ mod tests {
     #[test]
     fn a_pointer_on_a_row_is_the_remote_on_it() {
         use crate::pointer::Aim;
-        let mut sheet = Sheet::power_with(true);
+        let mut sheet = Sheet::power_with(true, false);
         assert_eq!(sheet.point(0), Aim::Here);
         assert_eq!(sheet.point(1), Aim::Moved);
         assert_eq!(sheet.press(), Press::Do(Action::StandbyTelevision));
@@ -330,14 +347,14 @@ mod tests {
 
     #[test]
     fn with_cec_off_the_power_sheet_has_no_television_row() {
-        let mut sheet = Sheet::power_with(false);
+        let mut sheet = Sheet::power_with(false, false);
         let mut seen = vec![sheet.press()];
         while sheet.step(0, 1) {
             seen.push(sheet.press());
         }
         assert!(!seen.contains(&Press::Do(Action::StandbyTelevision)), "{seen:?}");
         assert_eq!(seen.len(), CHOICES.len() - 1);
-        let mut on = Sheet::power_with(true);
+        let mut on = Sheet::power_with(true, false);
         on.step(0, 1);
         assert_eq!(on.press(), Press::Do(Action::StandbyTelevision));
     }
@@ -453,6 +470,21 @@ mod tests {
         let mut sheet = Sheet::power();
         sheet.step(0, 1);
         assert_eq!(sheet.press(), Press::Do(Action::StandbyTelevision));
+    }
+
+    /// Quiet OS's menu: Left and Right walk it, Up and Down do not; no
+    /// "Vazgeç" among its buttons; and what ends the session still asks.
+    #[test]
+    fn quiet_s_power_menu_is_walked_sideways_and_still_asks() {
+        let mut sheet = Sheet::power_with(true, true);
+        assert_eq!(sheet.press(), Press::Do(Action::StandbyTelevision));
+        assert!(!sheet.step(0, 1), "not a column");
+        for asked in [Action::Restart, Action::Shutdown] {
+            assert!(sheet.step(1, 0));
+            assert!(matches!(sheet.press(), Press::Ask(action, _) if action == asked));
+        }
+        assert!(!sheet.step(1, 0), "the last button");
+        assert!(matches!(Sheet::power_with(false, true).press(), Press::Ask(Action::Restart, _)));
     }
 
     #[test]

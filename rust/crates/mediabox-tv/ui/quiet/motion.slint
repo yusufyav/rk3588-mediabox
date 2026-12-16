@@ -42,6 +42,11 @@ export global QuietMotion {
     // The launcher's marks move as their row is taken (marks.slint); off,
     // a mark is simply there. From Ayarlar > Arayüz ve Hareket.
     in-out property <bool> icons: true;
+    // The panel refreshes 30 times a second or fewer: a film's mode
+    // (src/main.rs, from the mode on the wire). Quiet OS's controls over the
+    // film -- the power menu -- keep their motion to light and fades then:
+    // a drawing turning or a button growing at 24 frames a second steps.
+    in-out property <bool> slow-panel: false;
     // The lab panel's own state, drawn by lab.slint.
     in-out property <bool> lab-open: false;
     in-out property <int> lab-row: 0;

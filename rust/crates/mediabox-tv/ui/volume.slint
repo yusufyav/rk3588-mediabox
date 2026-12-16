@@ -28,12 +28,26 @@ export component VolumeOsd inherits Rectangle {
     property <length> track-h: 455 * unit;
     property <int> shown-level: muted ? 0 : max(0, min(100, level));
 
+    // Under Quiet OS the same pill in its glass: a slate gradient with a
+    // hairline rim and the thin light along its top, the level in its warm
+    // ink, the fill champagne (quiet/materials.slint, `QuietSurface`).
+    in property <bool> quiet;
     width: 144 * unit;
     height: 822 * unit;
     border-radius: self.width / 2;
-    background: #1D2128f2;
+    background: quiet ? @linear-gradient(180deg, #171e25f5 0%, #10161cf5 100%) : #1D2128f2;
+    border-width: quiet ? 1px : 0px;
+    border-color: #d0dce224;
     opacity: shown ? 1 : 0;
     animate opacity { duration: shown ? 120ms : 300ms; easing: ease-out; }
+
+    if quiet: Rectangle {
+        x: parent.width * 0.3;
+        y: 1px;
+        width: parent.width * 0.4;
+        height: 1px;
+        background: @linear-gradient(90deg, #ffffff00 0%, #dfc9a552 50%, #ffffff00 100%);
+    }
 
     // The level.
     Rectangle {
@@ -42,12 +56,12 @@ export component VolumeOsd inherits Rectangle {
         width: circle;
         height: circle;
         border-radius: circle / 2;
-        background: #24282F;
+        background: quiet ? #ffffff08 : #24282F;
         Text {
             text: root.shown-level;
-            color: #DADCE0;
+            color: quiet ? #f1f0ee : #DADCE0;
             font-size: 40 * unit;
-            font-weight: 500;
+            font-weight: quiet ? 560 : 500;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -60,7 +74,7 @@ export component VolumeOsd inherits Rectangle {
         width: 12 * unit;
         height: track-h;
         border-radius: self.width / 2;
-        background: #303439;
+        background: quiet ? #65757d4d : #303439;
         Rectangle {
             x: 0;
             width: parent.width;
@@ -69,7 +83,7 @@ export component VolumeOsd inherits Rectangle {
             height: max(parent.width, parent.height * root.shown-level / 100);
             y: parent.height - self.height;
             border-radius: parent.border-radius;
-            background: root.bitstream && !root.muted ? #7f848c : #DADCE0;
+            background: root.bitstream && !root.muted ? (quiet ? #8b99a5 : #7f848c) : (quiet ? #dfc9a5 : #DADCE0);
             animate height { duration: 90ms; easing: ease-out; }
         }
     }
@@ -81,13 +95,13 @@ export component VolumeOsd inherits Rectangle {
         width: circle;
         height: circle;
         border-radius: circle / 2;
-        background: #24282F;
+        background: quiet ? #ffffff08 : #24282F;
         Icon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             name: root.muted || root.shown-level == 0 ? "speaker-muted" : "speaker";
             size: 48 * unit;
-            ink: #DADCE0;
+            ink: quiet ? #dccfb9 : #DADCE0;
         }
     }
 }

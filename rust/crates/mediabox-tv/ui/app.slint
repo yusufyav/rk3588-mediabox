@@ -15,6 +15,8 @@ import { Quiet } from "quiet/core.slint";
 import { QuietHome } from "quiet/home.slint";
 import { QuietSettings } from "quiet/settings.slint";
 import { QuietBar } from "quiet/controls.slint";
+import { QuietPowerSheet } from "quiet/power.slint";
+import { QuietDeviceToast } from "quiet/peripherals.slint";
 import { QuietMotion, QuietReach, QuietRig, QuietCam, QuietDeck, QuietDeckRig } from "quiet/motion.slint";
 import { QuietMotionLab } from "quiet/lab.slint";
 import { QuietIntro, QuietIntroScreen } from "quiet/intro.slint";
@@ -33,7 +35,7 @@ import { PointerHub, PointerPan, PointerArrow } from "pointer.slint";
 export { ContentDrag, AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace, Metrics }
 import {
     RailModel, PosterItem, AppTile, VitalsModel, TechRow, SettingRow, DiagGroup, SocView,
-    SheetRow, KeyCap, KeyRow, NpControl, TopBar, Sheet,
+    SheetRow, KeyCap, KeyRow, NpControl, TopBar, Sheet, PeripheralItem,
 } from "components.slint";
 
 export {
@@ -138,6 +140,13 @@ export component MediaBoxWindow inherits Window {
     in property <string> device-toast-title;
     in property <bool> device-toast-shown;
     in property <bool> device-toast-connected: true;
+    // Quiet OS's card for it (quiet/peripherals.slint): what the device is,
+    // its battery or -1, and a count that moves on each event.
+    in property <string> device-toast-kind;
+    in property <int> device-toast-battery: -1;
+    in property <int> device-toast-seq;
+    // The Bluetooth devices connected, for Quiet OS's home bar.
+    in property <[PeripheralItem]> peripherals;
     // The volume indicator, over everything.
     in property <bool> volume-shown;
     in property <int> volume-level;
@@ -738,6 +747,7 @@ export component MediaBoxWindow inherits Window {
             height: 100%;
             apps: root.apps;
             vitals: root.vitals;
+            peripherals: root.peripherals;
             focus-col: root.focus-col;
             came-from: root.came-from;
             camera: rig.view;
@@ -772,6 +782,7 @@ export component MediaBoxWindow inherits Window {
             title: root.settings-title;
             blurb: root.settings-blurb;
             vitals: root.vitals;
+            peripherals: root.peripherals;
             cooling: root.settings-cooling;
             cooling-view: root.settings-cooling-view;
             output: root.settings-output;
@@ -1008,13 +1019,6 @@ export component MediaBoxWindow inherits Window {
             text: notice;
         }
 
-        if sheet-open: Sheet {
-            title: root.sheet-title;
-            kind: root.sheet-kind;
-            rows: root.sheet-rows;
-            index: root.sheet-index;
-        }
-
         // On top of the film. `screen` is "film" while one is playing and no
         // other screen matches that, so nothing else is drawn and the panel is
         // the film, black where the film does not reach, and this.
@@ -1134,6 +1138,25 @@ export component MediaBoxWindow inherits Window {
             setup-focus: root.live-setup-focus;
         }
 
+        // A sheet is modal and takes the keys first (src/main.rs,
+        // `act_on_sheet`), so it is drawn over everything a screen has: the
+        // film's controls and Canlı TV's included. The power menu and its
+        // question under Quiet OS are their own scene (quiet/power.slint);
+        // every other sheet, and every sheet on the classic face, is `Sheet`.
+        property <bool> quiet-power: layout == "quiet" && (sheet-kind == "power" || sheet-kind == "power-confirm");
+        if sheet-open && !quiet-power: Sheet {
+            title: root.sheet-title;
+            kind: root.sheet-kind;
+            rows: root.sheet-rows;
+            index: root.sheet-index;
+        }
+        if sheet-open && quiet-power: QuietPowerSheet {
+            title: root.sheet-title;
+            kind: root.sheet-kind;
+            rows: root.sheet-rows;
+            index: root.sheet-index;
+        }
+
         // Last, so it is over the film and over every sheet.
         VolumeOsd {
             // 73 px in from the right edge of a 2160-line panel, centred top
@@ -1144,12 +1167,22 @@ export component MediaBoxWindow inherits Window {
             muted: root.volume-muted;
             bitstream: root.volume-bitstream;
             shown: root.volume-shown;
+            quiet: layout == "quiet";
         }
 
         // A Bluetooth device came or went. The very last thing drawn, so it is
         // over the film, the player's own panel and every sheet; always there,
         // so it leaves as smoothly as it came.
-        DeviceToast {
+        if layout == "quiet": QuietDeviceToast {
+            screen-width: root.width;
+            title: root.device-toast-title;
+            kind: root.device-toast-kind;
+            connected: root.device-toast-connected;
+            battery: root.device-toast-battery;
+            shown: root.device-toast-shown;
+            seq: root.device-toast-seq;
+        }
+        if layout != "quiet": DeviceToast {
             screen-width: root.width;
             title: root.device-toast-title;
             connected: root.device-toast-connected;
