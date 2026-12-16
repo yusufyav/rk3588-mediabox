@@ -408,6 +408,10 @@ fn compose(
     if let Some(sessions) = number(status, "/media/sessions") {
         playback.push(reading("Medya oturumu", format!("{sessions:.0}")));
     }
+    // Where the sound goes, by the name ALSA has for it.
+    if let Some(pcm) = string(status, "/audio/plan/device/pcm") {
+        playback.push(reading("Ses aygıtı (ALSA)", pcm));
+    }
     groups.push(Group {
         id: "playback",
         title: "Oynatma".into(),

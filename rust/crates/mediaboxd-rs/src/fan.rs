@@ -31,11 +31,11 @@
 //! the old one, flushed, and renamed over it.
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::staged::{Staged, read_if_there, stage};
 use mediabox_core::{FanBoardFix, FanCurve, FanCurveError, FanStatus};
 use serde_json::{Value, json};
 
@@ -158,9 +158,13 @@ impl FanController {
 
     /// Save a curve for the next boot.
     ///
-    /// The overlay first and the record of it second, so a curve reported as
-    /// saved is one whose file is on disk. Saving the curve that is already
-    /// saved writes nothing, and so does not make a reboot pending.
+    /// Both files, and a copy of the overlay to go back to, are written out
+    /// beside the old ones before either replaces one, so a full or read-only
+    /// disk changes nothing and going back writes nothing new. Then the overlay and
+    /// the record of it take their places; if the record cannot, the previous
+    /// overlay is put back -- a curve refused here is not the one the next
+    /// boot loads. Saving the curve that is already saved writes nothing, and
+    /// so does not make a reboot pending.
     pub fn set(&self, curve: FanCurve) -> Result<FanStatus, FanError> {
         // Checked here whatever the caller checked: this is the function that
         // writes the boot configuration.
@@ -182,18 +186,37 @@ impl FanController {
 
         let blob = curve_overlay(&node, &curve);
         let saved = read_state(&self.paths.state);
-        let on_disk = fs::read(self.paths.overlay_file()).ok();
+        // One that is there and cannot be read could not be put back.
+        let on_disk = read_if_there(&self.paths.overlay_file())
+            .map_err(|error| FanError::Write(format!("kayıtlı fan eğrisi okunamadı: {error}")))?;
         if on_disk.as_deref() == Some(blob.as_slice())
             && saved.as_ref().and_then(|state| state.curve.as_ref()) == Some(&curve)
         {
             return Ok(self.status());
         }
 
-        write_atomically(&self.paths.overlay_file(), &blob)
-            .map_err(|error| FanError::Write(format!("fan eğrisi yazılamadı: {error}")))?;
-        write_state(&self.paths, Some(&curve)).map_err(|error| {
-            FanError::Write(format!("fan eğrisi yazıldı ama kaydı tutulamadı: {error}"))
-        })?;
+        let overlay = self.paths.overlay_file();
+        let unwritten = |error: io::Error| FanError::Write(format!("fan eğrisi yazılamadı: {error}"));
+        let record = stage_state(&self.paths, &curve).map_err(unwritten)?;
+        let previous = on_disk
+            .map(|bytes| stage(&overlay, "previous", MODE, &bytes))
+            .transpose()
+            .map_err(unwritten)?;
+        let staged = stage(&overlay, "next", MODE, &blob).map_err(unwritten)?;
+        staged.replace().map_err(unwritten)?;
+        if let Err(error) = record.replace() {
+            let undone = match previous {
+                Some(previous) => previous.replace(),
+                None => fs::remove_file(&overlay),
+            };
+            return Err(FanError::Write(match undone {
+                Ok(()) => format!("fan eğrisinin kaydı tutulamadı, önceki eğri korundu: {error}"),
+                Err(undo) => format!(
+                    "fan eğrisinin kaydı tutulamadı ({error}) ve önceki eğri geri konamadı ({undo}); \
+                     sonraki açılışta yeni eğri yüklenebilir"
+                ),
+            }));
+        }
         eprintln!(
             "mediaboxd.fan curve saved profile={:?} levels={:?}",
             curve.profile,
@@ -546,7 +569,7 @@ fn read_state(path: &Path) -> Option<Saved> {
     Some(Saved { curve, boot_id })
 }
 
-fn write_state(paths: &FanPaths, curve: Option<&FanCurve>) -> io::Result<()> {
+fn stage_state(paths: &FanPaths, curve: &FanCurve) -> io::Result<Staged> {
     if let Some(parent) = paths.state.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -554,41 +577,12 @@ fn write_state(paths: &FanPaths, curve: Option<&FanCurve>) -> io::Result<()> {
         "curve": curve,
         "boot_id": read_trimmed(&paths.boot_id),
     });
-    write_atomically(&paths.state, format!("{record:#}\n").as_bytes())
+    stage(&paths.state, "next", MODE, format!("{record:#}\n").as_bytes())
 }
 
-/// The new contents beside the old, flushed, then renamed over it: whoever
-/// reads the file -- the boot loader included -- sees one or the other.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let temporary = dir.join(format!(".{}.next", name.to_string_lossy()));
-    let written = (|| {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        // Readable by the boot loader and by anybody inspecting /boot, as the
-        // installer's own overlays are; the daemon's umask would say 0640.
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written?;
-    sync_dir(dir);
-    Ok(())
-}
-
-fn sync_dir(dir: &Path) {
-    if let Ok(dir) = fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
-}
+/// Readable by the boot loader and by anybody inspecting /boot, as the
+/// installer's own overlays are; the daemon's umask would say 0640.
+const MODE: u32 = 0o644;
 
 // ------------------------------------------------------------- the overlay
 
@@ -737,6 +731,7 @@ impl Fdt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use mediabox_core::{FanPoint, FanProfile};
     use std::os::unix::fs::symlink;
 
@@ -1087,6 +1082,47 @@ mod tests {
         assert_eq!(error.code(), "FAN_WRITE_ERROR");
         assert_eq!(fs::read(board.paths.overlay_file()).unwrap(), before);
         assert_eq!(controller.status().configured, Some(custom()));
+    }
+
+    /// The record cannot be written, or cannot take its place: the save is
+    /// refused, and the next boot loads the curve the record still names.
+    #[test]
+    fn a_curve_whose_record_fails_is_not_left_for_the_next_boot() {
+        let cool = FanCurve::preset(FanProfile::Cool).unwrap();
+        let board = Board::plus();
+        let controller = board.controller();
+        controller.set(custom()).unwrap();
+        let before = fs::read(board.paths.overlay_file()).unwrap();
+        let next = board.paths.state.with_file_name(format!(
+            ".{}.next",
+            board.paths.state.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir(&next).unwrap();
+        assert_eq!(controller.set(cool.clone()).unwrap_err().code(), "FAN_WRITE_ERROR");
+        assert_eq!(fs::read(board.paths.overlay_file()).unwrap(), before);
+        assert_eq!(controller.status().configured, Some(custom()));
+        fs::remove_dir(&next).unwrap();
+
+        // Written, and its place taken by something it cannot replace.
+        fs::remove_file(&board.paths.state).unwrap();
+        fs::create_dir_all(board.paths.state.join("in the way")).unwrap();
+        let error = controller.set(cool.clone()).unwrap_err();
+        assert!(error.to_string().contains("önceki eğri korundu"), "{error}");
+        assert_eq!(fs::read(board.paths.overlay_file()).unwrap(), before);
+        assert!(!next.exists());
+        assert_eq!(fs::read_dir(&board.paths.overlay_dir).unwrap().count(), 1);
+
+        // An overlay that is there and cannot be read is not taken for none.
+        let blind = Board::plus();
+        fs::create_dir(blind.paths.overlay_file()).unwrap();
+        assert!(blind.controller().set(cool.clone()).is_err());
+        assert!(blind.paths.overlay_file().is_dir() && !blind.paths.state.exists());
+
+        // And on a board with no curve yet, none is left behind.
+        let clean = Board::plus();
+        fs::create_dir_all(clean.paths.state.join("in the way")).unwrap();
+        assert!(clean.controller().set(cool).is_err());
+        assert!(!clean.paths.overlay_file().exists());
     }
 
     // ------------------------------------------------------------ resetting

@@ -1,6 +1,6 @@
 import { Theme, Metrics } from "theme.slint";
 import { PointerTarget, PointerClose, PointerHub, PointerPanArea, PanState } from "pointer.slint";
-import { Dialog, ActionButton, SettingCard } from "kit.slint";
+import { Dialog, DialogTitle, ActionButton, SettingCard } from "kit.slint";
 import { ReferenceIcon } from "reference-icons.slint";
 
 // One shelf item, as the interface needs it. Everything expensive — the
@@ -225,7 +225,7 @@ export component Keyboard inherits VerticalLayout {
             border-width: on || Theme.quiet ? 0px : 1px;
             border-color: wide ? #ffffff2a : #ffffff1c;
 
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
+            animate background { duration: Theme.t-key; easing: Theme.ease; }
 
             // A soft ring under the focused key, so it reads as lifted rather
             // than merely inverted.
@@ -1430,12 +1430,9 @@ export component Sheet inherits Dialog {
 
     panel-w: Metrics.sheet-w;
 
-    Text {
+    DialogTitle {
+        ask: kind == "confirm" || kind == "power-confirm" ? "ONAY" : "SEÇİN";
         text: root.title;
-        color: Theme.text;
-        font-size: Metrics.t-section;
-        font-weight: Theme.quiet ? 560 : 750;
-        wrap: word-wrap;
     }
 
     if kind == "confirm" || kind == "power-confirm": HorizontalLayout {

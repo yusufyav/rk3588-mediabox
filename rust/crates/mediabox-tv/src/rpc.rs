@@ -12,6 +12,7 @@
 //! command.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -23,6 +24,17 @@ pub const DEFAULT_SOCKET: &str = "/run/mediabox/mediaboxd.sock";
 /// The daemon refuses a request over 64 KiB, so a reply larger than that is a
 /// bug on one side or the other rather than something to keep reading.
 const MAX_LINE: u64 = 1024 * 1024;
+
+/// How long the questions asked on a timer wait for their answer. Measured on
+/// the Plus they take 20 to 110 ms; these are where a control plane that has
+/// stopped answering is told from a slow one, so that what asks every second
+/// does not leave a thread behind for each time it asked.
+const CAPTION_DEADLINE: Duration = Duration::from_secs(3);
+const FILM_DEADLINE: Duration = Duration::from_secs(10);
+/// `status` asks Kodi (2 s) and the media worker (30 s) in turn, and answers
+/// without them: longer than both, so a worker that hangs does not take the
+/// machine's own readings with it.
+const MACHINE_DEADLINE: Duration = Duration::from_secs(40);
 
 #[derive(Debug)]
 pub enum Error {
@@ -68,6 +80,20 @@ impl Client {
     pub fn new(socket: impl AsRef<Path>) -> Self {
         Self {
             socket: socket.as_ref().to_path_buf(),
+        }
+    }
+
+    /// A question asked again and again, or drawn from while it is fresh: one
+    /// not answered by then is given up on, and the next one asked. A request
+    /// that changes something, or that fans out to addons and radios, is not
+    /// one of these: only its own answer says whether it was done.
+    async fn ask(&self, deadline: Duration, request: Value) -> Result<Value> {
+        match tokio::time::timeout(deadline, self.call(request)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{} saniyede yanıt gelmedi", deadline.as_secs()),
+            ))),
         }
     }
 
@@ -304,12 +330,30 @@ impl Client {
     }
 
     pub async fn status_here(&self) -> Result<Value> {
-        self.call(json!({"command": "media_status_here"})).await
+        self.ask(FILM_DEADLINE, json!({"command": "media_status_here"})).await
     }
 
     /// The subtitle line on screen now, asked several times a second.
     pub async fn subtitle_text_here(&self) -> Result<Value> {
-        self.call(json!({"command": "media_subtitle_text_here"})).await
+        self.ask(CAPTION_DEADLINE, json!({"command": "media_subtitle_text_here"})).await
+    }
+
+    /// The settings the control plane keeps for subtitles and sound, which it
+    /// answers without its player. One from before it could is asked for the
+    /// film's whole status, which has them too.
+    pub async fn subtitle_settings(&self) -> Result<Value> {
+        match self.ask(FILM_DEADLINE, json!({"command": "subtitle_settings"})).await {
+            Err(Error::Refused { .. }) => self.status_here().await,
+            answer => answer,
+        }
+    }
+
+    /// One of them, chosen: answered once it is kept. Given up on as a
+    /// question is, and then read back: the choices behind it are not to
+    /// wait for ever. A control plane from before that puts it on the film
+    /// first, which can take as long as the media worker does.
+    pub async fn keep_setting(&self, request: Value) -> Result<Value> {
+        self.ask(MACHINE_DEADLINE, request).await
     }
 
     pub async fn transport_here(&self, action: Value) -> Result<Value> {
@@ -326,7 +370,7 @@ impl Client {
     }
 
     pub async fn kodi_status(&self) -> Result<Value> {
-        self.call(json!({"command": "kodi_status"})).await
+        self.ask(MACHINE_DEADLINE, json!({"command": "kodi_status"})).await
     }
 
     pub async fn kodi_play_pause(&self) -> Result<Value> {
@@ -395,13 +439,6 @@ impl Client {
         self.call(json!({"command": "fan_curve_reset"})).await
     }
 
-    /// The HDMI-CEC panel, kept and put into effect. The answer is the CEC
-    /// status as it is after the change.
-    pub async fn cec_settings_set(&self, settings: mediabox_core::CecSettings) -> Result<Value> {
-        self.call(json!({"command": "cec_settings_set", "settings": settings}))
-            .await
-    }
-
     /// The live receiver's startup method, kept for the next receiver. The
     /// answer is the method as the daemon kept it.
     pub async fn live_startup_policy_set(&self, policy: mediabox_core::LiveReceiverStartupPolicy) -> Result<Value> {
@@ -414,11 +451,6 @@ impl Client {
         self.call(json!({"command": "live_signal_tolerance_set", "tolerance": tolerance})).await
     }
 
-    pub async fn leds_set(&self, mode: mediabox_core::LedMode) -> Result<Value> {
-        self.call(json!({"command": "leds_set", "mode": mode}))
-            .await
-    }
-
     /// Restart or shut the appliance down. Called from exactly one place — a
     /// confirmation the viewer moved the focus onto and pressed — and the
     /// request body is a two-valued enum on both sides of the socket.
@@ -428,7 +460,7 @@ impl Client {
     }
 
     pub async fn status(&self) -> Result<Value> {
-        self.call(json!({"command": "status"})).await
+        self.ask(MACHINE_DEADLINE, json!({"command": "status"})).await
     }
 
     // ------------------------------------------------------------ the radios
@@ -510,7 +542,7 @@ impl Client {
 
     /// What this box can run, and which of them owns the television.
     pub async fn applications(&self) -> Result<crate::model::DisplayStatus> {
-        self.typed(json!({"command": "applications"})).await
+        Ok(serde_json::from_value(self.ask(MACHINE_DEADLINE, json!({"command": "applications"})).await?)?)
     }
 
     /// Put one application on the television. This interface is itself one of
@@ -521,7 +553,7 @@ impl Client {
     }
 
     pub async fn diagnostics(&self) -> Result<Value> {
-        self.call(json!({"command": "diagnostics"})).await
+        self.ask(MACHINE_DEADLINE, json!({"command": "diagnostics"})).await
     }
 
     /// Sign in to a Stremio account.
@@ -558,4 +590,87 @@ struct Envelope {
 struct WireError {
     code: String,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control plane that takes the question and never answers it: the
+    /// question ends, and says why.
+    #[tokio::test]
+    async fn a_question_never_answered_is_given_up_on() {
+        let path = std::env::temp_dir().join(format!("mediabox-tv-rpc-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let client = Client::new(&path);
+        match client.ask(Duration::from_millis(50), json!({"command": "status"})).await {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("{other:?}"),
+        }
+        held.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A refusal reaches the screens as the daemon's own words: what a
+    /// channel setup, HDMI-CEC, light or television command that failed says.
+    #[tokio::test]
+    async fn a_refusal_is_the_daemons_own_words() {
+        let path = std::env::temp_dir().join(format!("mediabox-tv-refusal-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let answer = json!({"ok": false, "error": {"code": "live_scan_failed", "message": "liste yazılamadı"}});
+            stream.get_mut().write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+        });
+        let error = Client::new(&path).call(json!({"command": "live_diseqc_set", "port": 1})).await.unwrap_err();
+        assert_eq!(error.to_string(), "liste yazılamadı");
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The settings are read without the player where the control plane can,
+    /// and from the film's status where it is too old to.
+    #[tokio::test]
+    async fn the_settings_are_read_from_either_control_plane() {
+        use tokio::io::AsyncReadExt;
+        for knows in [true, false] {
+            let path = std::env::temp_dir().join(format!("mediabox-tv-settings-{knows}-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let daemon = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                while asked.len() < if knows { 1 } else { 2 } {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut line = vec![0; 512];
+                    let read = stream.read(&mut line).await.unwrap();
+                    let command = serde_json::from_slice::<Value>(&line[..read]).unwrap()["command"].clone();
+                    let answer = if command == "subtitle_settings" && !knows {
+                        json!({"ok": false, "error": {"code": "INVALID_REQUEST", "message": "unknown variant"}})
+                    } else {
+                        json!({"ok": true, "result": {"audio_language": "tr"}})
+                    };
+                    stream.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+                    asked.push(command);
+                }
+                asked
+            });
+            let settings = Client::new(&path).subtitle_settings().await.unwrap();
+            assert_eq!(settings["audio_language"], "tr");
+            let asked = daemon.await.unwrap();
+            assert_eq!(asked[0], "subtitle_settings");
+            assert_eq!(asked.get(1).is_some_and(|command| command == "media_status_here"), !knows);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

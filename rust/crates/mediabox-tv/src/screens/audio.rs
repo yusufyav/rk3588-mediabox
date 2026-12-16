@@ -515,7 +515,9 @@ impl Audio {
             note,
             current_title: device.map(|device| device.label.clone()).unwrap_or_else(|| "Ses gitmiyor".into()),
             current_line: device
-                .map(|device| format!("{} · {}", device.kind.label(), device.pcm))
+                // What it is, not what ALSA calls it: that is on the
+                // diagnostics (diagnostics.rs, "Oynatma").
+                .map(|device| device.kind.label().to_string())
                 .unwrap_or_default(),
             current_badges: badges,
             current_rows: rows,

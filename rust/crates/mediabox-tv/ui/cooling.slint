@@ -1,6 +1,6 @@
 import { PointerTarget, PointerShield, PointerSwallow, PointerClose } from "pointer.slint";
 import { Theme, Metrics } from "theme.slint";
-import { FocusRing, StateNote } from "kit.slint";
+import { FocusRing, StateNote, ActionButton, Dialog, DialogTitle } from "kit.slint";
 import { CoolingStrip } from "quiet/instruments.slint";
 
 // The fan curve editor: what the SoC and the fan are doing, the curve as a
@@ -105,51 +105,6 @@ export struct CoolingView {
     duty-at: float,
 }
 
-// A button: the settings language's warm outline when the remote is on it,
-// faint when it cannot be pressed.
-component Button inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    in property <bool> focused;
-    in property <bool> primary;
-    // Pointed at, where the page gives it a zone (ui/pointer.slint).
-    in property <string> pointer-zone;
-    in property <int> pointer-index;
-    in property <length> font: Metrics.t-secondary;
-    property <bool> lit: primary && enabled;
-    height: Metrics.button-h;
-    min-width: txt.preferred-width + Metrics.button-h * 1.1;
-    border-radius: self.height / 2;
-    background: lit ? (focused ? #ffc766 : Theme.focus.with-alpha(0.9))
-        : (focused ? Theme.s-card-hi : (enabled ? Theme.s-card : transparent));
-    border-width: 1px;
-    border-color: lit || focused ? transparent : (enabled ? Theme.s-line : Theme.s-hairline);
-    animate background { duration: Theme.t-focus; easing: Theme.ease; }
-    txt := Text {
-        text: label;
-        color: lit ? Theme.accent-ink : (enabled ? (focused ? #ffffff : Theme.text) : Theme.dim);
-        font-size: font;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: no-wrap;
-    }
-    FocusRing {
-        width: 100%;
-        height: 100%;
-        radius: parent.height / 2;
-        on: focused;
-    }
-
-    // Not while it cannot be pressed: hover, focus and a click are refused
-    // as the remote's are.
-    if pointer-zone != "" && root.enabled: PointerTarget {
-        radius: root.border-radius;
-        zone: root.pointer-zone;
-        index: root.pointer-index;
-    }
-}
-
 // One reading of the strip along the top.
 component Reading inherits Rectangle {
     in property <string> label;
@@ -180,7 +135,7 @@ component Reading inherits Rectangle {
                 text: value;
                 color: Theme.text;
                 font-size: Metrics.root-font * 1.27;
-                font-weight: 800;
+                font-weight: Theme.w-heavy;
                 wrap: no-wrap;
             }
             if sub != "": Text {
@@ -220,7 +175,7 @@ component Cell inherits Rectangle {
             text: label;
             color: editing ? Theme.accent-ink : (focused ? #ffffff : (locked ? Theme.muted : Theme.text));
             font-size: Metrics.root-font * 0.95;
-            font-weight: 750;
+            font-weight: Theme.w-title;
             vertical-alignment: center;
             wrap: no-wrap;
         }
@@ -277,7 +232,7 @@ component RowButton inherits Rectangle {
         text: label;
         color: focused ? #ffffff : Theme.text;
         font-size: Metrics.root-font * 1.05;
-        font-weight: 800;
+        font-weight: Theme.w-heavy;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -371,7 +326,7 @@ export component CoolingPane inherits Rectangle {
         text: "Soğutma";
         color: Theme.text;
         font-size: rf * 1.5;
-        font-weight: 800;
+        font-weight: Theme.w-heavy;
         vertical-alignment: center;
     }
 
@@ -402,7 +357,7 @@ export component CoolingPane inherits Rectangle {
                     text: chip.label;
                     color: chip.focused && active-pane ? #ffffff : (chip.on ? Theme.text : Theme.muted);
                     font-size: rf * 0.9;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -489,7 +444,7 @@ export component CoolingPane inherits Rectangle {
                         text: view.state;
                         color: tone;
                         font-size: rf * 0.86;
-                        font-weight: 700;
+                        font-weight: Theme.w-strong;
                         vertical-alignment: center;
                     }
                 }
@@ -537,7 +492,7 @@ export component CoolingPane inherits Rectangle {
             text: "Fan eğrisi";
             color: Theme.text;
             font-size: rf;
-            font-weight: 750;
+            font-weight: Theme.w-title;
             vertical-alignment: center;
         }
         // The legend, right-aligned in the header. Given its own width: a
@@ -644,7 +599,7 @@ export component CoolingPane inherits Rectangle {
             text: "KISMA ≥ 75 °C";
             color: Theme.bad;
             font-size: rf * 0.66;
-            font-weight: 700;
+            font-weight: Theme.w-strong;
             letter-spacing: rf * 0.12;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -718,7 +673,7 @@ export component CoolingPane inherits Rectangle {
                     text: view.now-temperature;
                     color: #0a0c10;
                     font-size: rf * 0.77;
-                    font-weight: 800;
+                    font-weight: Theme.w-heavy;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -734,7 +689,7 @@ export component CoolingPane inherits Rectangle {
                     text: view.now-duty;
                     color: #0a0c10;
                     font-size: rf * 0.77;
-                    font-weight: 800;
+                    font-weight: Theme.w-heavy;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -779,7 +734,7 @@ export component CoolingPane inherits Rectangle {
                 text: view.callout;
                 color: view.callout-editing ? Theme.accent-ink : #0a0c10;
                 font-size: rf * 0.82;
-                font-weight: 800;
+                font-weight: Theme.w-heavy;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -817,7 +772,7 @@ export component CoolingPane inherits Rectangle {
             text: "Noktalar";
             color: Theme.text;
             font-size: rf;
-            font-weight: 750;
+            font-weight: Theme.w-title;
             vertical-alignment: center;
         }
         Text {
@@ -866,7 +821,7 @@ export component CoolingPane inherits Rectangle {
                 text: row.number;
                 color: Theme.dim;
                 font-size: rf * 0.86;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -955,7 +910,7 @@ export component CoolingPane inherits Rectangle {
             text: "Gelişmiş bilgiler";
             color: Theme.text;
             font-size: rf;
-            font-weight: 750;
+            font-weight: Theme.w-title;
             vertical-alignment: center;
         }
         for kv[i] in view.info: Rectangle {
@@ -977,7 +932,7 @@ export component CoolingPane inherits Rectangle {
                 text: kv.value;
                 color: kv.value == "Etkin" ? Theme.ok : (kv.value == "Ölçülemiyor" ? Theme.dim : Theme.text);
                 font-size: rf * 0.9;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 vertical-alignment: center;
             }
             Rectangle {
@@ -1008,7 +963,7 @@ export component CoolingPane inherits Rectangle {
         alignment: start;
         for act[i] in view.actions: VerticalLayout {
             alignment: center;
-            Button {
+            ActionButton {
                 label: act.label;
                 enabled: act.enabled;
                 focused: active-pane && act.focused;
@@ -1029,7 +984,37 @@ export component CoolingPane inherits Rectangle {
 
     // ------------------------------------------------------ restart question
 
-    if view.prompt: Rectangle {
+    if view.prompt && Theme.quiet: Dialog {
+        x: -root.x;
+        y: -root.y;
+        width: Metrics.vw;
+        height: Metrics.vh;
+        DialogTitle { ask: "ONAY"; text: "Fan eğrisi kaydedildi"; }
+        Text {
+            text: "Yeni eğri yeniden başlatıldıktan sonra etkin olacaktır.";
+            color: Theme.muted;
+            font-size: Metrics.t-secondary;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            padding-top: Metrics.row-gap;
+            spacing: Metrics.row-gap * 1.2;
+            alignment: start;
+            ActionButton {
+                label: "Şimdi yeniden başlat";
+                focused: view.prompt-focus == 0;
+                pointer-zone: "editor-confirm";
+                pointer-index: 0;
+            }
+            ActionButton {
+                label: "Daha sonra";
+                focused: view.prompt-focus == 1;
+                pointer-zone: "editor-confirm";
+                pointer-index: 1;
+            }
+        }
+    }
+    if view.prompt && !Theme.quiet: Rectangle {
         x: 0;
         y: 0;
         width: root.width;
@@ -1059,7 +1044,7 @@ export component CoolingPane inherits Rectangle {
                     text: "Fan eğrisi kaydedildi";
                     color: Theme.text;
                     font-size: rf * 1.45;
-                    font-weight: 800;
+                    font-weight: Theme.w-heavy;
                 }
                 Text {
                     text: "Yeni eğri yeniden başlatıldıktan sonra etkin olacaktır.";
@@ -1071,13 +1056,13 @@ export component CoolingPane inherits Rectangle {
                     padding-top: rf * 0.6;
                     spacing: rf * 0.64;
                     alignment: start;
-                    Button {
+                    ActionButton {
                         label: "Şimdi yeniden başlat";
                         focused: view.prompt-focus == 0;
                         pointer-zone: "editor-confirm";
                         pointer-index: 0;
                     }
-                    Button {
+                    ActionButton {
                         label: "Daha sonra";
                         focused: view.prompt-focus == 1;
                         pointer-zone: "editor-confirm";

@@ -671,10 +671,12 @@ impl Ethernet {
     /// Backspace on a keyboard: a digit while the pad is open.
     pub fn backspace(&mut self) -> bool {
         let Sheet::Entry(mut entry) = self.sheet.clone() else { return false };
-        entry.text.pop();
-        entry.error.clear();
+        let erased = entry.text.pop().is_some();
+        if erased {
+            entry.error.clear();
+        }
         self.sheet = Sheet::Entry(entry);
-        true
+        erased
     }
 
     /// Back. `None` when there is nothing for it to do here, so the page

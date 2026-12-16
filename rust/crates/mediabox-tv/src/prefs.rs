@@ -425,24 +425,45 @@ pub(crate) fn write_in_background<T: Serialize + Send + 'static>(path: PathBuf, 
     let job: WriteJob = Box::new(move || {
         if let Err(error) = write_now(&path, &value) {
             eprintln!("mediabox-tv.prefs could not write {}: {error}", path.display());
+            not_written(&error.to_string());
         }
     });
     if writer().send(job).is_err() {
         eprintln!("mediabox-tv.prefs preference writer has stopped");
+        not_written("yazıcı durdu");
     }
 }
 
-/// Returns once every write queued before it is on the disk: the writer
-/// runs jobs in order, so a job that only answers is behind all of them.
-#[cfg(test)]
-pub(crate) fn flush() {
+type Failed = Box<dyn Fn(&str) + Send + Sync>;
+static FAILED: std::sync::OnceLock<Failed> = std::sync::OnceLock::new();
+
+/// What to do about a choice that did not reach the disk: the interface says
+/// it. The choice is in force until the interface starts again. Called on
+/// the writer's thread; the first one given stays.
+pub fn on_failure(then: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = FAILED.set(Box::new(then));
+}
+
+fn not_written(error: &str) {
+    if let Some(then) = FAILED.get() {
+        then(error);
+    }
+}
+
+/// Returns once every write queued before it is on the disk, or `within` is
+/// over: the writer runs jobs in order, so a job that only answers is behind
+/// all of them.
+pub(crate) fn flush_within(within: std::time::Duration) -> bool {
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let job: WriteJob = Box::new(move || {
         let _ = done.send(());
     });
-    if writer().send(job).is_ok() {
-        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
-    }
+    writer().send(job).is_ok() && wait.recv_timeout(within).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn flush() {
+    flush_within(std::time::Duration::from_secs(10));
 }
 
 pub(crate) fn write_now<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -541,6 +562,19 @@ mod tests {
         }
         assert!(!path.with_extension("tmp").exists(), "no unfinished temp file");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A choice the disk does not take is said, with why.
+    #[test]
+    fn a_choice_that_cannot_be_written_is_said() {
+        use std::sync::{Arc, Mutex};
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = Arc::clone(&said);
+        on_failure(move |why| heard.lock().unwrap().push(why.to_string()));
+        let nowhere = std::env::temp_dir().join(format!("mediabox-tv-none-{}", std::process::id())).join("a/prefs.json");
+        write_in_background(nowhere, 1);
+        flush();
+        assert!(!said.lock().unwrap().is_empty());
     }
 
     /// Media and interface choices pressed faster than the disk, mixed:

@@ -82,6 +82,29 @@ fn account_api() -> MockServer {
     }))
 }
 
+/// Signed in where nothing can be written: the session holds until this
+/// process ends, and the store says so.
+#[test]
+fn a_session_that_cannot_be_written_is_told() {
+    let api = account_api();
+    let dir = Dir::new("unwritable");
+    let path = dir.0.join("stremio-session.json");
+    let client = StremioApi::new(&api.origin(), SessionStore::new(Some(path.to_str().unwrap())));
+    assert!(client.store.saved());
+    // Where the file is to be renamed to is a directory with something in it.
+    std::fs::create_dir_all(path.join("taken")).unwrap();
+    log::capture(|| {
+        client
+            .login(Some(&json!("viewer@example.invalid")), Some(&json!(PASSWORD)))
+            .unwrap()
+    });
+    assert_eq!(client.store.get().auth_key.as_deref(), Some(AUTH_KEY), "in force");
+    assert!(!client.store.saved());
+    std::fs::remove_dir_all(&path).unwrap();
+    log::capture(|| client.logout());
+    assert!(client.store.saved(), "nobody signed in, and no file that says otherwise");
+}
+
 #[test]
 fn login_writes_a_0600_session_file_and_logout_removes_it() {
     let api = account_api();

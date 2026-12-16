@@ -94,7 +94,7 @@ export component Account inherits Rectangle {
             text: "E-posta";
             color: focus-at == "email" ? Theme.text : Theme.dim;
             font-size: Metrics.text-label;
-            font-weight: 700;
+            font-weight: Theme.w-strong;
         }
 
         Rectangle {
@@ -107,7 +107,7 @@ export component Account inherits Rectangle {
             border-width: focused || active ? 2px : 1px;
             border-color: focused ? Theme.focus-ring : (active ? #ffffff40 : Theme.line);
 
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
+            animate background { duration: Theme.t-key; easing: Theme.ease; }
 
             if email == "": Text {
                 x: Metrics.root-font * (Theme.quiet ? 1.1 : 0.7);
@@ -116,7 +116,7 @@ export component Account inherits Rectangle {
                 text: "ornek@eposta.com";
                 color: focused ? #0a0c1099 : Theme.dim;
                 font-size: Metrics.root-font * 1.0;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 vertical-alignment: center;
                 overflow: elide;
                 wrap: no-wrap;
@@ -135,7 +135,7 @@ export component Account inherits Rectangle {
                     text: email-before;
                     color: focused ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 1.0;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     vertical-alignment: center;
                     wrap: no-wrap;
                 }
@@ -158,7 +158,7 @@ export component Account inherits Rectangle {
                     text: email-after;
                     color: focused ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 1.0;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     vertical-alignment: center;
                     wrap: no-wrap;
                 }
@@ -170,7 +170,7 @@ export component Account inherits Rectangle {
             text: "Parola";
             color: focus-at == "password" ? Theme.text : Theme.dim;
             font-size: Metrics.text-label;
-            font-weight: 700;
+            font-weight: Theme.w-strong;
         }
 
         Rectangle {
@@ -184,7 +184,7 @@ export component Account inherits Rectangle {
             border-width: focused || active ? 2px : 1px;
             border-color: focused ? Theme.focus-ring : (active ? #ffffff40 : Theme.line);
 
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
+            animate background { duration: Theme.t-key; easing: Theme.ease; }
 
             // The switch that turns the bullets into letters. Inside the
             // field's own box, reached by walking the caret off its right-hand
@@ -199,12 +199,12 @@ export component Account inherits Rectangle {
                 background: on ? (Theme.quiet ? #f2e5d0 : #ffffff) : #ffffff14;
                 border-width: on ? 0px : 1px;
                 border-color: #ffffff2a;
-                animate background { duration: Theme.focus-in; easing: Theme.ease; }
+                animate background { duration: Theme.t-key; easing: Theme.ease; }
                 Text {
                     text: show ? "Gizle" : "Göster";
                     color: on ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 0.72;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                 }
                 PointerTarget { zone: "account-form"; index: 2; }
             }
@@ -217,7 +217,7 @@ export component Account inherits Rectangle {
                 text: "••••••••";
                 color: focused ? #0a0c1099 : Theme.dim;
                 font-size: Metrics.root-font * 1.0;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 vertical-alignment: center;
                 overflow: elide;
                 wrap: no-wrap;
@@ -234,7 +234,7 @@ export component Account inherits Rectangle {
                     text: secret-before;
                     color: focused ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 1.0;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     vertical-alignment: center;
                     wrap: no-wrap;
                 }
@@ -257,7 +257,7 @@ export component Account inherits Rectangle {
                     text: secret-after;
                     color: focused ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 1.0;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     vertical-alignment: center;
                     wrap: no-wrap;
                 }
@@ -288,7 +288,7 @@ export component Account inherits Rectangle {
             border-width: focused ? 2px : 1px;
             border-color: focused ? Theme.focus-ring : Theme.line-soft;
 
-            animate background { duration: Theme.focus-in; easing: Theme.ease; }
+            animate background { duration: Theme.t-key; easing: Theme.ease; }
 
             Text {
                 width: 100%;
@@ -296,7 +296,7 @@ export component Account inherits Rectangle {
                 text: submit-label;
                 color: focused ? #0a0c10 : (submit-ready ? Theme.text : Theme.muted);
                 font-size: Metrics.root-font * 1.02;
-                font-weight: 760;
+                font-weight: Theme.quiet ? 560 : 760;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }

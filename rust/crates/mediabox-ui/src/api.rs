@@ -144,7 +144,7 @@ pub fn fan_curve_set(curve: &mediabox_core::FanCurve) -> Value {
     }
 }
 
-/// Back to the board's own curve from the next boot on.
+/// Back to the product's default curve from the next boot on.
 pub fn fan_curve_reset() -> Value {
     json!({"command": "fan_curve_reset"})
 }

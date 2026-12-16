@@ -215,6 +215,44 @@ impl ManualForm {
     }
 }
 
+/// The manual form's number pad, laid out as the Ethernet address pad is
+/// without its dot: three digits a row, then Sil, 0 and Tamam.
+pub const ENTRY_PAD: [[&str; 3]; 4] = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["Sil", "0", "Tamam"]];
+
+/// The longest number the form takes (`setup_digit`).
+const ENTRY_MAX: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberEntry {
+    /// `Frequency` or `SymbolRate`.
+    pub row: SetupRow,
+    pub text: String,
+    /// The pad's key the remote is on: (row, column) of `ENTRY_PAD`.
+    pub key: (usize, usize),
+    /// Nothing typed since it opened: the first digit starts the number
+    /// over, as a digit key on the row does (`setup_digit`).
+    pub fresh: bool,
+}
+
+impl NumberEntry {
+    fn digit(&mut self, digit: &str) {
+        if std::mem::take(&mut self.fresh) {
+            self.text.clear();
+        }
+        if self.text.len() < ENTRY_MAX {
+            self.text.push_str(digit);
+        }
+    }
+}
+
+/// What a refused setting was before it was changed: a switch's value as
+/// the request had it the other way round, or the DiSEqC port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Flag(bool),
+    Port(Option<u8>),
+}
+
 /// A row of the setup's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupRow {
@@ -246,6 +284,13 @@ pub enum SetupRow {
 pub struct Setup {
     pub stage: SetupStage,
     pub focus: usize,
+    /// The number pad over the manual form, for a remote without digits or
+    /// a pointer: what it is typing into and what has been typed. Only the
+    /// manual form's (`pad`): a stage that changes under it leaves it shut.
+    pub entry: Option<NumberEntry>,
+    /// A setting of this row the control plane did not keep: said on the
+    /// row until the row is changed again.
+    pub refused: Option<SetupRow>,
     pub manual: ManualForm,
     /// The scan on, or last, is the whole satellite's.
     pub satellite: bool,
@@ -346,7 +391,8 @@ pub enum Effect {
     /// The manual scan of a transponder.
     Scan { source: Option<LiveSource>, add_only: bool, free_only: bool, scrambled_only: bool, keep: LiveScanKeep },
     ChannelsClear,
-    Diseqc(Option<u8>),
+    /// The port chosen, and the one before it to put back if it is refused.
+    Diseqc { port: Option<u8>, before: Option<u8> },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -390,6 +436,8 @@ pub enum LiveTarget {
     Setup(usize),
     /// A button of the setup's card.
     Action(usize),
+    /// A key of the manual form's number pad: (row, column).
+    Entry(usize, usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -535,6 +583,8 @@ impl Live {
                 adopted: false,
                 add_only: false,
                 confirm_clear: false,
+                refused: None,
+                entry: None,
                 cleared: None,
                 signal: None,
                 kinds: [0; 3],
@@ -609,8 +659,14 @@ impl Live {
 
     /// Take the channel list and guide the control plane answered.
     pub fn set_channels(&mut self, channels: Vec<LiveChannel>) {
+        // The number entry's candidates are indices: read again against the
+        // new list, the one chosen kept if it is still there.
+        let chosen = self.keypad_choice();
         self.channels = channels;
         self.loaded = true;
+        if !self.keypad.typed.is_empty() {
+            self.match_typed(chosen);
+        }
         let known: BTreeSet<u16> = self.channels.iter().map(|c| c.service_id).collect();
         self.recent.retain(|sid| known.contains(sid));
         if !self.groups().contains(&self.group) {
@@ -621,6 +677,7 @@ impl Live {
     /// Open the channel setup at its menu; a search under way is shown as
     /// it is.
     pub fn open_setup(&mut self) {
+        self.setup.entry = None;
         if !self.tkgs.updating {
             self.setup.stage = SetupStage::Menu;
             self.setup.focus = 0;
@@ -713,8 +770,36 @@ impl Live {
         }
     }
 
+    /// A setting the control plane did not keep: the one before it back on
+    /// its row, and the row says so.
+    pub fn setting_refused(&mut self, row: SetupRow, before: Refused) {
+        match before {
+            Refused::Flag(flag) => match row {
+                SetupRow::TkgsMode => self.tkgs.off = flag,
+                SetupRow::Ordering => self.tkgs.hd_first = flag,
+                SetupRow::Categories => self.tkgs.categories_hidden = !flag,
+                _ => {}
+            },
+            Refused::Port(port) => self.tkgs.diseqc_port = port,
+        }
+        self.setup.refused = Some(row);
+    }
+
+    /// The number pad, when it is open over the manual form on the screen.
+    pub fn pad(&self) -> Option<&NumberEntry> {
+        self.setup.entry.as_ref().filter(|_| self.layer == Layer::Setup && self.setup.stage == SetupStage::Manual)
+    }
+
     /// A row's label and value.
     pub fn setup_row_text(&self, row: SetupRow) -> (&'static str, String) {
+        let (label, value) = self.setup_row_kept(row);
+        if self.setup.refused == Some(row) {
+            return (label, format!("{value} · kaydedilemedi"));
+        }
+        (label, value)
+    }
+
+    fn setup_row_kept(&self, row: SetupRow) -> (&'static str, String) {
         let form = &self.setup.manual;
         let number = |typed: &str, unit: &str| if typed.is_empty() { "—".to_string() } else { format!("{typed} {unit}") };
         match row {
@@ -788,6 +873,7 @@ impl Live {
     }
 
     fn open_manual(&mut self) {
+        self.setup.entry = None;
         // It starts on the channel on now's transponder, else the first the
         // list has; what was typed last time stays.
         if self.setup.manual.frequency.is_empty() {
@@ -850,9 +936,58 @@ impl Live {
                 InputAction::Back | InputAction::Ok => Effect::TkgsCancel,
                 _ => Effect::Nothing,
             },
+            SetupStage::Manual if self.pad().is_some() => self.entry_key(action),
             SetupStage::Menu | SetupStage::Settings | SetupStage::Satellite | SetupStage::Manual => self.setup_list_key(action, at),
             _ => self.setup_card_key(action, at),
         }
+    }
+
+    /// The number pad: the arrows walk it and stop at its edges, Ok presses
+    /// the key, a digit key types; Tamam puts the number in its row, Back
+    /// leaves the row as it was.
+    fn entry_key(&mut self, action: InputAction) -> Effect {
+        let Some(entry) = self.setup.entry.as_mut() else { return Effect::Nothing };
+        if let Some(digit) = action.digit() {
+            entry.digit(&digit.to_string());
+            return Effect::Paint;
+        }
+        let (row, col) = entry.key;
+        entry.key = match action {
+            InputAction::Up => (row.saturating_sub(1), col),
+            InputAction::Down => ((row + 1).min(ENTRY_PAD.len() - 1), col),
+            InputAction::Left => (row, col.saturating_sub(1)),
+            InputAction::Right => (row, (col + 1).min(ENTRY_PAD[row].len() - 1)),
+            InputAction::Back => {
+                self.setup.entry = None;
+                return Effect::Paint;
+            }
+            InputAction::Ok => return self.entry_press(),
+            _ => return Effect::Nothing,
+        };
+        Effect::Paint
+    }
+
+    fn entry_press(&mut self) -> Effect {
+        let Some(entry) = self.setup.entry.as_mut() else { return Effect::Nothing };
+        let (row, col) = entry.key;
+        match ENTRY_PAD[row][col] {
+            "Sil" => {
+                entry.fresh = false;
+                entry.text.pop();
+            }
+            "Tamam" => {
+                let entry = self.setup.entry.take().expect("the pad is open");
+                let form = &mut self.setup.manual;
+                match entry.row {
+                    SetupRow::Frequency => form.frequency = entry.text,
+                    _ => form.symbol_rate = entry.text,
+                }
+                // The next digit typed on the row adds to it.
+                form.fresh = false;
+            }
+            digit => entry.digit(digit),
+        }
+        Effect::Paint
     }
 
     fn setup_list_key(&mut self, action: InputAction, at: Instant) -> Effect {
@@ -884,7 +1019,12 @@ impl Live {
                 SetupStage::Satellite => self.setup_menu(SetupRow::Satellite),
                 _ => self.leave_setup(at),
             },
-            InputAction::Ok | InputAction::Left | InputAction::Right => self.setup_row_act(row, action),
+            InputAction::Ok | InputAction::Left | InputAction::Right => {
+                if self.setup.refused == Some(row) {
+                    self.setup.refused = None;
+                }
+                self.setup_row_act(row, action)
+            }
             _ => Effect::Nothing,
         }
     }
@@ -969,10 +1109,19 @@ impl Live {
                 let order = [None, Some(0), Some(1), Some(2), Some(3)];
                 let at = order.iter().position(|p| *p == self.tkgs.diseqc_port).unwrap_or(0);
                 let port = order[if forward { (at + 1) % 5 } else { (at + 4) % 5 }];
-                self.tkgs.diseqc_port = port;
-                Effect::Diseqc(port)
+                let before = std::mem::replace(&mut self.tkgs.diseqc_port, port);
+                Effect::Diseqc { port, before }
             }
             SetupRow::Scan if ok => self.start_scan(),
+            // Without digit keys: the pad, starting from what the row has.
+            SetupRow::Frequency | SetupRow::SymbolRate if ok => {
+                let text = match row {
+                    SetupRow::Frequency => self.setup.manual.frequency.clone(),
+                    _ => self.setup.manual.symbol_rate.clone(),
+                };
+                self.setup.entry = Some(NumberEntry { row, text, key: (0, 0), fresh: true });
+                Effect::Paint
+            }
             _ => Effect::Nothing,
         }
     }
@@ -1327,6 +1476,12 @@ impl Live {
             self.keypad.typed.clear();
         }
         self.keypad.typed.push(char::from(b'0' + digit));
+        self.match_typed(None);
+    }
+
+    /// The channels whose number is the one typed, then those it begins;
+    /// `keep`, still one of them, stays among them and chosen.
+    fn match_typed(&mut self, keep: Option<u16>) {
         let typed = self.keypad.typed.trim_start_matches('0');
         let typed = if typed.is_empty() { "0" } else { typed };
         let mut exact = Vec::new();
@@ -1340,13 +1495,23 @@ impl Live {
             }
         }
         exact.extend(begins);
+        let kept = keep.and_then(|sid| exact.iter().position(|&i| self.channels[i].service_id == sid)).map(|at| (at, exact[at]));
         exact.truncate(MAX_CANDIDATES);
+        self.keypad.selected = match kept {
+            Some((at, _)) if at < MAX_CANDIDATES => at,
+            // Past the rows shown: it takes the last one.
+            Some((_, index)) => {
+                let last = exact.len() - 1;
+                exact[last] = index;
+                last
+            }
+            None => 0,
+        };
         self.keypad.candidates = exact;
-        self.keypad.selected = 0;
     }
 
     fn keypad_choice(&self) -> Option<u16> {
-        self.keypad.candidates.get(self.keypad.selected).map(|&i| self.channels[i].service_id)
+        self.keypad.candidates.get(self.keypad.selected).and_then(|&i| self.channels.get(i)).map(|c| c.service_id)
     }
 
     // ------------------------------------------------------------ the menu
@@ -1963,6 +2128,21 @@ impl Live {
                 let allowed = row < self.keypad.candidates.len();
                 Aim::set(&mut self.keypad.selected, row, allowed)
             }
+            (Layer::Setup, LiveTarget::Entry(row, col)) => match self.setup.entry.as_mut().filter(|_| self.setup.stage == SetupStage::Manual) {
+                Some(entry) => {
+                    let allowed = ENTRY_PAD.get(row).is_some_and(|keys| col < keys.len());
+                    if !allowed {
+                        Aim::Refused
+                    } else if entry.key == (row, col) {
+                        Aim::Here
+                    } else {
+                        entry.key = (row, col);
+                        Aim::Moved
+                    }
+                }
+                None => Aim::Refused,
+            },
+            (Layer::Setup, LiveTarget::Setup(_)) if self.pad().is_some() => Aim::Refused,
             (Layer::Setup, LiveTarget::Setup(row)) => {
                 let rows = self.setup_rows();
                 let allowed = rows.get(row).is_some_and(|&r| self.setup_row_enabled(r));
@@ -2511,6 +2691,93 @@ mod tests {
         assert_eq!(live.key(InputAction::Back, at, NOW), Effect::Paint);
         assert!(!live.overlaid(at), "Back takes the menu and the banner both");
         assert_eq!(live.key(InputAction::Back, at, NOW), Effect::Exit);
+    }
+
+    #[test]
+    fn a_new_list_under_the_number_entry_keeps_its_choice() {
+        let at = Instant::now();
+        let mut live = live(12);
+        live.tuning(10_800, at);
+        live.key(InputAction::Digit1, at, NOW);
+        live.key(InputAction::Down, at, NOW);
+        let chosen = live.keypad_choice().unwrap();
+        // The same channels, the other way round: still the one chosen.
+        let mut reordered = live.channels.clone();
+        reordered.reverse();
+        live.set_channels(reordered);
+        assert_eq!(live.keypad_choice(), Some(chosen));
+        // A shorter one: no index past its end, the candidates its own.
+        let shorter: Vec<_> = live.channels.iter().filter(|c| c.number < 10).cloned().collect();
+        live.set_channels(shorter);
+        let numbers: Vec<u32> = live.keypad.candidates.iter().map(|&i| live.channels[i].number).collect();
+        assert_eq!(numbers, [1]);
+        assert_eq!(live.tick(at + KEYPAD_SHOW), Effect::Tune(live.channels.iter().find(|c| c.number == 1).unwrap().service_id));
+        // One the new order puts past the rows shown stays among them, chosen.
+        let mut live = super::tests::live(30);
+        live.tuning(10_800, at);
+        live.key(InputAction::Digit1, at, NOW);
+        live.key(InputAction::Down, at, NOW);
+        let ten = live.keypad_choice().unwrap();
+        assert_eq!(live.channels.iter().find(|c| c.service_id == ten).unwrap().number, 10);
+        let mut reordered = live.channels.clone();
+        reordered.reverse();
+        live.set_channels(reordered);
+        assert_eq!(live.keypad.candidates.len(), MAX_CANDIDATES);
+        assert_eq!(live.keypad_choice(), Some(ten));
+    }
+
+    #[test]
+    fn the_number_pad_types_a_frequency_without_digit_keys() {
+        let at = Instant::now();
+        let mut live = live(3);
+        live.open_setup();
+        live.open_manual();
+        live.setup.stage = SetupStage::Manual;
+        live.setup.focus = live.setup_rows().iter().position(|r| *r == SetupRow::Frequency).unwrap();
+        let before = live.setup.manual.frequency.clone();
+        live.key(InputAction::Ok, at, NOW);
+        assert_eq!(live.setup.entry.as_ref().map(|e| e.text.clone()), Some(before.clone()));
+        // The first digit starts the number over: 1, then 2 with the arrows.
+        live.key(InputAction::Ok, at, NOW);
+        live.key(InputAction::Right, at, NOW);
+        live.key(InputAction::Ok, at, NOW);
+        live.key(InputAction::Right, at, NOW);
+        live.key(InputAction::Right, at, NOW);
+        assert_eq!(live.setup.entry.as_ref().unwrap().key, (0, 2), "the edge stops it");
+        assert_eq!(live.setup.entry.as_ref().unwrap().text, "12");
+        // Back leaves the row as it was.
+        live.key(InputAction::Back, at, NOW);
+        assert_eq!(live.setup.entry, None);
+        assert_eq!(live.setup.manual.frequency, before);
+        // A pointer on 0, then Tamam: the row takes what was typed.
+        live.key(InputAction::Ok, at, NOW);
+        live.setup.entry.as_mut().unwrap().text.clear();
+        assert_eq!(live.point(LiveTarget::Entry(3, 1), at, NOW), crate::pointer::Aim::Moved);
+        live.key(InputAction::Ok, at, NOW);
+        assert_eq!(live.point(LiveTarget::Entry(9, 0), at, NOW), crate::pointer::Aim::Refused);
+        live.point(LiveTarget::Entry(3, 2), at, NOW);
+        live.key(InputAction::Ok, at, NOW);
+        assert_eq!((live.setup.entry.as_ref(), live.setup.manual.frequency.as_str()), (None, "0"));
+    }
+
+    #[test]
+    fn a_refused_setting_is_said_on_its_row_until_it_is_changed() {
+        let at = Instant::now();
+        let mut live = live(3);
+        live.open_setup();
+        live.setup.stage = SetupStage::Settings;
+        // HD to SD, refused: HD is back on the row, and the row says so.
+        live.tkgs.hd_first = false;
+        live.setting_refused(SetupRow::Ordering, Refused::Flag(true));
+        assert!(live.tkgs.hd_first);
+        assert_eq!(live.setup_row_text(SetupRow::Ordering).1, "HD · kaydedilemedi");
+        live.setting_refused(SetupRow::Diseqc, Refused::Port(Some(1)));
+        assert_eq!(live.tkgs.diseqc_port, Some(1));
+        live.setup.refused = Some(SetupRow::Ordering);
+        assert!(!live.setup_row_text(SetupRow::TkgsMode).1.contains("kaydedilemedi"));
+        live.setup.focus = live.setup_rows().iter().position(|r| *r == SetupRow::Ordering).unwrap();
+        live.key(InputAction::Right, at, NOW);
+        assert_eq!(live.setup.refused, None);
     }
 
     #[test]

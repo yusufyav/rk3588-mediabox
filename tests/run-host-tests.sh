@@ -474,9 +474,10 @@ contains "login goes to the daemon"   "$(cat "$tv/rpc.rs")" '"command": "media_l
 contains "logout goes to the daemon"  "$(cat "$tv/rpc.rs")" '"command": "media_logout"'
 # A URL is a call; the bare hostname is not. main.rs quotes an upstream error
 # that names the host and account.rs parses one, and neither dials anything --
-# so this looks, line by line, for what dialling would actually need.
+# so this looks, line by line, for what dialling would actually need. Where a
+# picture came from is told beside it (ui/images/*CREDITS.txt) and is not code.
 if (cd "$here" && git grep -nE '(https?://|"//)[a-z0-9.-]*(strem\.io|stremio\.com)' \
-      -- rust/crates/mediabox-tv >/dev/null 2>&1); then
+      -- rust/crates/mediabox-tv ':(exclude)rust/crates/mediabox-tv/ui/images/*CREDITS.txt' >/dev/null 2>&1); then
   printf 'FAIL the television reaches the account provider directly\n'
   failures=$((failures + 1))
 fi
@@ -1251,6 +1252,29 @@ contains "the streaming server still waits for the network" "$(unit_line stremio
 # line already carries the HDMI crossbar. The fan setup adds its own two
 # entries -- the Plus's 50 Hz carrier correction on a Plus only, the curve on
 # any board with a pwm-fan -- and leaves everything else where it was.
+echo "-- Wi-Fi switched off stays off over a reboot, after the radios' order"
+wl="$(mktemp -d)"; mkdir -p "$wl/bin" "$wl/sys/class/net/wlan0" "$wl/state" "$wl/netplan"
+for c in rfkill iw netplan lsmod modprobe; do
+  printf '#!/bin/sh\necho "%s $*" >>"%s/log"\n' "$c" "$wl" >"$wl/bin/$c"; chmod +x "$wl/bin/$c"
+done
+sed -e "s#/sys/class/net#$wl/sys/class/net#" -e "s#/var/lib/mediabox/#$wl/state/#" \
+  -e "s#/etc/netplan/#$wl/netplan/#" "$here/packaging/mediabox-wireless-up" >"$wl/up"
+touch "$wl/netplan/20-mediabox-wifi.yaml"
+PATH="$wl/bin:$PATH" sh "$wl/up" >/dev/null
+check "Wi-Fi on: the boot is as it was" "$(tr '\n' '|' <"$wl/log")" \
+  "rfkill unblock wifi|iw dev wlan0 set power_save off|netplan apply|rfkill unblock bluetooth|"
+rm "$wl/log"; touch "$wl/state/wifi-off"
+PATH="$wl/bin:$PATH" sh "$wl/up" >/dev/null
+check "Wi-Fi off: blocked after the interface, before Bluetooth" "$(tr '\n' '|' <"$wl/log")" \
+  "rfkill unblock wifi|iw dev wlan0 set power_save off|rfkill block wifi|rfkill unblock bluetooth|"
+# The interface not there in time: off all the same when it comes.
+rm "$wl/log"; rmdir "$wl/sys/class/net/wlan0"
+printf '#!/bin/sh\n' >"$wl/bin/sleep"; chmod +x "$wl/bin/sleep"
+PATH="$wl/bin:$PATH" sh "$wl/up" >/dev/null
+check "Wi-Fi off, no interface yet: still blocked before Bluetooth" "$(grep rfkill "$wl/log" | tr '\n' '|')" \
+  "rfkill unblock wifi|rfkill block wifi|rfkill unblock bluetooth|"
+rm -rf "$wl"
+
 echo "-- fan boot configuration"
 fs="$(mktemp -d)"
 fan_board() {

@@ -370,6 +370,11 @@ impl PlayerManager {
         self.film.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub fn film_for_tests(&self, film: u64) {
+        self.film.store(film, Ordering::SeqCst);
+    }
+
     /// Let film `film` go, if it is still held. Asked of the player itself,
     /// and only once: a press of Pause since then is the viewer's, and is
     /// not undone here.

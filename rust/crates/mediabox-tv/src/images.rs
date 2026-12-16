@@ -668,8 +668,10 @@ pub fn blurred(
 /// side -- returned with it, for drawing it where the logo is.
 pub fn logo_shadow(buffer: &SharedPixelBuffer<Rgba8Pixel>, sigma: f32) -> (SharedPixelBuffer<Rgba8Pixel>, u32) {
     let (w, h) = (buffer.width(), buffer.height());
-    // Made at a quarter of the logo's size at most: a shadow has no detail.
-    let k = (64.0 / sigma.max(1.0)).min(1.0).max(0.25);
+    // Made smaller, down to a quarter of the logo's size, for as long as its
+    // blur is a few px wide there: a shadow has no detail. At the logo's own
+    // size it took a tenth of a second of the interface's thread (RK3588).
+    let k = (4.0 / sigma.max(1.0)).clamp(0.25, 1.0);
     let (sw, sh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
     let small_sigma = sigma * k;
     let pad_small = (small_sigma * 3.0).ceil() as u32;
@@ -683,6 +685,33 @@ pub fn logo_shadow(buffer: &SharedPixelBuffer<Rgba8Pixel>, sigma: f32) -> (Share
     let blurred = image::imageops::blur(&canvas, small_sigma.max(0.5));
     let pad = (pad_small as f32 / k).round() as u32;
     (SharedPixelBuffer::clone_from_slice(blurred.as_raw(), blurred.width(), blurred.height()), pad)
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    /// The shadow is made small, and is the one its own size would give: as
+    /// dark in the middle of the ink, and gone at the edge of the canvas.
+    #[test]
+    fn a_logos_shadow_is_small_and_in_its_place() {
+        let (w, h) = (640, 160);
+        let solid = vec![image::Rgba([255u8, 255, 255, 255]).0; (w * h) as usize].concat();
+        let logo = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&solid, w, h);
+        let (shadow, pad) = logo_shadow(&logo, 16.0);
+        assert!(shadow.width() * shadow.height() <= w * h / 4, "{}x{}", shadow.width(), shadow.height());
+        // Drawn over the logo and `pad` around it.
+        let scale = shadow.width() as f32 / (w + 2 * pad) as f32;
+        assert!((shadow.height() as f32 / (h + 2 * pad) as f32 - scale).abs() < 0.01);
+        let at = |x: f32, y: f32| {
+            let (x, y) = ((x * scale) as u32, (y * scale) as u32);
+            shadow.as_slice()[(y * shadow.width() + x) as usize].a
+        };
+        let p = pad as f32;
+        assert!(at(p + 320.0, p + 80.0).abs_diff(102) <= 1, "0.4 of 255");
+        assert!(at(p, p + 80.0).abs_diff(51) <= 8, "half of it at the ink's edge");
+        assert!(at(1.0, 1.0) <= 1);
+    }
 }
 
 /// The spotlight's backdrop as its `.art` shows it (Board/Spotlight.less),

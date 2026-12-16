@@ -161,7 +161,7 @@ export component ValueBadge inherits Rectangle {
         text: root.text;
         color: ink;
         font-size: root.font-size;
-        font-weight: 700;
+        font-weight: Theme.w-strong;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
@@ -180,7 +180,7 @@ export component SectionHeader inherits Rectangle {
         text: root.text;
         color: Theme.text;
         font-size: Metrics.t-section * 0.86;
-        font-weight: 700;
+        font-weight: Theme.w-strong;
         overflow: elide;
         wrap: no-wrap;
     }
@@ -681,27 +681,37 @@ export component InfoPanel inherits Rectangle {
             }
         }
         if rows.length > 0: Rectangle { height: Metrics.row-gap * 0.2; }
-        for r in rows: HorizontalLayout {
-            spacing: Metrics.card-pad * 0.6;
-            height: Metrics.t-meta * 1.75;
-            Text {
+        for r in rows: Rectangle {
+            // `fit-content`: a value too long to stand beside its label goes
+            // under it, on as many lines as it needs, and is never cut.
+            property <length> gap: Metrics.card-pad * 0.6;
+            property <length> line-h: Metrics.t-meta * 1.75;
+            property <bool> under: fit-content
+                && name.preferred-width + gap + said.preferred-width > inner-w;
+            height: under ? line-h + said.preferred-height + Metrics.t-meta * 0.35 : line-h;
+            name := Text {
+                x: 0;
+                y: 0;
+                height: line-h;
                 text: r.label;
                 color: Theme.muted;
                 font-size: Metrics.t-meta;
                 vertical-alignment: center;
                 wrap: no-wrap;
             }
-            Text {
+            said := Text {
+                x: under ? 0px : name.preferred-width + gap;
+                y: under ? line-h : 0px;
+                width: under ? parent.width : parent.width - self.x;
+                height: under ? self.preferred-height : line-h;
                 text: r.value;
                 color: r.tone == "" ? Theme.text : Theme.tone(r.tone);
                 font-size: Metrics.t-meta;
                 font-weight: 600;
-                horizontal-alignment: right;
-                horizontal-stretch: 1;
+                horizontal-alignment: under ? left : right;
                 vertical-alignment: center;
                 overflow: elide;
-                wrap: no-wrap;
-                min-width: 0px;
+                wrap: fit-content ? word-wrap : no-wrap;
             }
         }
     }
@@ -759,6 +769,43 @@ export component Dialog inherits Rectangle {
     }
 }
 
+// What a dialog is called, at its head. Quiet OS puts what is wanted of it
+// over the name, the way its own lists do (quiet/controls.slint,
+// `QuietChoice`); the classic face draws the name alone.
+export component DialogTitle inherits VerticalLayout {
+    in property <string> ask;
+    in property <string> text;
+    in property <length> size: Metrics.t-section;
+    spacing: 14px * Metrics.qu;
+    if Theme.quiet && ask != "": HorizontalLayout {
+        spacing: 14px * Metrics.qu;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px * Metrics.qu;
+                height: max(1px, 1px * Metrics.qu);
+                background: Theme.focus;
+            }
+        }
+        Text {
+            text: ask;
+            color: Theme.focus;
+            font-size: 12px * Metrics.qu;
+            font-weight: 650;
+            letter-spacing: 12px * Metrics.qu * 0.21;
+            wrap: no-wrap;
+        }
+    }
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: size;
+        font-weight: Theme.w-title;
+        wrap: word-wrap;
+    }
+}
+
 // One option of a short list opened from a card.
 export struct ChoiceItem {
     title: string,
@@ -796,12 +843,7 @@ export component ChoiceSheet inherits Dialog {
     }
     property <length> scroll: pan.value;
 
-    Text {
-        text: root.title;
-        color: Theme.text;
-        font-size: Metrics.t-section;
-        font-weight: 750;
-    }
+    DialogTitle { ask: "SEÇİN"; text: root.title; }
     Rectangle {
         height: viewport;
         clip: true;
@@ -858,13 +900,7 @@ export component TrialSheet inherits Dialog {
     in property <string> status-line;
     panel-w: Metrics.dialog-w * 1.25;
 
-    Text {
-        text: root.title;
-        color: Theme.text;
-        font-size: Metrics.t-section * 1.05;
-        font-weight: 750;
-        wrap: word-wrap;
-    }
+    DialogTitle { ask: "ONAY"; text: root.title; size: Metrics.t-section * 1.05; }
 
     HorizontalLayout {
         spacing: Metrics.dialog-pad;
@@ -901,7 +937,7 @@ export component TrialSheet inherits Dialog {
                     text: root.seconds;
                     color: Theme.text;
                     font-size: Metrics.t-page * 0.9;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -927,7 +963,7 @@ export component TrialSheet inherits Dialog {
                     text: line.value;
                     color: i == 0 ? Theme.text : #c3c8d2;
                     font-size: Metrics.t-primary;
-                    font-weight: i == 0 ? 700 : 550;
+                    font-weight: i == 0 ? Theme.w-strong : 550;
                     wrap: word-wrap;
                 }
             }
@@ -1173,7 +1209,7 @@ export component SideNav inherits Rectangle {
             text: heading;
             color: heading-back && heading-target.lit ? Theme.focus : Theme.text;
             font-size: Metrics.t-nav-head;
-            font-weight: 700;
+            font-weight: Theme.w-strong;
             vertical-alignment: center;
         }
     }

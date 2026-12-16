@@ -761,7 +761,7 @@ pub enum FanProfile {
     Custom,
     /// The board's own curve, as its device tree has it when no curve of this
     /// product's is loaded: the vendor's steps, drawn as the steps they are.
-    /// What a board runs out of the box and after "Varsayılana dön".
+    /// "Varsayılana dön" is not this one: it is [`FanCurve::product_default`].
     Board,
 }
 
@@ -1705,7 +1705,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         points: Option<Vec<FanPoint>>,
     },
-    /// Go back to the board's own curve from the next boot on. The carrier
+    /// Go back to [`FanCurve::product_default`] from the next boot on. The carrier
     /// correction a board needs is not part of the curve and stays.
     FanCurveReset,
     MediaStatus,
@@ -2001,6 +2001,10 @@ pub enum Request {
     /// next one; the film playing keeps its track, which the audio menu
     /// changes.
     AudioLanguageSet { language: String },
+    /// The settings above as they are kept, in the fields `MediaStatusHere`
+    /// has them in -- and without asking the player anything, which may not
+    /// be answering.
+    SubtitleSettings,
     /// The subtitle line on screen now, as the player's own timing puts it.
     ///
     /// The appliance's player hands its frames to the interface and draws

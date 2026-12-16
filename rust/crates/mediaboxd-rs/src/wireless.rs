@@ -51,6 +51,11 @@ const REMEMBERED: &str = "/var/lib/mediabox/wifi-networks.json";
 /// The remembered networks that do not announce themselves ("Gizli ağ"), as a
 /// list of SSIDs: netplan has to be told to probe for them by name.
 const HIDDEN: &str = "/var/lib/mediabox/wifi-hidden.json";
+/// There while the viewer has Wi-Fi switched off. rfkill itself forgets at a
+/// reboot, and systemd-rfkill is masked on this appliance: the boot script
+/// (`packaging/mediabox-wireless-up`) unblocks the radios in an order the
+/// chip survives, and then reads this.
+const WIFI_OFF: &str = "/var/lib/mediabox/wifi-off";
 /// Where netplan's files are, this daemon's and everybody else's.
 const NETPLAN_DIR: &str = "/etc/netplan";
 /// A wireless-only file written by someone else is renamed to this once its
@@ -133,6 +138,14 @@ async fn run_within(limit: Duration, program: &str, args: &[&str]) -> Result<Str
                 .unwrap_or_else(|| program.to_string())
         )),
     }
+}
+
+/// netplan, whose errors quote the line of the file they are about: that
+/// line can be a key, and is neither shown nor logged.
+async fn netplan(args: &[&str]) -> Result<String, String> {
+    run_within(CONNECT_TIMEOUT, NETPLAN, args)
+        .await
+        .map_err(|_| "netplan ağ ayarlarını uygulayamadı".to_string())
 }
 
 fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
@@ -574,40 +587,39 @@ fn hidden_networks() -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn write_hidden(hidden: &std::collections::BTreeSet<String>) -> Result<(), String> {
-    if hidden.is_empty() {
-        let _ = std::fs::remove_file(HIDDEN);
-        return Ok(());
-    }
-    let text = serde_json::to_string_pretty(hidden).map_err(|error| error.to_string())?;
-    write_private(HIDDEN, &text)
+/// The three files that say which networks this board joins.
+struct NetworkFiles<'a> {
+    remembered: &'a Path,
+    hidden: &'a Path,
+    netplan: &'a Path,
 }
 
-fn write_remembered(
-    networks: &std::collections::BTreeMap<String, String>,
+impl NetworkFiles<'static> {
+    fn system() -> Self {
+        Self { remembered: Path::new(REMEMBERED), hidden: Path::new(HIDDEN), netplan: Path::new(NETPLAN_FILE) }
+    }
+}
+
+/// The networks kept: the list, the ones that do not announce themselves and
+/// what netplan is told, all three or none. Readable by root only: they carry
+/// key material.
+fn keep_networks(
+    files: &NetworkFiles,
+    interface: &str,
+    networks: &BTreeMap<String, String>,
+    hidden: &BTreeSet<String>,
 ) -> Result<(), String> {
-    if let Some(parent) = Path::new(REMEMBERED).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{} oluşturulamadı: {error}", parent.display()))?;
-    }
-    let text = serde_json::to_string_pretty(networks).map_err(|error| error.to_string())?;
-    write_private(REMEMBERED, &text)
-}
-
-/// A file only root may read. Both of these carry key material.
-fn write_private(path: &str, contents: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| format!("{path} yazılamadı: {error}"))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|error| format!("{path} yazılamadı: {error}"))?;
-    Ok(())
+    let list = serde_json::to_string_pretty(networks).map_err(|error| error.to_string())?;
+    let probe = serde_json::to_string_pretty(hidden).map_err(|error| error.to_string())?;
+    let yaml = netplan_yaml(interface, networks, hidden);
+    crate::staged::replace_all(
+        &[
+            (files.remembered, Some(list.as_bytes())),
+            (files.hidden, (!hidden.is_empty()).then_some(probe.as_bytes())),
+            (files.netplan, yaml.as_deref().map(str::as_bytes)),
+        ],
+        0o600,
+    )
 }
 
 // ------------------------------------------------ what the supplicant holds
@@ -810,7 +822,7 @@ async fn rendered_alone(file: &Path, interface: &str) -> Result<Vec<Configured>,
     let name = file.file_name().ok_or("dosya adı yok")?;
     std::fs::copy(file, dir.join(name))
         .map_err(|error| format!("{} kopyalanamadı: {error}", file.display()))?;
-    let generated = run(NETPLAN, &["generate", "--root-dir", ADOPT_SCRATCH]).await;
+    let generated = netplan(&["generate", "--root-dir", ADOPT_SCRATCH]).await;
     let text = std::fs::read_to_string(root.join(format!("run/netplan/wpa-{interface}.conf")));
     // Key material: gone as soon as it has been read.
     let _ = std::fs::remove_dir_all(&root);
@@ -866,8 +878,7 @@ async fn adopt_foreign(interface: &str) -> Result<(), String> {
             };
             networks.insert(block.ssid, psk);
         }
-        write_remembered(&networks)?;
-        render_netplan(interface)?;
+        keep_networks(&NetworkFiles::system(), interface, &networks, &hidden_networks())?;
         let aside = PathBuf::from(format!("{}{ADOPTED_SUFFIX}", file.display()));
         std::fs::rename(&file, &aside)
             .map_err(|error| format!("{} kenara alınamadı: {error}", file.display()))?;
@@ -932,21 +943,16 @@ async fn live_id(interface: &str, ssid: &str) -> Result<Option<String>, String> 
         .map(|(id, _)| id))
 }
 
-/// Render every remembered network into one netplan file.
+/// Every remembered network as one netplan file; none is no file.
 ///
 /// `optional: true` matters: without it a board that cannot see its network —
 /// moved to another room, router rebooted — waits for the link at every boot
 /// before it reaches the television. `route-metric` matters for the same
 /// reason a wired appliance should prefer its wire: both may be up, and the
 /// cable is the one that carries 4K without thinking about it.
-fn render_netplan(interface: &str) -> Result<bool, String> {
-    let networks = remembered_networks();
+fn netplan_yaml(interface: &str, networks: &BTreeMap<String, String>, hidden: &BTreeSet<String>) -> Option<String> {
     if networks.is_empty() {
-        if Path::new(NETPLAN_FILE).exists() {
-            std::fs::remove_file(NETPLAN_FILE)
-                .map_err(|error| format!("{NETPLAN_FILE} silinemedi: {error}"))?;
-        }
-        return Ok(false);
+        return None;
     }
     let mut yaml = String::from(
         "# Written by mediaboxd-rs. Edited here only through the television's\n\
@@ -958,8 +964,7 @@ fn render_netplan(interface: &str) -> Result<bool, String> {
     yaml.push_str("      dhcp4-overrides:\n        route-metric: 600\n");
     yaml.push_str("      dhcp6-overrides:\n        route-metric: 600\n");
     yaml.push_str("      access-points:\n");
-    let hidden = hidden_networks();
-    for (ssid, psk) in &networks {
+    for (ssid, psk) in networks {
         // Quoted and escaped: an SSID may contain spaces, a colon or a quote.
         let escaped = ssid.replace('\\', "\\\\").replace('"', "\\\"");
         yaml.push_str(&format!("        \"{escaped}\":\n"));
@@ -975,8 +980,7 @@ fn render_netplan(interface: &str) -> Result<bool, String> {
             yaml.push_str(&format!("          password: \"{psk}\"\n"));
         }
     }
-    write_private(NETPLAN_FILE, &yaml)?;
-    Ok(true)
+    Some(yaml)
 }
 
 /// The key to write when the caller sent no passphrase: the one already
@@ -1024,7 +1028,8 @@ pub async fn wifi_connect(
     if let Err(error) = adopt_foreign(&interface).await {
         eprintln!("mediaboxd-rs: Wi-Fi dosyaları devralınamadı: {error}");
     }
-    let mut networks = remembered_networks();
+    let networks = remembered_networks();
+    let probe = hidden_networks();
     let psk = match passphrase {
         Some(phrase) if !phrase.is_empty() => derive_psk(ssid, phrase).await?,
         // Nothing typed: keep whatever this board already knows for this
@@ -1042,23 +1047,24 @@ pub async fn wifi_connect(
     };
     // Rejoining with the key it already had changes nothing, and a failure
     // then has nothing to undo.
-    let unchanged = networks.get(ssid) == Some(&psk) && (!hidden || hidden_networks().contains(ssid));
-    let previous = networks.insert(ssid.to_string(), psk);
-    write_remembered(&networks)?;
+    let mut wanted = networks.clone();
+    wanted.insert(ssid.to_string(), psk);
+    let mut wanted_probe = probe.clone();
     if hidden {
-        let mut probe = hidden_networks();
-        probe.insert(ssid.to_string());
-        write_hidden(&probe)?;
+        wanted_probe.insert(ssid.to_string());
     }
-    render_netplan(&interface)?;
+    let unchanged = wanted == networks && wanted_probe == probe;
+    keep_networks(&NetworkFiles::system(), &interface, &wanted, &wanted_probe)?;
 
     // The radio has to be on before netplan can do anything with it.
-    let _ = run(RFKILL, &["unblock", "wifi"]).await;
-    if let Err(error) = run_within(CONNECT_TIMEOUT, NETPLAN, &["apply"]).await {
+    match switch_radio(Path::new(WIFI_OFF), true, rfkill_wifi).await {
+        Ok(None) => {}
+        Ok(Some(error)) | Err(error) => eprintln!("mediaboxd-rs: Wi-Fi açılırken: {error}"),
+    }
+    if let Err(error) = netplan(&["apply"]).await {
         // Put the remembered set back the way it was, so a failed attempt does
         // not leave a network the board will keep trying at every boot.
-        restore(&interface, ssid, previous).await;
-        return Err(error);
+        return Err(restore(&interface, ssid, &networks, &probe, error).await);
     }
 
     // Asked for this one, not whichever the supplicant would pick. Rejoining a
@@ -1090,10 +1096,8 @@ pub async fn wifi_connect(
         Err(false) => {
             // A key that did not work is not kept: the network goes back to
             // what it was -- unknown, or its old key.
-            if !unchanged {
-                restore(&interface, ssid, previous).await;
-            }
-            Err("Ağa bağlanılamadı — parola yanlış olabilir".into())
+            let error = "Ağa bağlanılamadı — parola yanlış olabilir".to_string();
+            Err(if unchanged { error } else { restore(&interface, ssid, &networks, &probe, error).await })
         }
     }
 }
@@ -1113,28 +1117,28 @@ async fn select(interface: &str, ssid: &str) -> bool {
     false
 }
 
-/// Undo one network's entry after a failed join.
-async fn restore(interface: &str, ssid: &str, previous: Option<String>) {
-    let mut rollback = remembered_networks();
-    let had = previous.is_some();
-    match previous {
-        Some(old) => {
-            rollback.insert(ssid.to_string(), old);
-        }
-        None => {
-            rollback.remove(ssid);
-        }
-    }
-    let _ = write_remembered(&rollback);
-    let _ = render_netplan(interface);
-    if had {
+/// The networks as they were before a failed join. `error` is why it failed,
+/// and comes back saying so too if they could not be put back.
+async fn restore(
+    interface: &str,
+    ssid: &str,
+    networks: &BTreeMap<String, String>,
+    hidden: &BTreeSet<String>,
+    error: String,
+) -> String {
+    let kept = keep_networks(&NetworkFiles::system(), interface, networks, hidden);
+    if networks.contains_key(ssid) {
         // The old key back in the running supplicant too.
-        let _ = run_within(CONNECT_TIMEOUT, NETPLAN, &["apply"]).await;
+        let _ = netplan(&["apply"]).await;
     } else {
         let _ = regenerate().await;
         if let Ok(Some(id)) = live_id(interface, ssid).await {
             let _ = wpa(interface, &["remove_network", &id]).await;
         }
+    }
+    match kept {
+        Ok(()) => error,
+        Err(kept) => format!("{error}; önceki ağ kaydına dönülemedi: {kept}"),
     }
 }
 
@@ -1154,12 +1158,9 @@ pub async fn wifi_forget(ssid: &str) -> Result<Value, String> {
             "Bu ağ zaten kayıtlı değil".into()
         });
     }
-    write_remembered(&networks)?;
     let mut probe = hidden_networks();
-    if probe.remove(ssid) {
-        write_hidden(&probe)?;
-    }
-    render_netplan(&interface)?;
+    probe.remove(ssid);
+    keep_networks(&NetworkFiles::system(), &interface, &networks, &probe)?;
     // The next boot, and /run, without the network.
     if let Err(error) = regenerate().await {
         eprintln!("mediaboxd-rs: netplan yeniden üretilemedi: {error}");
@@ -1173,8 +1174,10 @@ pub async fn wifi_forget(ssid: &str) -> Result<Value, String> {
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    if live.is_err() {
-        let _ = run_within(CONNECT_TIMEOUT, NETPLAN, &["apply"]).await;
+    if live.is_err()
+        && let Err(error) = netplan(&["apply"]).await
+    {
+        return Err(format!("Ağ kayıttan silindi ama açık bağlantıdan çıkarılamadı; yeniden başlatınca çıkar: {error}"));
     }
     Ok(wifi_status().await)
 }
@@ -1194,19 +1197,61 @@ pub async fn wifi_disconnect() -> Result<Value, String> {
     Ok(wifi_status().await)
 }
 
+async fn rfkill_wifi(on: bool) -> Result<(), String> {
+    run(RFKILL, &[if on { "unblock" } else { "block" }, "wifi"]).await.map(|_| ())
+}
+
+/// The radio switched, and kept that way over a reboot (`off`, see
+/// [`WIFI_OFF`]).
+///
+/// Off is written down first: a choice that cannot be kept is refused with
+/// nothing changed. On is the other way round -- a disk that takes nothing
+/// must not keep the radio off -- and what could not be kept comes back as
+/// `Some`.
+async fn switch_radio<F: Future<Output = Result<(), String>>>(
+    off: &Path,
+    on: bool,
+    rfkill: impl FnOnce(bool) -> F,
+) -> Result<Option<String>, String> {
+    if on {
+        rfkill(true).await?;
+        return Ok(crate::staged::replace_all(&[(off, None)], 0o600)
+            .err()
+            .map(|error| format!("Wi-Fi açıldı ama yeniden başlatınca kapalı gelir: {error}")));
+    }
+    let was_off = off.exists();
+    crate::staged::replace_all(&[(off, Some(b""))], 0o600)
+        .map_err(|error| format!("Wi-Fi kapatılmadı, tercih kaydedilemedi: {error}"))?;
+    if let Err(error) = rfkill(false).await {
+        if !was_off && let Err(kept) = crate::staged::replace_all(&[(off, None)], 0o600) {
+            return Err(format!("{error}; yeniden başlatınca Wi-Fi kapalı gelir: {kept}"));
+        }
+        return Err(error);
+    }
+    Ok(None)
+}
+
 pub async fn wifi_power(on: bool) -> Result<Value, String> {
     let _changing = CHANGING.lock().await;
-    run(RFKILL, &[if on { "unblock" } else { "block" }, "wifi"]).await?;
+    let unkept = switch_radio(Path::new(WIFI_OFF), on, rfkill_wifi).await?;
     if on {
         if let Some(interface) = wifi_interface() {
             let _ = run(IP, &["link", "set", &interface, "up"]).await;
             // Re-apply, so a radio switched back on rejoins what it knows.
-            if render_netplan(&interface)? {
-                let _ = run_within(CONNECT_TIMEOUT, NETPLAN, &["apply"]).await;
+            // A list that is empty or cannot be read is not written over.
+            let networks = remembered_networks();
+            if !networks.is_empty() {
+                keep_networks(&NetworkFiles::system(), &interface, &networks, &hidden_networks())?;
+            }
+            if Path::new(NETPLAN_FILE).exists() {
+                let _ = netplan(&["apply"]).await;
             }
         }
     }
-    Ok(wifi_status().await)
+    match unkept {
+        Some(error) => Err(error),
+        None => Ok(wifi_status().await),
+    }
 }
 
 // ---------------------------------------------------------------- Bluetooth
@@ -2036,6 +2081,96 @@ mod tests {
         // shown on a television or written to a journal.
         let error = derive_psk("net", "hunter2").await.unwrap_err();
         assert!(!error.contains("hunter2"));
+    }
+
+    /// The list, the hidden ones and netplan's file: whichever of the three
+    /// cannot be written, all of them stay as they were.
+    #[test]
+    fn a_network_is_kept_in_every_file_or_in_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (remembered, hidden, netplan) = (path("networks.json"), path("hidden.json"), path("20-wifi.yaml"));
+        let files = NetworkFiles { remembered: &remembered, hidden: &hidden, netplan: &netplan };
+        let networks = |keys: &[(&str, &str)]| -> BTreeMap<String, String> {
+            keys.iter().map(|(ssid, psk)| (ssid.to_string(), psk.to_string())).collect()
+        };
+        let probe = BTreeSet::from(["home".to_string()]);
+        keep_networks(&files, "wlan0", &networks(&[("home", "old")]), &probe).unwrap();
+        let read = || [&remembered, &hidden, &netplan].map(|file| std::fs::read_to_string(file).ok());
+        let before = read();
+        assert!(before[2].as_ref().unwrap().contains("password: \"old\""));
+
+        let changed = networks(&[("home", "new"), ("cafe", "")]);
+        for file in [&remembered, &hidden, &netplan] {
+            // The new contents cannot be written out...
+            let next = path(&format!(".{}.next", file.file_name().unwrap().to_str().unwrap()));
+            std::fs::create_dir(&next).unwrap();
+            let both = BTreeSet::from(["home".to_string(), "cafe".to_string()]);
+            let error = keep_networks(&files, "wlan0", &changed, &both).unwrap_err();
+            assert!(error.contains("önceki kayıt korundu") && !error.contains("new"), "{error}");
+            assert_eq!(read(), before);
+            std::fs::remove_dir(&next).unwrap();
+        }
+        // ...or the last of them cannot take its place.
+        std::fs::remove_file(&netplan).unwrap();
+        let blocked = path("away");
+        let blocked = NetworkFiles { remembered: &remembered, hidden: &hidden, netplan: &blocked.join("20-wifi.yaml") };
+        assert!(keep_networks(&blocked, "wlan0", &changed, &probe).is_err());
+        assert_eq!(read()[..2], before[..2]);
+
+        // The last network forgotten leaves no netplan file and no hidden one.
+        keep_networks(&files, "wlan0", &changed, &probe).unwrap();
+        assert!(read()[2].as_ref().unwrap().contains("cafe"));
+        keep_networks(&files, "wlan0", &networks(&[]), &BTreeSet::new()).unwrap();
+        assert_eq!(read(), [Some("{}".to_string()), None, None]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&remembered).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn files_replaced_before_one_that_cannot_be_are_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, made) = (dir.path().join("first"), dir.path().join("made"));
+        std::fs::write(&first, "old").unwrap();
+        // Taken away by the time its turn comes: the same file twice.
+        let gone = dir.path().join("gone");
+        std::fs::write(&gone, "x").unwrap();
+        let error = crate::staged::replace_all(
+            &[(&first, Some(b"new")), (&made, Some(b"new")), (&gone, None), (&gone, None)],
+            0o600,
+        )
+        .unwrap_err();
+        assert!(error.contains("önceki kayıt korundu"), "{error}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old");
+        assert!(!made.exists());
+        assert_eq!(std::fs::read_to_string(&gone).unwrap(), "x");
+    }
+
+    /// Off is kept over a reboot; a radio that did not switch, or a choice
+    /// that cannot be kept, leaves what the next boot does as it was.
+    #[tokio::test]
+    async fn wifi_switched_off_is_kept_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = dir.path().join("wifi-off");
+        let works = |_| async { Ok(()) };
+        let fails = |_| async { Err("rfkill".to_string()) };
+        assert_eq!(switch_radio(&off, false, fails).await, Err("rfkill".into()));
+        assert!(!off.exists());
+        assert_eq!(switch_radio(&off, false, works).await, Ok(None));
+        assert!(off.exists());
+        assert_eq!(switch_radio(&off, true, fails).await, Err("rfkill".into()));
+        assert!(off.exists());
+        assert_eq!(switch_radio(&off, true, works).await, Ok(None));
+        assert!(!off.exists());
+
+        // Nowhere to write it: off is refused before the radio is touched,
+        // and on switches it all the same.
+        let nowhere = off.join("wifi-off");
+        std::fs::write(&off, "").unwrap();
+        let untouched = |_| async { panic!("the radio was switched") };
+        assert!(switch_radio(&nowhere, false, untouched).await.is_err());
+        assert!(matches!(switch_radio(&nowhere, true, works).await, Ok(Some(_))));
     }
 
     // ------------------------------------------------- Wi-Fi, from real text

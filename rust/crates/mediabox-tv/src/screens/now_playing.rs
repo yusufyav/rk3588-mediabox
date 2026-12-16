@@ -180,6 +180,9 @@ pub fn preference_name(language: Option<&str>) -> String {
     language.map(language_name).unwrap_or_else(|| "Kapalı".into())
 }
 
+/// The preference nobody has made yet.
+pub const PREFERENCE_UNSET: &str = "Belirtilmedi";
+
 /// The preference `step` places along "Kapalı", then `PREFERRED_LANGUAGES`,
 /// round again.
 pub fn next_preference(current: Option<&str>, step: i32) -> Option<String> {
@@ -266,6 +269,10 @@ pub struct NowPlaying {
     /// The settings panel's "Tercih edilen altyazı dili", as the control
     /// plane keeps it. None is "Kapalı".
     pub subtitle_preference: Option<String>,
+    /// Nobody has chosen one yet, not even "Kapalı": a film then starts with
+    /// its own default subtitle. The control plane says so; until it has, a
+    /// preference of None reads as "Kapalı".
+    pub subtitle_unset: bool,
     /// Its "Otomatik eşitleme", as the control plane keeps it. None until it
     /// has said, which reads as on -- its own default.
     pub subtitle_auto_sync: Option<bool>,
@@ -1094,6 +1101,9 @@ impl NowPlaying {
         if let Some(preferred) = status.get("subtitle_preference") {
             self.subtitle_preference = preferred.as_str().map(str::to_owned);
         }
+        if let Some(chosen) = status.get("subtitle_chosen").and_then(Value::as_bool) {
+            self.subtitle_unset = !chosen;
+        }
         if let Some(on) = status.get("subtitle_auto_sync").and_then(Value::as_bool) {
             self.subtitle_auto_sync = Some(on);
         }
@@ -1425,6 +1435,23 @@ mod tests {
         assert_eq!(next_audio_language(Some("tr"), 1), "en");
         assert_eq!(next_audio_language(Some("tr"), -1), "zh", "round again");
         assert_eq!(next_audio_language(None, 1), "de", "unknown reads as English");
+    }
+
+    /// Nothing chosen and "Kapalı" chosen both name no language, and are not
+    /// the same: only the second is a choice.
+    #[test]
+    fn a_preference_never_made_is_told_from_off() {
+        let mut now = NowPlaying::new();
+        now.take_subtitle_preferences(&serde_json::json!({"subtitle_preference": null, "subtitle_chosen": false}));
+        assert!(now.subtitle_unset && now.subtitle_preference.is_none());
+        now.take_subtitle_preferences(&serde_json::json!({"subtitle_preference": null, "subtitle_chosen": true}));
+        assert!(!now.subtitle_unset);
+        now.take_subtitle_preferences(&serde_json::json!({"subtitle_preference": "tr", "subtitle_chosen": true}));
+        assert!(!now.subtitle_unset);
+        // A control plane from before it said: as it was read then.
+        let mut old = NowPlaying::new();
+        old.take_subtitle_preferences(&serde_json::json!({"subtitle_preference": null}));
+        assert!(!old.subtitle_unset);
     }
 
     /// Asked with no film, the control plane's status carries no tracks but

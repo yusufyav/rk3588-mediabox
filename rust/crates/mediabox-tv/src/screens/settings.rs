@@ -86,7 +86,7 @@ pub enum Action {
     SetLiveTolerance(LiveSignalTolerance),
     // ---- Arayüz ve Hareket: the interface's own, kept by the application
     // (`appearance.rs`) and applied at once.
-    /// The opening on or off, once it is part of the boot.
+    /// The opening on or off, at the switch-on.
     SetIntroEnabled(bool),
     ChooseIntroPolicy,
     SetIntroPolicy(IntroPolicy),
@@ -886,7 +886,7 @@ impl Settings {
             ChoiceKind::IntroPolicy => {
                 return Some(ChoiceView {
                     title: INTRO_POLICY.into(),
-                    note: "Açılış, onaylandıktan sonra cihazın açılışına bağlanacak; şimdilik yalnız önizlenir.".into(),
+                    note: "Cihaz açılırken oynatılır.".into(),
                     focus,
                     items: IntroPolicy::ALL
                         .iter()
@@ -1566,7 +1566,11 @@ pub const AUDIO: &str = "Ses";
 
 /// The refresh a film is shown at: its own frame rate's, or the kept mode's.
 fn refresh_matching(status: Option<&Value>) -> Row {
-    let on = output_status(status).is_none_or(|output| output.content_matching);
+    // Not answered yet: neither on nor off, and nothing to turn over.
+    let Some(output) = output_status(status) else {
+        return Row::act("Yenileme hızını içeriğe eşle", Action::SetRefreshMatching(true)).disabled_if(true);
+    };
+    let on = output.content_matching;
     Row {
         toggle: Some(on),
         ..Row::act("Yenileme hızını içeriğe eşle", Action::SetRefreshMatching(!on))
@@ -1851,7 +1855,7 @@ fn cec_state(cec: &mediabox_core::CecStatus) -> (String, &'static str) {
 
 /// The "TV ve Kumanda" category: the door to the HDMI-CEC panel, the two
 /// things a person does to the television by hand, and the adapter.
-fn tv_and_remote(status: Option<&Value>) -> Vec<Row> {
+fn tv_and_remote(status: Option<&Value>, diagnostics: Option<&Value>) -> Vec<Row> {
     let dash = || "—".to_string();
     let cec = cec_status(status);
     let enabled = cec.as_ref().is_some_and(|cec| cec.settings.enabled);
@@ -1865,8 +1869,27 @@ fn tv_and_remote(status: Option<&Value>) -> Vec<Row> {
         Row::reading("Bağdaştırıcı", text(status, "/cec/adapter").unwrap_or_else(dash)),
         Row::reading("Fiziksel adres", text(status, "/cec/physical_address").unwrap_or_else(dash)),
         Row::header("Telefon kumandası"),
-        Row::reading("Uzaktan kumanda", "http://<cihaz>:8788"),
+        Row::reading("Uzaktan kumanda", remote_address(diagnostics)),
     ]
+}
+
+/// Where a phone on the same network finds the remote: the address this box
+/// has on the interface its traffic leaves by, or on the first that has one.
+fn remote_address(diagnostics: Option<&Value>) -> String {
+    let Some(links) = links(diagnostics) else {
+        return "Okunuyor…".into();
+    };
+    let default = text(diagnostics, "/network/default/interface");
+    let held = |link: &&Link| link.up && link.address.is_some();
+    links
+        .iter()
+        .filter(held)
+        .find(|link| Some(&link.name) == default.as_ref())
+        .or_else(|| links.iter().find(held))
+        .and_then(|link| link.address.as_deref())
+        // Some answers carry the prefix length with it.
+        .map(|address| address.split('/').next().unwrap_or(address))
+        .map_or_else(|| "Ağ bağlantısı yok".into(), |address| format!("http://{address}:8788"))
 }
 
 /// The HDMI-CEC panel.
@@ -2009,7 +2032,7 @@ fn compose(
             title: "TV ve Kumanda".into(),
             blurb: "Televizyonu HDMI-CEC ile yönetin",
             icon: "remote",
-            rows: tv_and_remote(status),
+            rows: tv_and_remote(status, diagnostics),
         },
         Group {
             id: "live",
@@ -2887,6 +2910,23 @@ mod tests {
             "wireless": {"wifi": {"state": "bağlı", "ssid": "Ev Ağı", "signal": -72,
                                   "address": "192.0.2.74", "interface": "wlan0"}},
         })
+    }
+
+    /// A phone is told where to go: the address the box's traffic leaves by.
+    #[test]
+    fn the_phone_remote_has_the_boxs_own_address() {
+        assert_eq!(remote_address(None), "Okunuyor…");
+        assert_eq!(remote_address(Some(&plus_like(true))), "http://192.0.2.80:8788");
+        let nowhere = serde_json::json!({"network": {"interfaces": [{"name": "end0", "address": null, "state": "down"}]}});
+        assert_eq!(remote_address(Some(&nowhere)), "Ağ bağlantısı yok");
+    }
+
+    /// What the display's matching is has not been said: no state is drawn,
+    /// and there is nothing to turn over.
+    #[test]
+    fn refresh_matching_waits_for_the_daemon() {
+        let row = refresh_matching(None);
+        assert!(row.toggle.is_none() && row.disabled);
     }
 
     /// A Plus has two wired ports: both are listed, numbered, each with its

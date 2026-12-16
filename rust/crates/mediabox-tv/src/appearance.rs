@@ -194,7 +194,7 @@ pub fn times(value: f32) -> String {
     format!("× {}", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// When the opening plays, once it is part of the boot.
+/// At which switch-ons the opening plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntroPolicy {

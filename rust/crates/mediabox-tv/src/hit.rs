@@ -3258,3 +3258,327 @@ fn an_open_sheet_keeps_its_buttons_when_it_is_painted_again() {
     assert_eq!(ui.get_sheet_index(), 1);
     assert!(ui.get_sheet_rows() == rows, "the same model");
 }
+
+/// The box's volume answers while a sheet is up, and a level the daemon
+/// refuses goes back to the one it kept.
+#[test]
+fn the_volume_answers_over_a_sheet_and_a_refusal_puts_it_back() {
+    let (_ui, _scratch) = driven();
+    wear(crate::layout::Layout::Quiet);
+    let audio = crate::screens::audio::tests::status_for_tests(mediabox_core::AudioSetting {
+        volume: 40,
+        ..Default::default()
+    });
+    app(|app| app.status = Some(serde_json::json!({"audio": audio})));
+    let level = || app(|app| app.audio_status().expect("a status").setting.volume);
+    app(|app| app.act(mediabox_core::InputAction::Power));
+    app(|app| app.act(mediabox_core::InputAction::VolumeUp));
+    assert!(app(|app| app.volume_osd.is_some() && app.sheet.is_some()));
+    let raised = level();
+    assert!(raised > 40);
+    app(|app| app.act(mediabox_core::InputAction::VolumeUp));
+    assert!(level() > raised);
+    let ticket = || crate::AUDIO_SENT.load(std::sync::atomic::Ordering::SeqCst);
+    app(|app| app.audio_answered(Err("ses aygıtı yok".into()), false, ticket()));
+    assert_eq!(level(), 40);
+    assert_eq!(app(|app| app.volume_osd.map(|osd| osd.level)), Some(40));
+
+    // Two presses, the first taken and the second refused: back to the first.
+    app(|app| app.act(mediabox_core::InputAction::VolumeUp));
+    app(|app| app.act(mediabox_core::InputAction::VolumeUp));
+    let taken = crate::screens::audio::tests::status_for_tests(mediabox_core::AudioSetting {
+        volume: 45,
+        ..Default::default()
+    });
+    app(|app| app.audio_answered(Ok(serde_json::to_value(taken).unwrap()), true, ticket() - 1));
+    assert!(level() > 45, "the presses after it stand until they are answered");
+    app(|app| app.audio_answered(Err("ses aygıtı yok".into()), false, ticket()));
+    assert_eq!(level(), 45);
+}
+
+/// A keyboard's key while the opening plays is the opening's, as every other
+/// remote's is: nothing under it is pressed.
+#[test]
+fn a_keyboard_key_does_not_reach_under_the_opening() {
+    use slint::ComponentHandle as _;
+    let (ui, _scratch) = driven();
+    wear(crate::layout::Layout::Quiet);
+    let shown = || ui.global::<crate::QuietIntro>().get_shown();
+    let at = || app(|app| (app.route(), app.home.column()));
+    let before = at();
+    let enter = "\n";
+    let escape = "\u{1b}";
+    let down = String::from(char::from(slint::platform::Key::DownArrow));
+
+    app(|app| {
+        app.appearance.intro.skip = crate::appearance::IntroSkip::Never;
+        app.play_intro();
+        app.keyboard(enter);
+        app.keyboard_released(enter);
+        app.keyboard(escape);
+        app.keyboard("a");
+    });
+    assert!(shown(), "nothing skips it");
+    app(|app| {
+        app.appearance.intro.skip = crate::appearance::IntroSkip::OkOrBack;
+        app.keyboard(&down);
+    });
+    assert!(shown(), "an arrow is neither Ok nor Back");
+    app(|app| app.keyboard(escape));
+    assert!(!shown());
+    // Held down, it is still the opening's; let go, the next is the screen's.
+    let key = |app: &crate::App| app.opening_key.clone();
+    app(|app| app.keyboard(escape));
+    assert_eq!(app(|app| key(app)).as_deref(), Some(escape));
+    app(|app| app.keyboard_released(escape));
+    assert_eq!(app(|app| key(app)), None);
+    app(|app| {
+        app.appearance.intro.skip = crate::appearance::IntroSkip::AnyKey;
+        app.play_intro();
+        app.keyboard("a");
+    });
+    assert!(!shown(), "a letter is a key");
+    assert_eq!(at(), before, "and none of them was the screen's");
+}
+
+/// Paired devices, the first one connected.
+fn paired(names: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "present": true, "controller": {"address": "00", "powered": true}, "devicesKnown": true,
+        "devices": names.iter().enumerate().map(|(at, name)| serde_json::json!({
+            "address": format!("AA:BB:CC:00:00:{:02X}", name.as_bytes()[0]), "name": name,
+            "paired": true, "connected": at == 0, "trusted": true, "icon": "input-keyboard",
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Ok held down under a sheet is the sheet's own Ok, and one that was down
+/// when the sheet came up is spent.
+#[test]
+fn a_long_ok_under_a_sheet_opens_no_menu() {
+    let (_ui, _scratch) = driven();
+    wear(crate::layout::Layout::Quiet);
+    app(|app| {
+        app.stack.push(crate::route::Route::Bluetooth);
+        app.bt.open();
+        app.bt.take_status(&paired(&["Klavye", "Fare"]));
+        app.bt.index = 1;
+        assert!(app.wants_ok_hold(), "a paired device has a menu");
+        // Down on the device, and Power before it is let go.
+        assert!(app.ok_down());
+        app.act(mediabox_core::InputAction::Power);
+        assert!(matches!(app.sheet, Some(crate::Sheet::Power { .. })));
+        assert!(!app.wants_ok_hold());
+        app.ok_held_long();
+        assert!(app.ok_down(), "its repeats are swallowed");
+        app.ok_up();
+        assert!(matches!(app.sheet, Some(crate::Sheet::Power { .. })), "and its release");
+        assert!(!app.ok_down(), "a press of its own is the sheet's, at once");
+    });
+}
+
+/// A row that has another device in it by the time the button comes up is
+/// not what was pressed.
+#[test]
+fn a_press_on_a_row_that_moved_is_no_click() {
+    let (_ui, _scratch) = driven();
+    app(|app| {
+        app.stack.push(crate::route::Route::Bluetooth);
+        app.bt.open();
+        app.bt.take_status(&paired(&["Fare", "Klavye"]));
+        let zone = crate::pointer::Zone::BtRows;
+        let was = app.pointer_identity(zone, 1);
+        assert!(was.is_some());
+        app.bt.take_status(&paired(&["Fare", "Klavye"]));
+        assert_eq!(app.pointer_identity(zone, 1), was, "asked again, the same one");
+        app.bt.take_status(&paired(&["Anahtar", "Fare", "Klavye"]));
+        assert_ne!(app.pointer_identity(zone, 1), was);
+        assert_eq!(app.pointer_identity(zone, 99), None);
+
+        // The same by the button itself: a click takes the focus to its row
+        // and presses it, and this one does neither.
+        app.bt.take_status(&paired(&["Fare", "Klavye"]));
+        app.bt.index = 0;
+        app.pointer_motion(crate::pointer::Motion::Absolute(0.5, 0.5));
+        app.pointer_button(true);
+        app.pointer_press("bt-rows", 1, true);
+        app.bt.take_status(&paired(&["Anahtar", "Fare", "Klavye"]));
+        app.pointer_press("bt-rows", 1, false);
+        app.pointer_button(false);
+        assert_eq!(app.bt.index, 0, "another device is there now");
+        app.pointer_button(true);
+        app.pointer_press("bt-rows", 1, true);
+        app.pointer_press("bt-rows", 1, false);
+        app.pointer_button(false);
+        assert_eq!(app.bt.index, 1, "left as it was, it is a click");
+    });
+}
+
+/// Backspace erases while there is text; then it is Back, on a press of its
+/// own and not on the repeats of the one that emptied the field.
+#[test]
+fn backspace_is_back_only_once_the_field_is_empty_and_pressed_again() {
+    use crate::route::Route;
+    let (_ui, _scratch) = driven();
+    let back = "\u{8}";
+    for route in [Route::Search, Route::Account] {
+        app(|app| {
+            app.stack.reset(Route::Home);
+            app.stack.push(route);
+            for letter in ["a", "b"] {
+                app.keyboard(letter);
+            }
+            for _ in 0..6 {
+                app.keyboard(back);
+            }
+            assert_eq!(app.route(), route, "held down, it stops at the empty field");
+            app.keyboard_released(back);
+            for _ in 0..3 {
+                app.keyboard(back);
+                app.keyboard_released(back);
+            }
+            assert_ne!(app.route(), route, "pressed again, it is Back");
+        });
+    }
+    // The caret at the start of an address is not an empty field.
+    app(|app| {
+        app.stack.reset(Route::Home);
+        app.stack.push(Route::Account);
+        app.account.typed('a');
+        app.account.step(-1, 0);
+        for _ in 0..3 {
+            app.keyboard(back);
+            app.keyboard_released(back);
+        }
+        assert_eq!((app.route(), app.account.email()), (Route::Account, "a"));
+    });
+}
+
+/// A line that was asked for and comes once the subtitle is off is not drawn:
+/// nothing would take it away again.
+#[test]
+fn the_caption_clock_goes_only_while_a_subtitle_is_on() {
+    let (_ui, _scratch) = driven();
+    app(|app| {
+        assert!(!app.captions_wanted());
+        app.watch_captions();
+        assert!(!app.caption_timer.running(), "no film");
+
+        app.here = Some(crate::Playing { seen: true, ..crate::Playing::new() });
+        let asked = app.here.as_ref().map(|playing| playing.asked);
+        app.now.subtitles = vec![crate::screens::now_playing::Track { selected: true, ..Default::default() }];
+        app.watch_captions();
+        assert!(app.caption_timer.running());
+        app.caption_came(asked, "bir satır".into());
+        assert_eq!(app.caption, "bir satır");
+        app.caption_came(asked.map(|at| at - std::time::Duration::from_secs(1)), "önceki film".into());
+        assert_eq!(app.caption, "bir satır", "the film before this one's");
+
+        app.now.subtitles[0].selected = false;
+        app.watch_captions();
+        assert!(!app.caption_timer.running() && app.caption.is_empty());
+        app.caption_came(asked, "geç kalan".into());
+        assert!(app.caption.is_empty(), "asked for while it was on");
+    });
+}
+
+/// A sign-out that was not written down is said where it was asked for.
+#[test]
+fn a_sign_out_that_is_not_kept_is_said_in_the_settings() {
+    let (ui, _scratch) = driven();
+    app(|app| {
+        app.stack.push(crate::route::Route::Settings);
+        app.account_answered(Ok(serde_json::json!({})), false);
+    });
+    assert_eq!(ui.get_notice(), "");
+    assert!(crate::not_saved(&serde_json::json!({"authenticated": false, "sessionSaved": false})));
+    assert!(!crate::not_saved(&serde_json::json!({"authenticated": true})));
+    app(|app| app.account_answered(Ok(serde_json::json!({})), true));
+    assert!(ui.get_notice().contains("kaydedilemedi"), "{}", ui.get_notice());
+}
+
+/// Of the same setting pressed twice only the last is sent; another setting
+/// waiting behind it does not stand in for it.
+#[test]
+fn only_a_later_press_of_the_same_setting_stands_in_for_one() {
+    let language = |code: &str| serde_json::json!({"command": "subtitle_preference_set", "language": code});
+    let sync = serde_json::json!({"command": "subtitle_auto_sync_set", "enabled": true});
+    let waiting = std::collections::VecDeque::from([crate::SubtitleSetting::Keep(sync.clone())]);
+    assert!(!crate::overtaken(&language("tr"), &waiting));
+    let waiting = std::collections::VecDeque::from([
+        crate::SubtitleSetting::Keep(sync),
+        crate::SubtitleSetting::Read,
+        crate::SubtitleSetting::Keep(language("en")),
+    ]);
+    assert!(crate::overtaken(&language("tr"), &waiting));
+}
+
+/// The catalogue's zoom is the catalogue's: the account form, which the box's
+/// settings open too and which fills the panel as it is, is drawn at one.
+#[test]
+fn the_account_form_is_never_zoomed() {
+    use slint::ComponentHandle as _;
+    let (ui, _scratch) = driven();
+    let zoom = |route| {
+        app(|app| {
+            app.ui_prefs.scale = 175;
+            app.stack.reset(route);
+            app.apply_zoom(&ui);
+        });
+        ui.global::<crate::Metrics>().get_zoom()
+    };
+    assert_eq!(zoom(crate::route::Route::MediaSettings), 1.75);
+    assert_eq!(zoom(crate::route::Route::Account), 1.0);
+    assert_eq!(zoom(crate::route::Route::Settings), 1.0);
+    crate::platform::set_zoom(1.0);
+}
+
+/// Under reduced motion nothing on the Bluetooth page moves while it scans:
+/// its shared spinner stands as Quiet OS's own drawing does.
+#[test]
+fn a_scan_is_still_under_reduced_motion() {
+    use slint::ComponentHandle as _;
+    let (ui, _scratch) = driven();
+    wear(crate::layout::Layout::Quiet);
+    let drawn = || {
+        for turn in 0..4 {
+            settle(&ui);
+            slint::platform::update_timers_and_animations();
+            // Whether anything moves is what drawing it finds out: last.
+            SHOT_WINDOW.with(|slot| {
+                let window = slot.borrow().clone().expect("the window");
+                window.request_redraw();
+                window.draw_if_needed(|renderer| {
+                    let blank = slint::platform::software_renderer::PremultipliedRgbaColor::default();
+                    renderer.render(&mut vec![blank; (W * H) as usize], W as usize);
+                });
+            });
+            if turn < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    };
+    family_show(&ui, "bluetooth-scan");
+    drawn();
+    assert!(ui.window().has_active_animations(), "scanning");
+    ui.global::<crate::QuietMotion>().set_reduced(true);
+    drawn();
+    assert!(!ui.window().has_active_animations(), "and still");
+    ui.global::<crate::QuietMotion>().set_reduced(false);
+    drawn();
+    assert!(ui.window().has_active_animations(), "and scanning again");
+}
+
+/// What the control plane keeps, read while a choice is still on its way to
+/// it, is older than the choice and is not drawn over it.
+#[test]
+fn a_reading_older_than_a_choice_on_its_way_is_not_taken() {
+    let (_ui, _scratch) = driven();
+    let old = || serde_json::json!({"subtitle_preference": "en", "subtitle_chosen": true});
+    let drawn = || app(|app| app.now.subtitle_preference.clone());
+    app(|app| app.set_subtitle_preference(Some("tr".into())));
+    app(|app| app.subtitle_preferences_read(0, old()));
+    assert_eq!(drawn().as_deref(), Some("tr"));
+    app(|app| app.subtitle_preferences_read(1, old()));
+    assert_eq!(drawn().as_deref(), Some("en"));
+}

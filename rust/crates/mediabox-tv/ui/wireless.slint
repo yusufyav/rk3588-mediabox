@@ -55,7 +55,9 @@ export struct WifiRow {
 component Spinner inherits Rectangle {
     in property <length> size: Metrics.icon;
     in property <brush> ink: Theme.muted;
-    property <float> p: mod(animation-tick(), 1333ms) / 1333ms;
+    // Still under reduced motion: three quarters of a ring, as it stands at
+    // the middle of its cycle, and no frame asked for.
+    property <float> p: Theme.motion ? mod(animation-tick(), 1333ms) / 1333ms : 0.5;
     property <float> head-p: min(p * 2, 1);
     property <float> tail-p: max(p * 2 - 1, 0);
     property <float> head: 0.75 * head-p * head-p * (3 - 2 * head-p);
@@ -65,7 +67,7 @@ component Spinner inherits Rectangle {
     property <angle> a0: (tail + offset) * 360deg;
     property <angle> a1: max((head + offset) * 360deg, a0 + 4deg);
     // The whole ring's turn.
-    out property <angle> turn: mod(animation-tick(), 4444ms) / 4444ms * 720deg - 90deg;
+    out property <angle> turn: (Theme.motion ? mod(animation-tick(), 4444ms) / 4444ms * 720deg : 0deg) - 90deg;
     width: size;
     height: size;
 
@@ -765,7 +767,7 @@ export component WifiScreen inherits Rectangle {
                 text: adding ? "Ağ ekleyin" : target;
                 color: Theme.text;
                 font-size: Metrics.root-font * 1.25;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 horizontal-alignment: center;
             }
 
@@ -786,7 +788,7 @@ export component WifiScreen inherits Rectangle {
                             ? #0a0c10
                             : (ssid-text == "" ? #ffffff66 : Theme.text);
                         font-size: Metrics.root-font * 1.1;
-                        font-weight: 700;
+                        font-weight: Theme.w-strong;
                     }
                 }
                 PointerTarget { zone: "wifi-form"; index: 0; }
@@ -814,7 +816,7 @@ export component WifiScreen inherits Rectangle {
                         text: secure ? "‹  WPA/WPA2/WPA3-Personal  ›" : "‹  Yok  ›";
                         color: focus-at == "security" ? #0a0c10 : Theme.text;
                         font-size: Metrics.root-font * 0.95;
-                        font-weight: 700;
+                        font-weight: Theme.w-strong;
                     }
                 }
                 PointerTarget { zone: "wifi-form"; index: 1; }
@@ -842,7 +844,7 @@ export component WifiScreen inherits Rectangle {
                                 ? #0a0c10
                                 : (password-mask == "" ? #ffffff66 : Theme.text);
                             font-size: Metrics.root-font * 1.1;
-                            font-weight: 700;
+                            font-weight: Theme.w-strong;
                         }
                     }
                     PointerTarget { zone: "wifi-form"; index: 2; }
@@ -858,7 +860,7 @@ export component WifiScreen inherits Rectangle {
                         text: show ? "Gizle" : "Göster";
                         color: focus-at == "show" ? #0a0c10 : Theme.text;
                         font-size: Metrics.root-font * 0.95;
-                        font-weight: 700;
+                        font-weight: Theme.w-strong;
                     }
                     PointerTarget { zone: "wifi-form"; index: 3; }
                 }
@@ -882,7 +884,7 @@ export component WifiScreen inherits Rectangle {
                     text: busy ? "Bağlanıyor…" : (adding ? "Kaydet" : "Bağlan");
                     color: focus-at == "join" ? #0a0c10 : Theme.text;
                     font-size: Metrics.root-font * 1.05;
-                    font-weight: 700;
+                    font-weight: Theme.w-strong;
                 }
                 PointerTarget { zone: "wifi-form"; index: 4; }
             }

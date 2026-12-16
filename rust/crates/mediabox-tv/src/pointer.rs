@@ -390,6 +390,8 @@ pub enum Zone {
     LiveKeypad,
     LiveSetup,
     LiveActions,
+    /// A key of the manual scan form's number pad (row * 100 + column).
+    LiveEntry,
 }
 
 /// A live menu target's column that is its row's title.
@@ -472,6 +474,7 @@ impl Zone {
             "live-panel" => Zone::LivePanel,
             "live-keypad" => Zone::LiveKeypad,
             "live-setup" => Zone::LiveSetup,
+            "live-entry" => Zone::LiveEntry,
             "live-actions" => Zone::LiveActions,
             _ => return None,
         })
@@ -549,6 +552,7 @@ impl Zone {
             | Zone::LivePanel
             | Zone::LiveKeypad
             | Zone::LiveSetup
+            | Zone::LiveEntry
             | Zone::LiveActions => (Some(Route::Live), Layer::Choice),
         }
     }
@@ -741,6 +745,7 @@ pub fn zone_name(zone: Zone) -> &'static str {
         Zone::LivePanel => "live-panel",
         Zone::LiveKeypad => "live-keypad",
         Zone::LiveSetup => "live-setup",
+        Zone::LiveEntry => "live-entry",
         Zone::LiveActions => "live-actions",
     }
 }
@@ -1719,7 +1724,7 @@ mod tests {
     const W: f32 = 1920.0;
     const H: f32 = 1080.0;
 
-    const ALL_ZONES: [Zone; 75] = [
+    const ALL_ZONES: [Zone; 76] = [
         Zone::DetailActions,
         Zone::DetailSources,
         Zone::DetailEpisodes,
@@ -1794,6 +1799,7 @@ mod tests {
         Zone::LivePanel,
         Zone::LiveKeypad,
         Zone::LiveSetup,
+        Zone::LiveEntry,
         Zone::LiveActions,
     ];
 
@@ -1913,6 +1919,7 @@ mod tests {
             Zone::LivePanel,
             Zone::LiveKeypad,
             Zone::LiveSetup,
+            Zone::LiveEntry,
             Zone::LiveActions,
         ] {
             assert_eq!(
@@ -2054,6 +2061,7 @@ mod tests {
             (Route::Live, Zone::LivePanel, Zone::LiveSurface),
             (Route::Live, Zone::LiveKeypad, Zone::LiveSurface),
             (Route::Live, Zone::LiveSetup, Zone::LiveSurface),
+            (Route::Live, Zone::LiveEntry, Zone::LiveSurface),
             (Route::Live, Zone::LiveActions, Zone::LiveSurface),
         ] {
             assert!(

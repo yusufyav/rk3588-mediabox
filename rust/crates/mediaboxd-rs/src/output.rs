@@ -508,15 +508,27 @@ impl Output {
 
     /// Whether a film's frame rate chooses the refresh, from now on and for
     /// the film playing now: turned off, the kept mode goes back at once;
-    /// turned on, the film playing is matched again.
+    /// turned on, the film playing is matched again. Where that film refuses
+    /// it the setting is as it was, in force and on the disk alike: what is
+    /// refused is not kept.
     pub fn set_matching(&self, enabled: bool) -> Result<OutputStatus, String> {
-        write_atomic(&self.paths.matching, if enabled { "on\n" } else { "off\n" })
-            .map_err(|error| format!("Ayar kaydedilemedi: {error}"))?;
+        let keep = |enabled: bool| {
+            write_atomic(&self.paths.matching, if enabled { "on\n" } else { "off\n" })
+                .map_err(|error| format!("Ayar kaydedilemedi: {error}"))
+        };
+        keep(enabled)?;
         let events = {
             let mut state = self.state();
-            state.matching = enabled;
+            let before = std::mem::replace(&mut state.matching, enabled);
             match state.content.as_ref().map(|content| (content.film, content.output.cadence)) {
-                Some((film, cadence)) => self.match_film(&mut state, film, cadence, None)?.1,
+                Some((film, cadence)) => match self.match_film(&mut state, film, cadence, None) {
+                    Ok((_, events)) => events,
+                    Err(error) => {
+                        state.matching = before;
+                        keep(before)?;
+                        return Err(error);
+                    }
+                },
                 None => vec![OutputEvent::Changed],
             }
         };
@@ -1688,6 +1700,22 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
         let (setting, _, content) = next_apply(&mut events).await;
         assert_eq!(offer.select(&setting).unwrap().label, "3840x2160p23.976");
         assert!(content);
+    }
+
+    /// What the film playing refuses is not kept: not in force, not on the
+    /// disk, and the answer is the refusal.
+    #[tokio::test]
+    async fn a_matching_that_is_refused_is_not_kept() {
+        let rig = Rig::new();
+        rig.observe(1, Some(&bytes(SONY))).unwrap();
+        let output = rig.output();
+        output.content_start(7, Cadence::from_fps(24.0).unwrap()).unwrap();
+        assert!(output.status().content_matching);
+        // The display's offer is not read: there is nothing to match against.
+        output.state().snapshot.as_mut().unwrap().offer = None;
+        assert!(output.set_matching(false).is_err());
+        assert!(output.status().content_matching);
+        assert_eq!(std::fs::read_to_string(&output.paths.matching).unwrap().trim(), "on");
     }
 
     #[tokio::test]

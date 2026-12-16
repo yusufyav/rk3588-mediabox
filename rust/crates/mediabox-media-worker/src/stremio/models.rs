@@ -505,11 +505,14 @@ pub struct SessionStatus {
     pub notes: Vec<String>,
     /// The picture the account has on Stremio, when it has one.
     pub avatar: Option<String>,
+    /// Whether it outlives this process (`SessionStore::saved`). Told only
+    /// when it does not.
+    pub saved: bool,
 }
 
 impl SessionStatus {
     pub fn as_json(&self) -> Value {
-        json!({
+        let mut status = json!({
             "authenticated": self.authenticated,
             "userId": self.user_id,
             "email": self.email,
@@ -521,6 +524,10 @@ impl SessionStatus {
             },
             "apiReachable": self.api_reachable,
             "notes": strings(&self.notes),
-        })
+        });
+        if !self.saved {
+            status["sessionSaved"] = Value::Bool(false);
+        }
+        status
     }
 }

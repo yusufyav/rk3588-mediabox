@@ -400,6 +400,26 @@ impl Wifi {
         self.focusable().get(self.index).cloned()
     }
 
+    /// Whether the form, which holds text, is up.
+    pub fn typing(&self) -> bool {
+        self.face == Face::Password
+    }
+
+    /// What a pointer's target is now, for a press to be told from a release
+    /// after the list has moved under it.
+    pub fn target_is(&self, target: WifiTarget) -> Option<String> {
+        match (self.face, target) {
+            (Face::List, WifiTarget::Row(slot) | WifiTarget::Info(slot)) => {
+                self.focusable().get(slot).map(|row| format!("{row:?}"))
+            }
+            (Face::Saved, WifiTarget::Row(slot)) => self.saved().get(slot).cloned(),
+            (Face::Details, WifiTarget::Button(at)) => {
+                self.details_buttons().get(at).map(|button| format!("{button:?} {:?}", self.details))
+            }
+            _ => None,
+        }
+    }
+
     /// Every remembered network, by name: "Kayıtlı ağlar".
     pub fn saved(&self) -> Vec<String> {
         // WifiEntry.TITLE_COMPARATOR.
@@ -1233,6 +1253,11 @@ impl Bluetooth {
             .into_iter()
             .filter(|row| !matches!(row, BtLine::Note(_) | BtLine::Header(_)))
             .collect()
+    }
+
+    /// What a pointer's row is now (`Wifi::target_is`).
+    pub fn target_is(&self, slot: usize) -> Option<String> {
+        self.focusable().get(slot).map(|row| format!("{row:?}"))
     }
 
     pub fn focused_row(&self) -> Option<BtLine> {

@@ -5,7 +5,7 @@ import { LivingFocus } from "quiet/materials.slint";
 import { DisplayBand, ScreenModel } from "quiet/instruments.slint";
 import {
     Icon, FocusRing, ValueBadge, StatusChip, SettingCard, ActionButton, ChoiceRow,
-    InfoPanel, InfoLine, Badge, Dialog, StateNote, ChoiceItem, ChoiceSheet, TrialSheet,
+    InfoPanel, InfoLine, Badge, Dialog, DialogTitle, StateNote, ChoiceItem, ChoiceSheet, TrialSheet,
 } from "kit.slint";
 
 // The display settings, in two faces.
@@ -177,7 +177,7 @@ component Reading inherits Rectangle {
                 text: value;
                 color: Theme.text;
                 font-size: Metrics.t-primary * 1.05;
-                font-weight: 750;
+                font-weight: Theme.w-title;
                 wrap: no-wrap;
             }
             if sub != "": Text {
@@ -308,7 +308,7 @@ component ColourCellBox inherits Rectangle {
                     + (cell.now && cell.selected ? " · şu an" : "");
                 color: lit ? #ffffff : (cell.selected ? Theme.focus : (cell.ok ? Theme.text : Theme.dim));
                 font-size: Metrics.t-meta * 0.92;
-                font-weight: 700;
+                font-weight: Theme.w-strong;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 wrap: no-wrap;
@@ -389,7 +389,7 @@ component Panel inherits Rectangle {
             text: title;
             color: Theme.text;
             font-size: Metrics.t-primary;
-            font-weight: 700;
+            font-weight: Theme.w-strong;
             vertical-alignment: center;
             wrap: no-wrap;
         }
@@ -666,7 +666,7 @@ component AdvancedFace inherits Rectangle {
                         text: "BİLGİSAYAR MODLARI";
                         color: Theme.muted;
                         font-size: Metrics.t-meta * 0.8;
-                        font-weight: 700;
+                        font-weight: Theme.w-strong;
                         letter-spacing: Metrics.t-meta * 0.06;
                         vertical-alignment: bottom;
                     }
@@ -882,12 +882,7 @@ component EdidDialog inherits Dialog {
     in property <OutputView> view;
     panel-w: Metrics.dialog-w * 1.3;
 
-    Text {
-        text: "EDID bilgileri";
-        color: Theme.text;
-        font-size: Metrics.t-section;
-        font-weight: 750;
-    }
+    DialogTitle { ask: "BİLGİ"; text: "EDID bilgileri"; }
     VerticalLayout {
         spacing: 0px;
         for kv in view.edid: Rectangle {

@@ -616,6 +616,67 @@ component Panel inherits Rectangle {
 // its result as a card with the count in large thin figures -- the
 // receivers' Durum page said our way. Black behind: the receiver is not
 // the picture's while it searches.
+// The manual form's number pad, beside the form, in the form's own
+// materials: what is typed over three digits a row, then Sil, 0 and Tamam.
+component EntryPad inherits Rectangle {
+    in property <string> label;
+    in property <string> text;
+    in property <string> unit;
+    in property <[string]> keys;
+    in property <int> at-key;
+    property <length> dp: Dp.dp;
+    property <length> key-w: 88 * dp;
+    property <length> key-h: 48 * dp;
+    property <length> gap: 8 * dp;
+
+    x: 72 * dp + 360 * dp + 16 * dp;
+    y: 72 * dp;
+    width: 3 * key-w + 2 * gap + 32 * dp;
+    height: 52 * dp + 56 * dp + 4 * key-h + 3 * gap + 32 * dp;
+    background: #263238E6;
+    border-radius: 2 * dp;
+    drop-shadow-blur: 8 * dp;
+    drop-shadow-color: #00000080;
+    PointerSwallow { }
+    Text {
+        x: 24 * dp;
+        y: 18 * dp;
+        text: root.label;
+        color: #EEEEEE80;
+        font-size: 14 * dp;
+        font-weight: 300;
+    }
+    Text {
+        x: 24 * dp;
+        y: 52 * dp;
+        height: 48 * dp;
+        text: (root.text == "" ? "—" : root.text) + "  " + root.unit;
+        color: #EEEEEE;
+        font-size: 28 * dp;
+        font-weight: 300;
+        vertical-alignment: center;
+    }
+    for key[i] in root.keys: Rectangle {
+        x: 16 * dp + mod(i, 3) * (root.key-w + root.gap);
+        y: 52 * dp + 56 * dp + floor(i / 3) * (root.key-h + root.gap);
+        width: root.key-w;
+        height: root.key-h;
+        border-radius: 2 * dp;
+        background: i == root.at-key ? #0176BC : #FFFFFF14;
+        PointerTarget { zone: "live-entry"; index: floor(i / 3) * 100 + mod(i, 3); }
+        Text {
+            width: 100%;
+            height: 100%;
+            text: key;
+            color: #EEEEEE;
+            font-size: (key == "Sil" || key == "Tamam") ? 16 * dp : 22 * dp;
+            font-weight: 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 component Setup inherits Rectangle {
     in property <string> title;
     in property <[LivePanelRow]> rows;
@@ -630,6 +691,8 @@ component Setup inherits Rectangle {
     in property <float> progress: -1;
     in property <[string]> actions;
     in property <int> at-action;
+    /// The number pad is open over it: its rows take no pointer.
+    in property <bool> blocked;
     property <length> dp: Dp.dp;
 
     background: #000000;
@@ -659,7 +722,7 @@ component Setup inherits Rectangle {
             height: 48 * dp;
             border-radius: 2 * dp;
             background: i == root.at-row ? #0176BC : transparent;
-            if row.enabled: PointerTarget { zone: "live-setup"; index: i; }
+            if row.enabled && !root.blocked: PointerTarget { zone: "live-setup"; index: i; }
             Text {
                 x: 16 * dp;
                 width: parent.width * 0.6;
@@ -867,6 +930,12 @@ export component LiveTv inherits Rectangle {
     in property <float> setup-progress: -1;
     in property <[string]> setup-actions;
     in property <int> setup-focus;
+    in property <bool> entry-shown;
+    in property <string> entry-label;
+    in property <string> entry-text;
+    in property <string> entry-unit;
+    in property <[string]> entry-keys;
+    in property <int> entry-key;
     /// No signal: the last picture is not left frozen on the plane below,
     /// it is covered, as the reference does.
     in property <bool> dark;
@@ -980,6 +1049,15 @@ export component LiveTv inherits Rectangle {
         progress: root.setup-progress;
         actions: root.setup-actions;
         at-action: root.setup-focus;
+        blocked: root.entry-shown;
+    }
+
+    if root.setup-shown && root.entry-shown: EntryPad {
+        label: root.entry-label;
+        text: root.entry-text;
+        unit: root.entry-unit;
+        keys: root.entry-keys;
+        at-key: root.entry-key;
     }
 
     // The way back, for a pointer: the remote's Back -- an overlay goes,

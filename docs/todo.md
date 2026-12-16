@@ -49,3 +49,263 @@ probably not affected; not measured.
 **To do:** after a hot-plug of the same sink, when the interface keeps the lit
 display without a modeset, check that the sink is locked (SCDC `0x40`, above
 340 MHz also `0x21`) and force a full modeset of the same mode if it is not.
+
+## Quiet OS review: closing state, 2026-12-17 (the Plus at 10.27.27.36)
+
+From the code review of 2026-12-16, on `fix/quietos-local-improvements`, one
+commit over `main`. It is merged only on the user's word.
+
+CLOSED: code and the checks it needs are done. CODE VERIFIED: code, automatic
+tests and Codex; the failure itself was not tried on the device. DEFERRED: the
+code is done, and what it is for could not be checked safely on the hardware.
+OPEN: a confirmed fault, not fixed -- none.
+
+| ID | What | State | Not tried on the device |
+|---|---|---|---|
+| S2-01 | Channel list written by one hand | CLOSED | |
+| S2-02 | A scan that fails or is cancelled | CLOSED | a scan with no lock; scanned rows on a carrier that does not lock |
+| S2-12 | Number pad in the scan form | CLOSED | |
+| S2-17 | The scan form's signal reading ends | CLOSED | |
+| S2-16 | Number entry under a new channel list | CODE VERIFIED | a list arriving while a number is typed |
+| S2-09 | Favourites and last channel kept in order | CODE VERIFIED | presses in quick succession, a disk that refuses |
+| S2-13 | A refused channel setup setting | CODE VERIFIED | a refusal |
+| S2-06 | A refused HDMI-CEC or light setting | CODE VERIFIED | a refusal |
+| S2-32 | A television command that fails | CODE VERIFIED | a failed command |
+| S2-15 | A fan curve half saved | CODE VERIFIED | a failed save |
+| S2-14 | What a fan reset says | CODE VERIFIED | a reset |
+| S2-05 | Joining and forgetting a network | CODE VERIFIED | a real join, a real forget, their failures |
+| S2-04 | Wi-Fi switched off stays off | DEFERRED | all of it: needs Ethernet and a reboot |
+
+### Done
+
+**WP-01, Live TV channel list integrity (S2-01, S2-02).** `mediaboxd-rs`
+`live.rs`, `mediabox-dvb` `service.rs`.
+
+- Every read-modify-write of `/var/lib/mediabox/live-guide.json` goes through
+  `change_guide` (one lock, never held across an await). `keep_guide` writes a
+  temp file of its own (`create_new`, 0640), fsyncs it and the directory, and
+  renames it; a failed write leaves the old list. A list that is there but
+  cannot be read is not replaced by an empty one.
+- A scan writes nothing while it runs: its steps go into a `ScanDraft` and are
+  played over the list as it is when the scan ends. Nothing is written when no
+  carrier locked (`no_lock`), when the scan is cancelled (a cancel after the
+  commit has started is refused), or when the receiver is lost. A rescan
+  renews only the carriers that locked with a whole SDT; a partial SDT only
+  adds; rows a neighbour's lock gave are taken back from the draft.
+- `select.json` carries `seq`; the receiver writes the `select_seq` it last
+  applied into `guide.json`. A scan and the guide update take a guide only
+  for their own selection. After a USB reconnect onto the start transponder
+  while another was selected, the guide is marked `u64::MAX` (it matches no
+  selection) until the next select, which then always retunes. The reconnect
+  itself behaves as before.
+- Verified: `cargo test -p mediaboxd-rs` 324 passed, `-p mediabox-dvb` 77+1+1.
+  Codex, 10 rounds, last: "WP-01 bloke edici bulgu: yok". On the device,
+  driven through the daemon socket (not through the interface):
+  1. Full rescan cancelled at carrier 3/44: list byte for byte the same.
+  2. Manual scan, 12380 V: 1 channel added, nothing removed, TKGS 590 -> 590.
+     16 TKGS rows had a missing ONID filled in.
+  3. Full rescan: 189 s, 37/44 carriers locked, 64 channels added, none
+     removed. No known field was overwritten; only missing ONID (511 rows)
+     and TSID (362 rows) were filled in.
+- Not verified on hardware: keeping scanned rows on a carrier that does not
+  lock (no scanned rows existed on the 7 that did not), and a scan with no
+  lock at all (the antenna was not touched). Both are covered by tests only.
+  How the setup screen shows these outcomes is not verified.
+- The channel list was put back after the tests: byte for byte the backup
+  `/root/mediabox-verify/quietos-s2/t1-cancel-20261216T172157Z/live-guide.json`
+  (sha256 `a36891df…`, 590 TKGS, 0 scanned). The list the tests left is kept
+  as `/root/mediabox-verify/quietos-s2/after-tests-live-guide.json`.
+
+**WP-02, Live TV interface (S2-16, S2-17, S2-13, S2-09, S2-12).**
+`mediabox-tv` `screens/live.rs`, `main.rs`, `pointer.rs`, `ui/live.slint`,
+`ui/app.slint`.
+
+- S2-16: a new channel list under the number entry is matched again against
+  what was typed; the chosen channel stays chosen, also when the new order
+  puts it past the eight rows shown.
+- S2-17: the scan form's signal reading ends when the form is not on the
+  screen (Home, live left) or names no carrier. Requests go through one
+  ordered queue, each limited to 15 s; a late reading is not shown.
+- S2-13: a refused TKGS/DiSEqC setting puts the value before back at once,
+  the row says "· kaydedilemedi", and a notice says why.
+- S2-09: `live-tv.json` (favourites, last channel) is written by the
+  interface's ordered writer (`prefs::write_in_background`).
+- S2-12: Ok or a click on Frekans / Sembol oranı opens a number pad beside
+  the manual form (1–9, Sil 0 Tamam, the Ethernet address pad's layout
+  without the dot). Its look was approved by the user on
+  2026-12-17.
+- The end of a signal reading is sent next, not behind every reading waiting,
+  and up to three times if it does not reach the daemon. A reading is shown
+  only on the carrier it is of, and the daemon gives none while the receiver
+  is being moved. Left: for up to one measuring interval after the new lock
+  the receiver may still say the last carrier's strength.
+- Verified: `cargo test` in `rust/crates/mediabox-tv` 692 passed on the final
+  tree. Codex, closing check: no blocking finding.
+- On the Plus, 3840x2160, 2026-12-17: the pad opens on 1; 1-2-3-3-6-5 gives
+  12336 (the sixth digit is not taken); Sil gives 1233; the edges hold; Back
+  closes it with 12226 unchanged; 11385 and Tamam put 11385 in the form, and
+  the receiver moved to it. Leaving the form put the receiver back on
+  12226 V, which locked again (S2-17, from the receiver's journal).
+  Screenshots: `/var/tmp/rk3588-mediabox/logs/quietos-s2/shots/final/`.
+  S2-13 and S2-09 were not tried on the device.
+- Known, low: the stream monitor (`M`) covers the top edge of the pad's "3".
+
+**WP-03, CEC and fan (S2-06, S2-32, S2-15, S2-14).** `mediabox-tv` `main.rs`,
+`mediaboxd-rs` `fan.rs`.
+
+- S2-06: a refused HDMI-CEC or light setting goes back at once to what the
+  daemon last kept, and a notice says why. Changes go one at a time in the
+  order pressed, each limited to 15 s. A status asked for before a press or an
+  answer does not draw over it.
+- S2-32: "TV'yi aç" and "TV'yi kapat" (settings and the power menu) say when
+  the command could not be sent. The first line says the command is being sent,
+  not that the television is turning on or off: nothing confirms that.
+- S2-15: the overlay, a copy of the old one and the record are all written out
+  before any takes its place; if the record cannot, the old overlay goes back.
+  An overlay that cannot be read refuses the save. Left: power lost between
+  the two renames, and a disk that turns read-only between them (the message
+  says so).
+- S2-14: the notices say "Varsayılan fan eğrisi", which is what a reset saves
+  (`FanCurve::product_default`), not "Kartın kendi eğrisi".
+- The two faces share this code. The web page already behaved so.
+- Verified: `mediaboxd-rs` 325 + 3, `mediabox-core` 80, `mediabox-tv` 692
+  passed. With the overlay's return taken out, the new fan test fails. Codex:
+  six findings in the first round, all fixed; closing check: none blocking.
+- **Not verified on the device**: a refused setting, a television command that
+  fails, a failed save and a reset. They need a fault, a television command or
+  a fan curve change; none was made. The curve files are unchanged.
+
+**WP-04, Wi-Fi (S2-04, S2-05).** `mediaboxd-rs` `wireless.rs`, `staged.rs`
+(the staged writing of S2-15, shared), `packaging/mediabox-wireless-up`.
+
+- S2-04: the choice was in rfkill only, which the boot script unblocks, and
+  systemd-rfkill is masked on purpose. Off is now kept in
+  `/var/lib/mediabox/wifi-off`. The boot script keeps the order the chip needs
+  (Wi-Fi, its interface, Bluetooth) and blocks Wi-Fi after the interface has
+  had its time, so the radio is on for a moment at boot. Off that cannot be
+  written is refused; switching on or joining a network takes the file away.
+- S2-05: the network list, the hidden ones and the netplan file were written
+  one by one, and not atomically. All three change together or none does, and
+  a failed join puts all three back. Forget says when the running connection
+  could not be taken out. netplan's own error text, which can quote a key, is
+  neither shown nor logged.
+- Left: power lost between the renames.
+- Verified without touching the network: `mediaboxd-rs` 328 + 3 passed; host
+  tests run the boot script with stand-in commands. Codex: three findings,
+  fixed; recheck: none blocking.
+- **Not installed.** To check with Ethernet plugged in: install, switch Wi-Fi
+  off, reboot, see it off and Bluetooth on; switch it on and see it rejoin;
+  join with a wrong password; forget a network.
+
+### Installed on the Plus, and the commit
+
+Installed with `scripts/deploy-mediabox-v3.sh --only …`:
+
+| Binary | sha256 | Built from |
+|---|---|---|
+| `mediaboxd-rs` | `769f4a3b…` | this branch before WP-04 |
+| `mediabox-dvb` | `94aba519…` | this commit |
+| `mediabox-tv` | `8005ba5b…` | this commit |
+
+So the daemon and `mediabox-wireless-up` on the device do not have WP-04. The
+interface changed only in a test since. The web page was not installed: only a
+comment changed in it. The rollback
+copies the deploy script wrote, newest first:
+
+- `/opt/rk3588-mediabox/rollback/only-20261216T233516Z/rollback.sh`
+  (`mediabox-tv`, `mediaboxd-rs`: back to the daemon and the
+  interface of 2026-12-16)
+- `/opt/rk3588-mediabox/rollback/only-20261216T181737Z/rollback.sh` (`mediabox-tv`)
+- `only-20261216T180946Z` and `only-20261216T174955Z` (earlier `mediabox-tv`)
+- `only-20261216T165534Z` (`mediaboxd-rs`, `mediabox-dvb`)
+
+Each puts back the files it replaced, after checking its own `SHA256SUMS`.
+To put a channel list back: stop `mediaboxd-rs`; `install -m 0640 -o root
+-g root <backup> /var/lib/mediabox/.live-guide.json.restore`; `mv` it over
+`live-guide.json`; start `mediaboxd-rs`. This was drilled and done once.
+Backups and the helper scripts (`guidecmp.py`, `backup.sh`, `drive.py`) are
+in `/root/mediabox-verify/quietos-s2/`.
+
+### What went wrong in the physical tests
+
+- The interface closed once (2026-12-16 20:52:17). Not a fault: a `back` had
+  left live TV, and the next keys, Ok last, opened Home's Kodi tile. systemd
+  stopped the interface for `kodi.service`, it left cleanly (position kept,
+  settings written), and `mediabox-handback` was run by hand at 20:53:45.
+  No crash, and `mediabox-handback` is as on `main`.
+- `mediabox-tv-drive` finds the interface with `pgrep -f
+  /opt/rk3588-mediabox/bin/mediabox-tv`. A shell whose command line has that
+  path can be the one signalled; that ended an ssh session. Drive it from a
+  script file.
+- 912 MEZZO HD did not open: "Kanal açılamadı (no-rate)", twice. It is
+  encrypted: the receiver locked (13.3 dB, no continuity error) and the stream
+  flowed, its SDT says `free_ca_mode` true, and the interface said the channel
+  is scrambled. With no readable picture header there is no frame rate, and
+  the gate gives up after 10 s, as meant; `live_gate.rs` is as on `main`.
+  The TKGS row says it is free, which is the list's error.
+- The live menu closes after 7 s (`MENU_SHOW`): keys sent by separate
+  commands can land on the channel instead (one channel change happened).
+
+### Still to do by hand
+
+- TV power commands, a fan curve change and anything that can cut the
+  connection need the user's go-ahead first.
+- S2-04 and S2-05 on the device need Ethernet plugged in. On 2026-12-17 both
+  ports of the Plus were down and it was on Wi-Fi only.
+- Still to try by hand on the device: skipping the opening with a keyboard,
+  Backspace held down, a long Ok under a dialog, a mouse click on a Bluetooth
+  row while the list changes, and the fan itself. MX Master 3S, ROG AZOTH and
+  UR02 were paired but not connected.
+- The technical debts C-14 and C-12 are below; they are not part of this
+  branch's packages.
+
+### Before starting on another machine
+
+1. `git fetch origin`. Check that `origin/fix/quietos-local-improvements` is
+   this commit and `origin/main` is still `48ee531`.
+2. Find the Plus. Its address changed from .24 to .36 on this network. The
+   host key alias `opi5plus-vendor` in `~/.ssh/known_hosts` here is stale;
+   `root@10.27.27.36` matches the device's key.
+3. Read the running binaries' `/proc/<pid>/exe` sha256 against the table
+   above. `live-guide.json` is not `a36891df…` any more: live TV adds what it
+   learns of a multiplex. `guidecmp.py diff` must say 590 TKGS, none gone,
+   none changed, settings the same (so on 2026-12-17).
+4. Use the pinned wasm-bindgen (`MEDIABOX_WASM_BINDGEN`, see `CLAUDE.md`) for
+   a deploy. The deploy restarts what it installs; ask first if something is
+   playing.
+5. The table above says what is left to try on the device.
+
+## An external subtitle can come on after the choice has changed (C-14)
+
+**Seen** in the code, not on a screen; in `main` (48ee531) as well.
+
+`Subtitles::put_on` waits for the file from the media worker, up to 30 s for
+each candidate, and then selects it without asking whether it is still wanted.
+Two changes of the preferred language no longer get in each other's way
+(`Subtitles::catch_up`). Left:
+
+- a preference changed while a film starts: `settle` takes its copy of the
+  preferences before it asks for the candidates;
+- a subtitle picked by hand while the automatic one is still loading.
+
+**To do:** ask again, after the wait and before `select_subtitle`, whether the
+film, the preference and `film.manual` are as they were.
+
+## A refresh setting the display refuses late is kept (C-12)
+
+**Seen** in the code; in `main` as well. `Output::set_matching` writes the
+setting and answers before the display's owner has committed the mode; a
+refusal that comes later through `Output::owner_report` does not take the
+setting back. One refused at once is taken back.
+
+**To do:** tie the answer, or the taking back, to the owner's report on that
+request.
+
+## A cold boot stays at 60 Hz on a 144 Hz monitor
+
+**Seen** on the Plus, 2026-12-16, HP X27q on HDMI-A-1: after a cold boot the
+mode is 2560x1440p60 (YUV 8-bit); once the interface is restarted it is
+2560x1440p144 (RGB 8-bit), read in `/sys/kernel/debug/dri/0/summary`.
+
+**Not established:** who sets the first mode and why the interface keeps it.
+Not looked into.

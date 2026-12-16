@@ -205,6 +205,8 @@ thread_local! {
     /// How far this thread's Slint clock is ahead of the monotonic one: none
     /// unless a test steps it (`step_clock`).
     static AHEAD: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
+    /// The monotonic clock as it was when it was stopped (`hold_clock`).
+    static HELD: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
 }
 
 /// Slint's clock (animations and timers, in whole milliseconds) moved on by
@@ -214,6 +216,19 @@ fn step_clock(by: std::time::Duration) {
     AHEAD.with(|ahead| ahead.set(ahead.get() + by));
 }
 
+/// Slint's clock on this thread stands still from here, and moves by
+/// `step_clock` alone: how long a frame takes to draw on a busy machine is
+/// then no part of where an animation has got to.
+fn hold_clock() {
+    let now = wall();
+    HELD.with(|held| held.set(Some(held.get().unwrap_or(now))));
+}
+
+fn wall() -> std::time::Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 impl Platform for Screen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
@@ -221,8 +236,7 @@ impl Platform for Screen {
 
     /// The monotonic clock, and `AHEAD` on top of it.
     fn duration_since_start(&self) -> std::time::Duration {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START.get_or_init(std::time::Instant::now).elapsed() + AHEAD.with(Cell::get)
+        HELD.with(Cell::get).unwrap_or_else(wall) + AHEAD.with(Cell::get)
     }
 }
 
@@ -346,6 +360,14 @@ impl Drawn {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
         self.frame();
+    }
+
+    /// `ms` of Slint's clock, held, a frame every eight of them.
+    fn pass(&self, ms: u64) {
+        for _ in 0..ms.div_ceil(8) {
+            step_clock(std::time::Duration::from_millis(8));
+            self.frame();
+        }
     }
 
     pub(super) fn picture(&self) -> Picture {
@@ -657,9 +679,10 @@ fn the_light_never_jumps() {
 fn a_kept_drawing_is_not_drawn_for_every_frame() {
     let Some(drawn) = Drawn::open() else { return };
     let apps = Rc::new(VecModel::from(launcher(6)));
+    hold_clock();
     drawn.vitals(true, false, 0);
     drawn.home(&apps, 0);
-    drawn.rest(1200);
+    drawn.pass(1200);
     let passes = || {
         let was = PASSES.get();
         drawn.frame();
@@ -676,31 +699,26 @@ fn a_kept_drawing_is_not_drawn_for_every_frame() {
     // (the list alone is four).
     let first = passes();
     assert!(first >= 5, "{first} passes: what is to be kept is not a layer");
-    let settled = std::time::Instant::now() + std::time::Duration::from_millis(320);
-    while std::time::Instant::now() < settled {
-        drawn.frame();
-    }
+    drawn.pass(320);
     for n in 0..20 {
         assert!(drawn.ui.window().has_active_animations(), "still on its way");
         assert_eq!(passes(), 0, "home, frame {n} of the rest of the way");
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        step_clock(std::time::Duration::from_millis(8));
     }
-    drawn.rest(1200);
+    drawn.pass(1200);
     drawn.settings("Sistem");
-    drawn.rest(1200);
+    drawn.pass(1200);
     assert_eq!(passes(), 0, "settings, at rest");
     drawn.settings("Bağlantılar");
     // The heading and the rows are in after 320 ms, at this pace 1.6 s; the
     // emblem's notch takes 560, at this pace 2.8.
     drawn.ui.global::<crate::QuietMotion>().set_pace(5.0);
     drawn.frame();
-    std::thread::sleep(std::time::Duration::from_millis(1800));
-    drawn.frame();
-    drawn.frame();
+    drawn.pass(1800);
     for n in 0..10 {
         assert!(drawn.ui.window().has_active_animations(), "the emblem still turns");
         assert_eq!(passes(), 0, "settings, frame {n} of the notch");
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        step_clock(std::time::Duration::from_millis(8));
     }
 }
 

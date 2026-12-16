@@ -41,7 +41,7 @@ use crate::prefs::{
 };
 use crate::screens::account::Session;
 use crate::screens::audio;
-use crate::screens::now_playing::{PREFERRED_LANGUAGES, preference_name};
+use crate::screens::now_playing::{PREFERENCE_UNSET, PREFERRED_LANGUAGES, preference_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -331,6 +331,8 @@ pub struct Context<'a> {
     /// The daemon's subtitle preferences, as the film's panel keeps them.
     /// `auto_sync` is `None` until the daemon has said anything at all.
     pub subtitle_language: Option<&'a str>,
+    /// Nothing chosen yet, which is not "Kapalı" (`NowPlaying::subtitle_unset`).
+    pub subtitle_unset: bool,
     /// "Tercih edilen ses dili", as the daemon keeps it; `None` until it
     /// has said, which reads as its own default, English.
     pub audio_language: Option<&'a str>,
@@ -576,15 +578,19 @@ fn subtitle_rows(ctx: &Context) -> Vec<Row> {
     let caption = &ctx.prefs.caption;
     let percent = |fraction: f32| format!("{}%", (fraction * 100.0).round() as i32);
     let mut language = Row {
-        value: preference_name(ctx.subtitle_language),
+        value: if ctx.subtitle_unset { PREFERENCE_UNSET.into() } else { preference_name(ctx.subtitle_language) },
         choices: std::iter::once(None)
             .chain(PREFERRED_LANGUAGES.iter().map(|code| Some(*code)))
             .map(preference_name)
             .collect(),
-        selected: ctx
-            .subtitle_language
-            .and_then(|code| PREFERRED_LANGUAGES.iter().position(|known| *known == code))
-            .map_or(0, |at| at + 1),
+        // Past the last option while nothing is chosen: none carries the mark.
+        selected: if ctx.subtitle_unset {
+            PREFERRED_LANGUAGES.len() + 1
+        } else {
+            ctx.subtitle_language
+                .and_then(|code| PREFERRED_LANGUAGES.iter().position(|known| *known == code))
+                .map_or(0, |at| at + 1)
+        },
         ..Row::new(Control::SubtitleLanguage, RowKind::Choice, "Varsayılan Altyazı Dili", "")
     }
     .in_group("Altyazılar");
@@ -1144,7 +1150,8 @@ impl MediaSettings {
     fn change(&mut self, rows: &[Row]) -> Step {
         match rows.get(self.row()) {
             Some(row) if row.enabled && row.kind == RowKind::Choice && !row.choices.is_empty() => {
-                self.picker = Some(Picker { control: row.control, focus: row.selected.min(row.choices.len() - 1) });
+                let focus = if row.selected < row.choices.len() { row.selected } else { 0 };
+                self.picker = Some(Picker { control: row.control, focus });
                 Step::Moved
             }
             Some(row) if row.enabled && matches!(row.kind, RowKind::Toggle | RowKind::Action | RowKind::Link | RowKind::Preview) => {
@@ -1240,6 +1247,7 @@ mod tests {
             audio: None,
             output: None,
             subtitle_language: None,
+            subtitle_unset: false,
             audio_language: None,
             subtitle_auto_sync: None,
             subtitle_show_incompatible: None,
@@ -1520,6 +1528,26 @@ mod tests {
         let row = player(super::rows(Category::Player, &context));
         assert!(!row.enabled);
         assert!(row.hint.contains("Kodi"));
+    }
+
+    /// Nothing chosen yet: said so, no option marked, and the list opens on
+    /// "Kapalı", which Ok then chooses.
+    #[test]
+    fn an_unset_subtitle_language_marks_no_option() {
+        let prefs = MediaPreferences::default();
+        let session = session(false);
+        let mut context = ctx(&prefs, &session);
+        context.subtitle_auto_sync = Some(true);
+        let off = rows(Category::Player, &context);
+        assert_eq!((off[0].value.as_str(), off[0].selected), ("Kapalı", 0));
+        context.subtitle_unset = true;
+        let unset = rows(Category::Player, &context);
+        assert_eq!(unset[0].value, "Belirtilmedi");
+        assert!(unset[0].selected >= unset[0].choices.len());
+        let mut screen = MediaSettings::new();
+        assert_eq!(screen.change(&unset[..1]), Step::Moved);
+        assert_eq!(screen.picker.map(|picker| picker.focus), Some(0));
+        assert_eq!(language_pick(0), None);
     }
 
     #[test]

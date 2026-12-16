@@ -17,6 +17,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const LOGGER: &str = "media.stremio.api";
 
@@ -70,6 +71,9 @@ impl StoredSession {
 pub struct SessionStore {
     path: Option<PathBuf>,
     session: Mutex<StoredSession>,
+    /// The file says what `session` does: a sign-in that could not be
+    /// written lasts until this process ends, and whoever signed in is told.
+    saved: AtomicBool,
 }
 
 /// `Path.with_suffix(".tmp")`.
@@ -92,6 +96,7 @@ impl SessionStore {
         Self {
             path,
             session: Mutex::new(session),
+            saved: AtomicBool::new(true),
         }
     }
 
@@ -132,7 +137,9 @@ impl SessionStore {
         let Some(path) = &self.path else {
             return;
         };
-        if let Err(error) = Self::write(path, &current) {
+        let written = Self::write(path, &current);
+        self.saved.store(written.is_ok(), Ordering::SeqCst);
+        if let Err(error) = written {
             log::warning(
                 LOGGER,
                 &format!("Stremio session could not be persisted: {error}"),
@@ -162,7 +169,16 @@ impl SessionStore {
         self.set(StoredSession::default());
         if let Some(path) = &self.path {
             let _ = fs::remove_file(path);
+            // No file is nobody signed in, whether or not one was written.
+            if !path.exists() {
+                self.saved.store(true, Ordering::SeqCst);
+            }
         }
+    }
+
+    /// Whether the session will still be this one after a restart.
+    pub fn saved(&self) -> bool {
+        self.saved.load(Ordering::SeqCst)
     }
 }
 

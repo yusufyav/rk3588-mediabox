@@ -410,10 +410,10 @@ struct App {
     /// changes the row on the same frame, the daemon's answer replaces it, and
     /// a poll that was already in flight when the press happened is ignored
     /// for this one field: it cannot know about a choice made after it left.
-    leds_pending: Option<mediabox_core::LedMode>,
+    leds_drawn: Drawn,
     /// A CEC panel change on its way: the drawn value is the one pressed, and
     /// the machine poll does not put the old one back meanwhile.
-    cec_pending: bool,
+    cec_drawn: Drawn,
     /// The seconds last drawn on the display question, and whether its
     /// buttons were taking Ok yet, so it is redrawn when either changes and
     /// not four times a second.
@@ -441,8 +441,8 @@ struct App {
     left_film: Option<Instant>,
     /// The subtitle line drawn over the film now.
     caption: String,
-    /// Bumped by every change to the subtitle settings the control plane
-    /// keeps, so an answer read before the change cannot put it back.
+    /// How many times a subtitle setting the control plane keeps was changed
+    /// here, so an answer read before the last change cannot put it back.
     subtitle_generation: u64,
     /// Ok held down where a hold means something of its own, and not yet
     /// let go.
@@ -450,6 +450,11 @@ struct App {
     /// Space is down on a film: the keyboard repeats it while held, and one
     /// press is one pause.
     space_down: bool,
+    /// Backspace is down: what it erased last was the end of the text, and
+    /// only a press of its own is Back.
+    backspace_down: bool,
+    /// The keyboard's key that the opening took, while it is down.
+    opening_key: Option<String>,
 
     /// The film this interface started on its own video plane, if there is
     /// one.
@@ -466,9 +471,10 @@ struct App {
     live_asked: Option<Instant>,
     /// When the channel setup's progress was last asked for.
     live_setup_asked: Option<Instant>,
-    /// The manual scan form's signal reading: last asked, and whether one is on.
+    /// The manual scan form's signal reading: last asked, and the carrier it
+    /// is of while one is on.
     live_signal_asked: Option<Instant>,
-    live_signal_on: bool,
+    live_signal_of: Option<mediabox_core::LiveSource>,
     /// The channel the player was last asked to play.
     live_tuned: Option<u16>,
     /// When the receiver's link was last asked for (`live_receiver_arrived`),
@@ -567,6 +573,11 @@ struct App {
     peripherals_follow_ups: u8,
     /// The volume indicator: until when it is up, and what it shows.
     volume_osd: Option<VolumeOsd>,
+    /// The level and the mute before the keys not answered yet: what the
+    /// daemon last kept, and what a refusal goes back to.
+    volume_kept: Option<(u8, bool)>,
+    /// What asks for the subtitle line (`App::watch_captions`).
+    caption_timer: slint::Timer,
     detail_fade: f32,
     /// A title was opened and its page has not been on the panel yet: the
     /// next frame drawn lets its entrance run (`detail-entered`).
@@ -766,57 +777,48 @@ impl App {
 
     /// Backspace, which is a deletion on a screen that holds text and the way
     /// out everywhere else.
+    ///
+    /// One rule for every field: a letter off while there is one, and Back
+    /// when there is nothing left to take -- on a press of its own. Held
+    /// down, it empties the field and stops there: the repeat that finds it
+    /// empty does not close the screen under the hand.
     fn backspace(&mut self) {
+        let held = std::mem::replace(&mut self.backspace_down, true);
         if self.modal() {
             self.act(InputAction::Back);
             return;
         }
-        match self.route() {
+        let erased = match self.route() {
             Route::Search => {
-                if self.search.typed('\u{8}') == screens::search::Press::Edited {
+                let edited = self.search.typed('\u{8}') == screens::search::Press::Edited;
+                if edited {
                     self.suggest_soon();
-                    self.paint();
                 }
+                edited
             }
-            Route::Account => {
-                if self.account.typed('\u{8}') {
-                    self.paint();
-                }
-            }
-            Route::Wifi => {
-                if self.wifi.typed('\u{8}') {
-                    self.paint();
-                } else {
-                    self.act(InputAction::Back);
-                }
-            }
+            // With the caret at the start of what is written nothing comes
+            // off, and nothing is left either: the form stays.
+            Route::Account => self.account.typed('\u{8}') || self.account.holds_text(),
+            Route::Wifi if self.wifi.typing() => self.wifi.typed('\u{8}'),
             // A letter off a field of "İçerik".
-            Route::MediaSettings if self.content_typing() => {
-                if self.content_page.typed('\u{8}') {
-                    self.paint();
-                }
-            }
+            Route::MediaSettings if self.content_typing() => self.content_page.typed('\u{8}'),
             // A letter off the spotlight picker's search.
             Route::MediaSettings if self.spot_picker.as_ref().is_some_and(|picker| picker.editing) => {
-                if self.spot_picker.as_mut().is_some_and(|picker| picker.typed('\u{8}')) {
-                    self.paint();
-                }
+                self.spot_picker.as_mut().is_some_and(|picker| picker.typed('\u{8}'))
             }
             // A digit off a wired port's number pad.
-            Route::Settings if self.settings.typing_ethernet() => {
-                if self.settings.ethernet.backspace() {
-                    self.paint();
-                }
-            }
+            Route::Settings if self.settings.typing_ethernet() => self.settings.ethernet.backspace(),
             // A digit typed into a fan curve cell, then the edit itself.
-            Route::Settings if self.settings.typing_cooling() => {
-                if self.settings.cooling.backspace() {
-                    self.paint();
-                } else {
-                    self.act(InputAction::Back);
-                }
+            Route::Settings if self.settings.typing_cooling() => self.settings.cooling.backspace(),
+            _ => {
+                self.act(InputAction::Back);
+                return;
             }
-            _ => self.act(InputAction::Back),
+        };
+        if erased {
+            self.paint();
+        } else if !held {
+            self.act(InputAction::Back);
         }
     }
 
@@ -924,6 +926,11 @@ impl App {
     // ----------------------------------------------------------------- sheets
 
     fn open_sheet(&mut self, sheet: Sheet) {
+        // An Ok still down went down on what is now under the sheet: it is
+        // spent, and neither its repeats nor its release press the sheet.
+        if let Some(hold) = self.ok_hold.as_mut() {
+            hold.fired = true;
+        }
         self.sheet = Some(sheet);
         self.paint();
     }
@@ -934,6 +941,12 @@ impl App {
     }
 
     fn act_on_sheet(&mut self, intent: Intent) {
+        // The box's volume, whatever is asked over the screen; the rest of
+        // the transport stays out of a sheet (`actions::intent_for`).
+        if let Intent::Transport(transport) = intent {
+            self.transport(transport);
+            return;
+        }
         let Some(sheet) = self.sheet.as_mut() else {
             return;
         };
@@ -1865,6 +1878,7 @@ impl App {
             | Zone::LivePanel
             | Zone::LiveKeypad
             | Zone::LiveSetup
+            | Zone::LiveEntry
             | Zone::LiveActions => {
                 use screens::live::LiveTarget;
                 let target = match zone {
@@ -1874,6 +1888,7 @@ impl App {
                     Zone::LivePanel => LiveTarget::Panel(index),
                     Zone::LiveKeypad => LiveTarget::Keypad(index),
                     Zone::LiveSetup => LiveTarget::Setup(index),
+                    Zone::LiveEntry => LiveTarget::Entry(row, col),
                     _ => LiveTarget::Action(index),
                 };
                 let (at, now) = (Instant::now(), screens::live::utc_now());
@@ -2141,8 +2156,9 @@ impl App {
     }
 
     /// What a target is, where a load can give its place to another while a
-    /// press is on it: a board shelf's title (or its "Tümünü Gör") and a
-    /// library title. Elsewhere a place is what it is, and this is nothing.
+    /// press is on it: a board shelf's title (or its "Tümünü Gör"), a
+    /// library title, a network or a Bluetooth device. Elsewhere a place is
+    /// what it is, and this is nothing.
     fn pointer_identity(&self, zone: pointer::Zone, index: usize) -> Option<String> {
         match (self.route(), zone) {
             (Route::Media, pointer::Zone::Shelves | pointer::Zone::PosterDismiss | pointer::Zone::PosterMenu) => {
@@ -2150,6 +2166,13 @@ impl App {
                 self.media.identity(row, column)
             }
             (Route::Library, pointer::Zone::Grid) => self.library.item_at(index).map(|item| item.id.clone()),
+            // A scan puts networks and devices in as it finds them.
+            (Route::Wifi, pointer::Zone::WifiRows) => self.wifi.target_is(screens::wireless::WifiTarget::Row(index)),
+            (Route::Wifi, pointer::Zone::WifiInfo) => self.wifi.target_is(screens::wireless::WifiTarget::Info(index)),
+            (Route::Wifi, pointer::Zone::WifiButtons) => {
+                self.wifi.target_is(screens::wireless::WifiTarget::Button(index))
+            }
+            (Route::Bluetooth, pointer::Zone::BtRows) => self.bt.target_is(index),
             _ => None,
         }
     }
@@ -2416,6 +2439,7 @@ impl App {
         if let Some(audio) = self.audio_status() {
             let mut level = audio.setting.volume;
             let mut muted = audio.setting.muted;
+            self.volume_kept.get_or_insert((level, muted));
             match step {
                 Some(step) => {
                     level = (i16::from(level) + step).clamp(0, 100) as u8;
@@ -2663,6 +2687,13 @@ impl App {
 
     // --------------------------------------------------------- the lights
 
+    /// Draws a setting's section of the status as `section`.
+    fn draw_section(&mut self, name: &str, section: Value) {
+        if let Some(status) = self.status.as_mut().and_then(Value::as_object_mut) {
+            status.insert(name.into(), section);
+        }
+    }
+
     /// Puts a mode on the settings row and draws it.
     ///
     /// Writes into the kept status rather than beside it, so there is one
@@ -2690,11 +2721,6 @@ impl App {
         self.recompose_settings();
     }
 
-    /// The daemon's answer to a light being set.
-    ///
-    /// Whatever it says is what the row shows, including a refusal: a board
-    /// that would not take the write must not be left displaying the mode
-    /// somebody asked for.
     /// The daemon's answer about the display: its whole account, which
     /// replaces the kept one, or a refusal in its own words.
     fn output_answered(&mut self, answer: Result<Value, String>) {
@@ -2802,8 +2828,8 @@ impl App {
                     match (reset, pending) {
                         (false, true) => "Fan eğrisi kaydedildi",
                         (false, false) => "Fan eğrisi zaten bu",
-                        (true, true) => "Kartın kendi eğrisine dönülecek",
-                        (true, false) => "Zaten kartın kendi eğrisi",
+                        (true, true) => "Varsayılan fan eğrisine dönülecek",
+                        (true, false) => "Zaten varsayılan fan eğrisi",
                     }
                     .into(),
                 );
@@ -2814,17 +2840,17 @@ impl App {
     }
 
     /// The daemon's account of CEC after a panel change, or why it refused.
-    fn cec_answered(&mut self, answer: Result<Value, String>) {
-        self.cec_pending = false;
-        match answer {
-            Ok(cec) => {
-                if let Some(status) = self.status.as_mut().and_then(Value::as_object_mut) {
-                    status.insert("cec".into(), cec);
-                }
-            }
-            // The row goes back to what the daemon kept on the next poll;
-            // the reason is said now.
-            Err(message) => self.say(format!("HDMI-CEC ayarı uygulanmadı: {message}")),
+    /// Refused, the panel goes back to what the daemon kept, and says why.
+    fn cec_answered(&mut self, ticket: u64, answer: Result<Value, String>) {
+        let (answer, refusal) = match answer {
+            Ok(cec) => (Some(cec), None),
+            Err(message) => (None, Some(message)),
+        };
+        if let Some(cec) = self.cec_drawn.answered(ticket, answer) {
+            self.draw_section("cec", cec);
+        }
+        if let Some(message) = refusal {
+            self.say(format!("HDMI-CEC ayarı uygulanmadı: {message}"));
         }
         self.recompose_settings();
     }
@@ -2859,12 +2885,21 @@ impl App {
         }
     }
 
-    fn leds_answered(&mut self, answer: Option<Value>) {
-        self.leds_pending = None;
-        if let Some(leds) = answer {
-            if let Some(status) = self.status.as_mut().and_then(Value::as_object_mut) {
-                status.insert("leds".into(), leds);
-            }
+    /// The daemon's answer to a light being set.
+    ///
+    /// Whatever it says is what the row shows, including a refusal: a board
+    /// that would not take the write must not be left displaying the mode
+    /// somebody asked for.
+    fn leds_answered(&mut self, ticket: u64, answer: Result<Value, String>) {
+        let (answer, refusal) = match answer {
+            Ok(leds) => (Some(leds), None),
+            Err(message) => (None, Some(message)),
+        };
+        if let Some(leds) = self.leds_drawn.answered(ticket, answer) {
+            self.draw_section("leds", leds);
+        }
+        if let Some(message) = refusal {
+            self.say(format!("Gösterge ışığı ayarlanamadı: {message}"));
         }
         self.recompose_settings();
     }
@@ -4957,6 +4992,9 @@ impl App {
 
     fn tick_live(&mut self) {
         let Some(live) = self.live.as_mut() else {
+            // Live television left while the scan form measured: the
+            // receiver is put back all the same.
+            self.end_live_signal();
             return;
         };
         let effect = live.tick(Instant::now());
@@ -4994,28 +5032,43 @@ impl App {
         }
         // The manual scan form shows the signal of the carrier typed, as
         // Sony's Manual Tuning does; leaving it puts the receiver back.
+        // Only while the form is on the screen: Home leaves it open under
+        // another route.
+        let shown = self.route() == Route::Live;
         let form = self.live.as_ref().filter(|live| {
-            live.layer == screens::live::Layer::Setup && live.setup.stage == screens::live::SetupStage::Manual
+            shown && live.layer == screens::live::Layer::Setup && live.setup.stage == screens::live::SetupStage::Manual
         }).map(|live| live.setup.manual.source());
         match form {
-            Some(source) => {
-                if self.live_signal_asked.is_none_or(|at| at.elapsed() >= LIVE_SIGNAL_REFRESH) {
-                    self.live_signal_asked = Some(Instant::now());
-                    if let Some(source) = source {
-                        self.live_signal_on = true;
-                        spawn_live_signal(Some(source));
+            Some(Some(source)) => {
+                // Another carrier: the last one's reading is not its own,
+                // whenever this one's is asked for.
+                if self.live_signal_of.as_ref() != Some(&source) {
+                    self.live_signal_of = Some(source.clone());
+                    if self.live.as_mut().is_some_and(|live| live.setup.signal.take().is_some()) {
+                        self.paint();
                     }
                 }
-            }
-            None if self.live_signal_on => {
-                self.live_signal_on = false;
-                if let Some(live) = self.live.as_mut() {
-                    live.setup.signal = None;
+                if self.live_signal_asked.is_none_or(|at| at.elapsed() >= LIVE_SIGNAL_REFRESH) {
+                    self.live_signal_asked = Some(Instant::now());
+                    spawn_live_signal(Some(source));
                 }
-                spawn_live_signal(None);
             }
-            None => {}
+            // No carrier the form can name (a number typed half way, or none):
+            // the last one's reading is not left up.
+            Some(None) | None => self.end_live_signal(),
         }
+    }
+
+    /// The scan form's signal reading ended, once.
+    fn end_live_signal(&mut self) {
+        if self.live_signal_of.take().is_none() {
+            return;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.setup.signal = None;
+        }
+        spawn_live_signal(None);
+        self.paint();
     }
 
     fn live_effect(&mut self, effect: screens::live::Effect) {
@@ -5057,23 +5110,25 @@ impl App {
             }
             Effect::TkgsCancel => spawn_live_tkgs_cancel(),
             Effect::TkgsOrdering(hd_first) => {
-                spawn_live_setting("live_tkgs_ordering_set", "hd_first", hd_first);
+                spawn_live_setting(screens::live::SetupRow::Ordering, "live_tkgs_ordering_set", "hd_first", hd_first);
                 self.paint();
             }
             Effect::TkgsMode(off) => {
-                spawn_live_setting("live_tkgs_mode_set", "off", off);
+                spawn_live_setting(screens::live::SetupRow::TkgsMode, "live_tkgs_mode_set", "off", off);
                 self.paint();
             }
             Effect::TkgsCategories(shown) => {
-                spawn_live_setting("live_tkgs_categories_set", "shown", shown);
+                spawn_live_setting(screens::live::SetupRow::Categories, "live_tkgs_categories_set", "shown", shown);
                 self.paint();
             }
-            Effect::Diseqc(port) => {
+            Effect::Diseqc { port, before } => {
                 detached("mediabox-tv-live-setting", async move {
                     let client = rpc::Client::new(socket_path());
                     if let Err(error) = client.call(serde_json::json!({"command": "live_diseqc_set", "port": port})).await {
                         eprintln!("mediabox-tv.live live_diseqc_set failed: {error}");
+                        live_setting_refused(screens::live::SetupRow::Diseqc, screens::live::Refused::Port(before), error.to_string());
                     }
+                    // The list's answer puts the setting kept back on the screen.
                     spawn_live_channels();
                 });
                 self.paint();
@@ -5128,9 +5183,18 @@ impl App {
         self.paint();
     }
 
-    fn live_signal_arrived(&mut self, reading: (bool, Option<u64>, Option<f64>)) {
+    fn live_signal_arrived(&mut self, of: &mediabox_core::LiveSource, reading: (bool, Option<u64>, Option<f64>)) {
+        // A late answer to a reading since ended, or of the carrier before
+        // this one, is not put up.
+        if self.live_signal_of.as_ref() != Some(of) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
-        if live.layer == screens::live::Layer::Setup && live.setup.stage == screens::live::SetupStage::Manual {
+        if live.layer == screens::live::Layer::Setup
+            && live.setup.stage == screens::live::SetupStage::Manual
+            // The form may have moved on since the last tick.
+            && live.setup.manual.source().as_ref() == Some(of)
+        {
             live.setup.signal = Some(reading);
             self.paint();
         }
@@ -5430,11 +5494,36 @@ impl App {
         self.open(Route::NowPlaying);
     }
 
+    /// The subtitle line's own clock, going while a subtitle is on and only
+    /// then: ten times a second is most of what wakes an interface at rest.
+    ///
+    /// The player draws nothing over the film -- its frames go straight to
+    /// the video plane -- so this interface asks for the line on screen and
+    /// draws it. A tenth of a second is the whole of the error this adds to
+    /// a line's timing.
+    fn watch_captions(&mut self) {
+        let wanted = self.captions_wanted();
+        if wanted == self.caption_timer.running() {
+            return;
+        }
+        if wanted {
+            self.caption_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), || {
+                with_app(|app| app.poll_caption());
+            });
+        } else {
+            self.caption_timer.stop();
+        }
+        self.poll_caption();
+    }
+
+    fn captions_wanted(&self) -> bool {
+        self.here.as_ref().is_some_and(|playing| playing.seen) && self.now.subtitle_on()
+    }
+
     /// Ask for the subtitle line on screen, if a subtitle is on and no
     /// answer is outstanding; clear it when none is.
     fn poll_caption(&mut self) {
-        let wanted = self.here.as_ref().is_some_and(|playing| playing.seen) && self.now.subtitle_on();
-        if !wanted {
+        if !self.captions_wanted() {
             if !self.caption.is_empty() {
                 self.caption.clear();
                 if let Some(window) = self.window.upgrade() {
@@ -5446,6 +5535,8 @@ impl App {
         if CAPTION_ASKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // Which film, or channel, the line is asked of.
+        let asked = self.here.as_ref().map(|playing| playing.asked);
         detached("mediabox-tv-caption", async move {
             let client = rpc::Client::new(socket_path());
             let answer = client.subtitle_text_here().await;
@@ -5460,9 +5551,18 @@ impl App {
                 .unwrap_or_default()
                 .to_string();
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.show_caption(text));
+                with_app(|app| app.caption_came(asked, text));
             });
         });
+    }
+
+    /// The line asked of the film `asked` names. Late, it may be the film
+    /// before this one's, or one asked for before the subtitle was turned
+    /// off, which nothing would take away again.
+    fn caption_came(&mut self, asked: Option<std::time::Instant>, text: String) {
+        if self.captions_wanted() && self.here.as_ref().map(|playing| playing.asked) == asked {
+            self.show_caption(text);
+        }
     }
 
     /// A picture subtitle (PGS) is drawn as the player drew it, where it
@@ -5978,7 +6078,11 @@ impl App {
             },
             screens::audio::PlayerRow {
                 label: "Tercih edilen altyazı dili".into(),
-                detail: screens::now_playing::preference_name(self.now.subtitle_preference.as_deref()),
+                detail: if self.now.subtitle_unset {
+                    screens::now_playing::PREFERENCE_UNSET.into()
+                } else {
+                    screens::now_playing::preference_name(self.now.subtitle_preference.as_deref())
+                },
                 active: self.now.subtitle_preference.is_some(),
                 act: screens::audio::PlayerAct::SubtitleLanguage,
             },
@@ -6042,48 +6146,57 @@ impl App {
 
     /// Turn "Otomatik eşitleme" over and keep it.
     fn toggle_subtitle_auto_sync(&mut self) {
-        self.subtitle_generation += 1;
         let next = !self.now.subtitle_auto_sync.unwrap_or(true);
         self.now.subtitle_auto_sync = Some(next);
-        spawn_here(HereCommand::SubtitleAutoSyncSet(next));
+        self.keep_subtitle_setting(serde_json::json!({"command": "subtitle_auto_sync_set", "enabled": next}));
         self.open_controls();
         self.paint();
     }
 
     /// Turn "AutoSync uyumsuz altyazıları göster" over and keep it.
     fn toggle_subtitle_show_incompatible(&mut self) {
-        self.subtitle_generation += 1;
         let next = !self.now.subtitle_show_incompatible.unwrap_or(false);
         self.now.subtitle_show_incompatible = Some(next);
-        spawn_here(HereCommand::SubtitleShowIncompatibleSet(next));
+        self.keep_subtitle_setting(serde_json::json!({"command": "subtitle_show_incompatible_set", "enabled": next}));
         self.open_controls();
         self.paint();
     }
 
     /// "Tercih edilen ses dili", kept by the control plane for the next film.
     fn set_audio_language(&mut self, language: String) {
-        self.subtitle_generation += 1;
         self.now.audio_language = Some(language.clone());
-        spawn_here(HereCommand::AudioLanguage(language));
+        self.keep_subtitle_setting(serde_json::json!({"command": "audio_language_set", "language": language}));
         self.open_controls();
         self.paint();
     }
 
     /// Move "Tercih edilen altyazı dili" by `step` and put it into effect.
     fn step_subtitle_preference(&mut self, step: i32) {
-        let next = screens::now_playing::next_preference(self.now.subtitle_preference.as_deref(), step);
+        // From nothing chosen the first stop is "Kapalı", which is a choice.
+        let next = if self.now.subtitle_unset {
+            None
+        } else {
+            screens::now_playing::next_preference(self.now.subtitle_preference.as_deref(), step)
+        };
         self.set_subtitle_preference(next);
+    }
+
+    /// One of the settings the control plane keeps for subtitles, chosen.
+    fn keep_subtitle_setting(&mut self, request: Value) {
+        self.subtitle_generation += 1;
+        spawn_subtitle_setting(SubtitleSetting::Keep(request));
     }
 
     /// "Tercih edilen altyazı dili", kept by the control plane and put into
     /// effect on the film there is one.
     fn set_subtitle_preference(&mut self, language: Option<String>) {
-        self.subtitle_generation += 1;
         self.now.subtitle_preference = language.clone();
-        spawn_here(HereCommand::SubtitlePreference(language));
+        self.now.subtitle_unset = false;
+        self.keep_subtitle_setting(serde_json::json!({"command": "subtitle_preference_set", "language": language}));
         self.open_controls();
         self.paint();
     }
+
 
     fn open_menu(&mut self, menu: screens::now_playing::Menu) {
         self.now.player_groups = self.player_groups().iter().map(|(_, rows)| rows.len()).collect();
@@ -6443,8 +6556,17 @@ impl App {
         match answer {
             // An answer overtaken by a later request: the level it carries is
             // one the presses after it have already moved on from.
-            Ok(_) if ticket != AUDIO_SENT.load(std::sync::atomic::Ordering::SeqCst) => return,
+            // It is the one to go back to, though, if those are refused.
+            Ok(audio) if ticket != AUDIO_SENT.load(std::sync::atomic::Ordering::SeqCst) => {
+                if self.volume_kept.is_some()
+                    && let Ok(status) = serde_json::from_value::<mediabox_core::AudioStatus>(audio)
+                {
+                    self.volume_kept = Some((status.setting.volume, status.setting.muted));
+                }
+                return;
+            }
             Ok(audio) => {
+                self.volume_kept = None;
                 self.settings.audio.answered();
                 if announce && let Ok(status) = serde_json::from_value::<mediabox_core::AudioStatus>(audio.clone()) {
                     let bitstream = status.stream.as_ref().is_some_and(|stream| stream.bitstream);
@@ -6457,6 +6579,22 @@ impl App {
             Err(error) => {
                 self.settings.audio.refused(error.clone());
                 self.say(error);
+                // The level moved at the press, before the answer: back to
+                // the one kept, unless a later press is still to be answered.
+                if ticket == AUDIO_SENT.load(std::sync::atomic::Ordering::SeqCst)
+                    && let Some((level, muted)) = self.volume_kept.take()
+                {
+                    if let Some(setting) =
+                        self.status.as_mut().and_then(|status| status.pointer_mut("/audio/setting"))
+                    {
+                        setting["volume"] = level.into();
+                        setting["muted"] = muted.into();
+                    }
+                    if let Some(osd) = self.volume_osd.as_mut() {
+                        (osd.level, osd.muted) = (level, muted);
+                        self.paint_volume();
+                    }
+                }
             }
         }
         self.recompose_settings();
@@ -6525,17 +6663,22 @@ impl App {
     fn open_media_settings(&mut self) {
         self.media_settings.enter();
         self.open(Route::MediaSettings);
-        spawn_subtitle_preferences(self.subtitle_generation);
+        spawn_subtitle_setting(SubtitleSetting::Read);
         // What the account keeps of its content, read afresh: another
         // device may have changed it.
         spawn_content(None, None);
     }
 
-    /// The subtitle settings the control plane keeps, as it answered. An
-    /// answer that left before a change made here is older than the change,
-    /// and a film's own poll is the authority while one plays.
-    fn subtitle_preferences_read(&mut self, generation: u64, status: Value) {
-        if generation != self.subtitle_generation || self.here.is_some() {
+    /// The subtitle settings the control plane keeps, as it answered once
+    /// `answered` of the changes made here were behind it. One made since is
+    /// newer than the answer, which is then asked for again, behind it; and
+    /// a film's own poll is the authority while one plays.
+    fn subtitle_preferences_read(&mut self, answered: u64, status: Value) {
+        if self.here.is_some() {
+            return;
+        }
+        if answered != self.subtitle_generation {
+            spawn_subtitle_setting(SubtitleSetting::Read);
             return;
         }
         self.now.take_subtitle_preferences(&status);
@@ -6560,6 +6703,7 @@ impl App {
             audio: audio.as_ref(),
             output: output.as_ref(),
             subtitle_language: self.now.subtitle_preference.as_deref(),
+            subtitle_unset: self.now.subtitle_unset,
             audio_language: self.now.audio_language.as_deref(),
             subtitle_auto_sync: self.now.subtitle_auto_sync,
             subtitle_show_incompatible: self.now.subtitle_show_incompatible,
@@ -6644,7 +6788,9 @@ impl App {
             }
             Control::SubtitleLanguage => {
                 let language = language_pick(index);
-                if language != self.now.subtitle_preference {
+                // "Kapalı" is always sent: a control plane that does not say
+                // whether anything was ever chosen reads as "Kapalı" too.
+                if language.is_none() || language != self.now.subtitle_preference {
                     self.set_subtitle_preference(language);
                 }
             }
@@ -6929,7 +7075,7 @@ impl App {
     /// (`Player.onGamepadSeekAndVol`). Nothing while the setting is off.
     fn gamepad(&mut self, pad: gamepad::Pad) {
         use gamepad::Pad;
-        if !self.ui_prefs.gamepad {
+        if !self.ui_prefs.gamepad || self.opening_takes(matches!(pad, Pad::A | Pad::B), true) {
             return;
         }
         let on_film = self.here.is_some();
@@ -6994,7 +7140,10 @@ impl App {
 
     /// "Arayüzü yakınlaştır" on every screen of "Filmler ve Diziler" -- the
     /// film playing from it too, as the reference's zoom is on its whole
-    /// page, player and all -- and none anywhere else on the box.
+    /// page, player and all -- and none anywhere else on the box. Nor on the
+    /// account form, which the box's own settings open as well: it is one
+    /// keyboard filling nine tenths of the panel's height, and larger than
+    /// that its button is off the panel.
     fn apply_zoom(&mut self, window: &MediaBoxWindow) {
         let catalogue = matches!(
             self.route(),
@@ -7004,7 +7153,6 @@ impl App {
                 | Route::Library
                 | Route::Detail
                 | Route::MediaSettings
-                | Route::Account
                 | Route::NowPlaying
         );
         let zoom = if catalogue { prefs::zoom(self.ui_prefs.scale) } else { 1.0 };
@@ -7814,11 +7962,17 @@ impl App {
     /// `status` is a fresh control-plane status rather than the login's own
     /// reply, so what the screen shows afterwards is what the box will say to
     /// anybody else who asks.
-    fn account_answered(&mut self, answer: Result<Value, String>) {
+    /// `lost`: the media core signed in or out and could not write it down.
+    fn account_answered(&mut self, answer: Result<Value, String>, lost: bool) {
         match answer {
             Ok(status) => {
                 self.status = Some(status);
-                self.account.signed_in(self.status.as_ref());
+                self.account.signed_in(self.status.as_ref(), lost);
+                // Signing out is asked for elsewhere, and the form with its
+                // notice is not what is on the screen then.
+                if lost && self.route() != Route::Account {
+                    self.say(self.account.notice.clone());
+                }
                 self.recompose_settings();
                 // The catalogue is assembled from whatever add-ons the account
                 // brings, so it is stale the moment the account changes: the
@@ -7835,7 +7989,13 @@ impl App {
                 self.media_settings.set_content(false);
                 spawn_content(None, None);
             }
-            Err(why) => self.account.failed(&why),
+            Err(why) => {
+                self.account.failed(&why);
+                // It was done, and only the status after it did not come.
+                if lost {
+                    self.say("Hesap değişikliği kaydedilemedi: cihaz yeniden başlayınca geri alınabilir".into());
+                }
+            }
         }
         self.paint();
     }
@@ -8668,19 +8828,20 @@ impl App {
                     return;
                 };
                 let settings = kept.with(change);
-                // Drawn now; the daemon's answer replaces it.
-                if let Some(cec) = self
+                let Some(cec) = self
                     .status
                     .as_mut()
                     .and_then(|status| status.get_mut("cec"))
                     .and_then(Value::as_object_mut)
-                {
-                    cec.insert("settings".into(), serde_json::to_value(settings).unwrap_or_default());
-                }
-                self.cec_pending = true;
+                else {
+                    return;
+                };
+                // Drawn now; the daemon's answer replaces it.
+                let ticket = self.cec_drawn.pressed(Value::Object(cec.clone()));
+                cec.insert("settings".into(), serde_json::to_value(settings).unwrap_or_default());
                 self.clear_notice();
                 self.recompose_settings();
-                spawn_cec_settings(settings);
+                spawn_panel(mediabox_core::Request::CecSettingsSet { settings }, ticket);
             }
             Action::SetLeds(mode) => {
                 // No message along the bottom. A setting whose own row shows
@@ -8689,16 +8850,17 @@ impl App {
                 // light would sit there over whatever came next.
                 self.clear_notice();
                 // Drawn now, on this frame.
-                self.leds_pending = Some(mode);
+                let kept = self.status.as_ref().and_then(|status| status.get("leds")).cloned();
+                let ticket = self.leds_drawn.pressed(kept.unwrap_or_default());
                 self.show_leds(mode);
-                spawn_leds(mode);
+                spawn_panel(mediabox_core::Request::LedsSet { mode }, ticket);
             }
             Action::WakeTelevision => {
-                self.say("Televizyon uyandırılıyor…".into());
+                self.say("Televizyona açma komutu gönderiliyor…".into());
                 spawn_kodi(KodiCommand::WakeTelevision);
             }
             Action::StandbyTelevision => {
-                self.say("Televizyon beklemeye alınıyor…".into());
+                self.say("Televizyona kapatma komutu gönderiliyor…".into());
                 spawn_kodi(KodiCommand::StandbyTelevision);
             }
             Action::RestartPlayer => {
@@ -8755,7 +8917,7 @@ impl App {
     /// Whether a hold of Ok means something here other than a press: a poster
     /// menu, a network's or a paired device's.
     fn wants_ok_hold(&self) -> bool {
-        if self.here.is_some() {
+        if self.here.is_some() || self.modal() {
             return false;
         }
         match self.route() {
@@ -8898,6 +9060,73 @@ impl App {
         }
     }
 
+    /// A key of a keyboard went down.
+    fn keyboard(&mut self, text: &str) {
+        let Some(first) = text.chars().next() else {
+            return;
+        };
+        let action = input::action_for_key(text);
+        // The key the opening took is its own until it comes up: held down,
+        // its repeats are not a press of what was under it.
+        if self.opening_key.as_deref() == Some(text) {
+            return;
+        }
+        // Backspace is Back to the opening: there is no text under it.
+        let chosen = matches!(action, Some(InputAction::Ok | InputAction::Back)) || input::is_backspace(text);
+        if self.opening_takes(chosen, true) {
+            // Of the keys that mean something underneath; a letter may come
+            // up as another one (Shift let go first).
+            self.opening_key = chosen.then(|| text.to_string());
+            return;
+        }
+        self.opening_key = None;
+        if action == Some(InputAction::Ok) && self.ok_down() {
+            return;
+        }
+        // Space on a film is pause and play again, as in Stremio's player;
+        // anywhere else it is a letter.
+        if text == " " && self.here.is_some() {
+            if !std::mem::replace(&mut self.space_down, true)
+                && let Some(action) = self.dispatcher.accept(InputAction::PlayPause, input::Origin::Keyboard)
+            {
+                self.act(action);
+            }
+            return;
+        }
+        // Backspace is a deletion where there is text and Back where there is
+        // not; only the screen knows which, so it is not routed as an action.
+        if input::is_backspace(text) {
+            self.backspace();
+            return;
+        }
+        match action {
+            Some(action) => {
+                if let Some(action) = self.dispatcher.accept(action, input::Origin::Keyboard) {
+                    self.act(action);
+                }
+            }
+            None => self.typed(first),
+        }
+    }
+
+    /// And came up.
+    fn keyboard_released(&mut self, text: &str) {
+        if self.opening_key.as_deref() == Some(text) {
+            self.opening_key = None;
+        }
+        // Enter's release, for a hold of it to be told from a press, as the
+        // remote's is.
+        if input::action_for_key(text) == Some(InputAction::Ok) {
+            self.ok_up();
+        }
+        if text == " " {
+            self.space_down = false;
+        }
+        if input::is_backspace(text) {
+            self.backspace_down = false;
+        }
+    }
+
     /// A press or a release from the daemon's bus.
     fn bus_input(&mut self, action: InputAction, pressed: bool, source: mediabox_core::InputSource) {
         if pressed {
@@ -8932,8 +9161,8 @@ impl App {
         self.window.upgrade().is_some_and(|window| window.global::<QuietIntro>().get_shown())
     }
 
-    /// The opening, over whatever is on the panel, from its first frame. For
-    /// now only the settings' preview plays it; the boot does not.
+    /// The opening, over whatever is on the panel, from its first frame: at
+    /// the switch-on (`begin_opening`), and as the settings' preview.
     fn play_intro(&mut self) {
         let Some(window) = self.window.upgrade() else { return };
         let intro = window.global::<QuietIntro>();
@@ -9076,13 +9305,20 @@ impl App {
     /// A key while the opening plays is the opening's: it ends it, or -- as
     /// the settings say -- does nothing. Never anything underneath.
     fn intro_takes(&mut self, action: InputAction, pressed: bool) -> bool {
+        self.opening_takes(matches!(action, InputAction::Ok | InputAction::Back), pressed)
+    }
+
+    /// [`App::intro_takes`], for a key that may be no action at all: a letter
+    /// is "any key" too. `chosen`: Ok or Back, the two that may be all there
+    /// is to skip it with.
+    fn opening_takes(&mut self, chosen: bool, pressed: bool) -> bool {
         if self.logo_shown() {
             let leaving = self.window.upgrade().is_some_and(|w| w.global::<QuietBoot>().get_leaving());
             if pressed
                 && !leaving
-                && self.appearance.intro.skip.skips(matches!(action, InputAction::Ok | InputAction::Back))
+                && self.appearance.intro.skip.skips(chosen)
             {
-                eprintln!("mediabox-tv.opening skipped by {action:?}");
+                eprintln!("mediabox-tv.opening skipped");
                 self.opening_intro = false;
                 self.end_intro();
                 self.opening_timer.stop();
@@ -9095,8 +9331,8 @@ impl App {
         if !self.intro_shown() {
             return false;
         }
-        if pressed && self.appearance.intro.skip.skips(matches!(action, InputAction::Ok | InputAction::Back)) {
-            eprintln!("mediabox-tv.intro skipped by {action:?}");
+        if pressed && self.appearance.intro.skip.skips(chosen) {
+            eprintln!("mediabox-tv.intro skipped");
             self.end_intro();
         }
         true
@@ -9171,8 +9407,11 @@ impl App {
     }
 
     /// What the box can run, and how it is doing, on the control plane's word.
+    /// `overtaken`: a panel setting was pressed or answered while this was on
+    /// its way, so what it says of those may be from before.
     fn machine_read(
         &mut self,
+        overtaken: bool,
         display: Option<model::DisplayStatus>,
         status: Option<Value>,
         diagnostics: Option<Value>,
@@ -9187,7 +9426,7 @@ impl App {
             }
         }
         if let Some(mut fresh) = status {
-            if self.cec_pending {
+            if overtaken || self.cec_drawn.waiting() {
                 let kept = self
                     .status
                     .as_ref()
@@ -9197,7 +9436,7 @@ impl App {
                     fresh.insert("cec".into(), kept);
                 }
             }
-            if self.leds_pending.is_some() {
+            if overtaken || self.leds_drawn.waiting() {
                 let kept = self
                     .status
                     .as_ref()
@@ -9734,6 +9973,21 @@ impl App {
             window.set_live_setup_quality(quality);
             window.set_live_setup_actions(model(live.setup.actions().iter().map(|a| slint::SharedString::from(*a)).collect()));
             window.set_live_setup_focus(live.setup.focus as i32);
+            // The number pad over the manual form.
+            window.set_live_entry_shown(live.pad().is_some());
+            if let Some(entry) = live.pad() {
+                let (label, unit) = match entry.row {
+                    screens::live::SetupRow::Frequency => ("Frekans", "MHz"),
+                    _ => ("Sembol oranı", "kS/s"),
+                };
+                window.set_live_entry_label(label.into());
+                window.set_live_entry_text(entry.text.clone().into());
+                window.set_live_entry_unit(unit.into());
+                window.set_live_entry_keys(model(
+                    screens::live::ENTRY_PAD.iter().flatten().map(|k| slint::SharedString::from(*k)).collect(),
+                ));
+                window.set_live_entry_key((entry.key.0 * 3 + entry.key.1) as i32);
+            }
         }
 
         // The banner.
@@ -11567,8 +11821,8 @@ impl App {
             store: session::Store::new(&files.state),
             status: None,
             diag: None,
-            leds_pending: None,
-            cec_pending: false,
+            leds_drawn: Drawn::default(),
+            cec_drawn: Drawn::default(),
             output_seconds: (0, false),
             ethernet_seconds: None,
             fan_pending: false,
@@ -11580,13 +11834,15 @@ impl App {
             subtitle_generation: 0,
             ok_hold: None,
             space_down: false,
+            backspace_down: false,
+            opening_key: None,
             here: None,
             live: None,
             live_kept: files.live_kept,
             live_asked: None,
             live_setup_asked: None,
             live_signal_asked: None,
-            live_signal_on: false,
+            live_signal_of: None,
             live_tuned: None,
             live_receiver_asked: None,
             live_receiver_lost: false,
@@ -11627,6 +11883,8 @@ impl App {
             peripherals_due: None,
             peripherals_follow_ups: 0,
             volume_osd: None,
+            volume_kept: None,
+            caption_timer: slint::Timer::default(),
             detail_fade: 0.0,
             detail_entering: false,
             epoch: 0,
@@ -11725,14 +11983,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The last position, written the moment the display changed hands. Coming
     // back from a film should not mean starting again at the top of the home
     // screen.
+    //
+    // Asked of the event loop: the application lives on its thread and this
+    // runs on another, where `with_app` finds nothing. Then waited for, the
+    // position and the settings alike, no longer than an interface that has
+    // stopped answering may hold up its own stop.
     session::on_shutdown(|| {
-        with_app(|app| {
-            app.remember();
-            app.store.flush();
+        let (done, wait) = std::sync::mpsc::channel();
+        let asked = slint::invoke_from_event_loop(move || {
+            with_app(|app| {
+                app.remember();
+                app.store.flush_then(done);
+            });
         });
-        // The store writes on its own thread; give it the moment it needs
-        // rather than racing the exit below.
-        std::thread::sleep(Duration::from_millis(200));
+        let kept = asked.is_ok() && wait.recv_timeout(Duration::from_secs(1)) == Ok(true);
+        // A setting that could not be written was said when it was not.
+        let prefs = prefs::flush_within(Duration::from_secs(1));
+        eprintln!("mediabox-tv.exit position kept={kept} settings flushed={prefs}");
+    });
+
+    // A choice that did not reach the disk is said, by whoever is drawing.
+    prefs::on_failure(|why| {
+        let message = format!("Seçim şimdilik geçerli ama kaydedilemedi: {why}");
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.say(message)));
     });
 
     // A picture of what is on the television, on request. `kill -USR1` from the
@@ -11804,64 +12077,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keys from the appliance's own keyboards, through libinput. The remote
     // does not come this way — the daemon is the authority for it — and the
     // dispatcher drops a press that arrives on both roads.
-    // Enter's release, for a hold of it to be told from a press, as the
-    // remote's is.
-    window.on_key_released(move |text| {
-        if input::action_for_key(text.as_str()) == Some(InputAction::Ok) {
-            with_app(|app| app.ok_up());
-        }
-        if text.as_str() == " " {
-            with_app(|app| app.space_down = false);
-        }
-    });
+    window.on_key_released(move |text| with_app(|app| app.keyboard_released(text.as_str())));
     // What the arrow is over, and a click on it (ui/pointer.slint).
     wire_pointer(&window);
     window.on_key_pressed(move |text| {
-        let Some(first) = text.chars().next() else {
-            return;
-        };
-        with_app(|app| app.hide_pointer());
-        if input::action_for_key(text.as_str()) == Some(InputAction::Ok) {
-            let mut held = false;
-            with_app(|app| held = app.ok_down());
-            if held {
-                return;
-            }
-        }
-        // Space on a film is pause and play again, as in Stremio's player;
-        // anywhere else it is a letter.
-        if text.as_str() == " " {
-            let mut on_film = false;
-            with_app(|app| {
-                if app.here.is_none() {
-                    return;
-                }
-                on_film = true;
-                if std::mem::replace(&mut app.space_down, true) {
-                    return;
-                }
-                if let Some(action) = app.dispatcher.accept(InputAction::PlayPause, input::Origin::Keyboard) {
-                    app.act(action);
-                }
-            });
-            if on_film {
-                return;
-            }
-        }
-        // Backspace is a deletion where there is text and Back where there is
-        // not; only the screen knows which, so it is not routed as an action.
-        if input::is_backspace(text.as_str()) {
-            with_app(|app| app.backspace());
-            return;
-        }
-        match input::action_for_key(text.as_str()) {
-            Some(action) => with_app(|app| {
-                if let Some(action) = app.dispatcher.accept(action, input::Origin::Keyboard) {
-                    app.act(action);
-                }
-            }),
-            None => with_app(|app| app.typed(first)),
-        }
+        with_app(|app| {
+            app.hide_pointer();
+            app.keyboard(text.as_str());
+        });
     });
 
     // The spotlight's pager filled: its next title.
@@ -11907,10 +12130,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
 
-    // The subtitle line. The player draws nothing over the film -- its frames
-    // go straight to the video plane -- so this interface asks for the line
-    // on screen and draws it. A tenth of a second is the whole of the error
-    // this adds to a line's timing, and it asks only while one is on.
     let loaded = slint::Timer::default();
     if let Some(load) = ui_load() {
         loaded.start(slint::TimerMode::Repeated, Duration::from_secs_f64(1.0 / load.hz), || {
@@ -11922,10 +12141,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let captions = slint::Timer::default();
-    captions.start(slint::TimerMode::Repeated, Duration::from_millis(100), || {
-        with_app(|app| app.poll_caption());
-    });
 
     // A film ends by itself as often as it is stopped, and when it does the
     // player exits and the video window goes dark — this process is the one
@@ -11941,6 +12156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.send_scrub();
                 }
                 app.watch_the_film();
+                app.watch_captions();
                 app.tick_live();
                 app.expire_notice();
                 app.expire_volume();
@@ -12816,19 +13032,11 @@ fn read_live_kept() -> LiveKept {
         .unwrap_or_default()
 }
 
-/// Written whole, through a temporary file, off the event loop.
+/// Written whole, off the event loop, by the interface's one ordered writer:
+/// the favourites and the last channel land in the order they were changed,
+/// and one that does not reach the disk is said.
 fn write_live_kept(kept: LiveKept) {
-    let _ = std::thread::Builder::new().name("mediabox-tv-live-kept".into()).spawn(move || {
-        let path = live_file();
-        let temporary = path.with_extension("tmp");
-        let written = serde_json::to_vec(&kept)
-            .map_err(std::io::Error::other)
-            .and_then(|text| std::fs::write(&temporary, text))
-            .and_then(|()| std::fs::rename(&temporary, &path));
-        if let Err(error) = written {
-            eprintln!("mediabox-tv.live could not keep {}: {error}", path.display());
-        }
-    });
+    prefs::write_in_background(live_file(), kept);
 }
 
 fn spawn_live_channels() {
@@ -12950,23 +13158,83 @@ fn spawn_live_receiver() {
     });
 }
 
+/// How long one signal request may go unanswered: a reading starts the
+/// receiver when none is up (seconds), and is given up on after that.
+const LIVE_SIGNAL_DEADLINE: Duration = Duration::from_secs(15);
+
+/// How often, and how far apart, the end of a reading is sent while it does
+/// not reach the daemon: without it the receiver stays on the form's carrier.
+const LIVE_SIGNAL_END_TRIES: u32 = 3;
+const LIVE_SIGNAL_END_PAUSE: Duration = Duration::from_secs(1);
+
+/// The signal request to send next of those waiting; what is to follow it is
+/// left in `waiting`. A reading overtaken by a later request is dropped, so
+/// the end waits for the one request on its way and not for every one made
+/// before it. The end itself is never dropped: a reading after it starts the
+/// receiver afresh.
+fn next_signal_request(waiting: &mut Vec<Option<mediabox_core::LiveSource>>) -> Option<mediabox_core::LiveSource> {
+    let after = match waiting.iter().rposition(Option::is_none) {
+        Some(end) => waiting.split_off(end + 1),
+        None => return waiting.drain(..).next_back().flatten(),
+    };
+    waiting.clear();
+    waiting.extend(after.into_iter().next_back());
+    None
+}
+
+/// The scan form's signal requests, one at a time and in the order made:
+/// the one that ends the reading never overtakes the one that starts it.
 fn spawn_live_signal(source: Option<mediabox_core::LiveSource>) {
-    detached("mediabox-tv-live-signal", async move {
-        let client = rpc::Client::new(socket_path());
-        let ended = source.is_none();
-        match client.call(serde_json::json!({"command": "live_signal", "source": source})).await {
-            Ok(answer) if !ended => {
-                let reading = (
-                    answer.get("locked").and_then(Value::as_bool).unwrap_or(false),
-                    answer.get("strength_pct").and_then(Value::as_u64),
-                    answer.get("snr_db").and_then(Value::as_f64),
-                );
-                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.live_signal_arrived(reading)));
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Option<mediabox_core::LiveSource>>>> =
+        std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, requests) = std::sync::mpsc::channel::<Option<mediabox_core::LiveSource>>();
+        detached("mediabox-tv-live-signal", async move {
+            let client = rpc::Client::new(socket_path());
+            let mut waiting = Vec::new();
+            let mut tries = 0;
+            loop {
+                if waiting.is_empty() {
+                    let Ok(request) = requests.recv() else { break };
+                    waiting.push(request);
+                }
+                waiting.extend(requests.try_iter());
+                let source = next_signal_request(&mut waiting);
+                // One left unanswered does not hold the ones after it,
+                // the end of the reading above all.
+                let asked = client.call(serde_json::json!({"command": "live_signal", "source": &source}));
+                let answer = tokio::time::timeout(LIVE_SIGNAL_DEADLINE, asked).await.unwrap_or_else(|_| {
+                    Err(rpc::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "yanıt gelmedi")))
+                });
+                // A refusal is an answer: a scan has the receiver by then.
+                if source.is_none() && matches!(answer, Err(rpc::Error::Io(_) | rpc::Error::Malformed(_))) {
+                    tries += 1;
+                    if tries < LIVE_SIGNAL_END_TRIES {
+                        waiting.insert(0, None);
+                        tokio::time::sleep(LIVE_SIGNAL_END_PAUSE).await;
+                        continue;
+                    }
+                }
+                tries = 0;
+                match (answer, source) {
+                    (Ok(answer), Some(source)) => {
+                        let reading = (
+                            answer.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                            answer.get("strength_pct").and_then(Value::as_u64),
+                            answer.get("snr_db").and_then(Value::as_f64),
+                        );
+                        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.live_signal_arrived(&source, reading)));
+                    }
+                    (Ok(_), None) => {}
+                    (Err(error), _) => eprintln!("mediabox-tv.live signal failed: {error}"),
+                }
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("mediabox-tv.live signal failed: {error}"),
-        }
+        });
+        std::sync::Mutex::new(sender)
     });
+    if queue.lock().unwrap_or_else(|p| p.into_inner()).send(source).is_err() {
+        eprintln!("mediabox-tv.live signal requests have stopped");
+    }
 }
 
 fn spawn_live_tkgs_update() {
@@ -13007,13 +13275,30 @@ fn spawn_live_scan(source: Option<mediabox_core::LiveSource>, add_only: bool, fr
 }
 
 /// One of the setup's settings, then the channel list it changes.
-fn spawn_live_setting(command: &'static str, key: &'static str, value: bool) {
+fn spawn_live_setting(row: screens::live::SetupRow, command: &'static str, key: &'static str, value: bool) {
     detached("mediabox-tv-live-setting", async move {
         let client = rpc::Client::new(socket_path());
         if let Err(error) = client.call(serde_json::json!({"command": command, key: value})).await {
             eprintln!("mediabox-tv.live {command} failed: {error}");
+            // The request's value the other way round: what it was before.
+            live_setting_refused(row, screens::live::Refused::Flag(!value), error.to_string());
         }
+        // The list's answer puts the setting kept back on the screen.
         spawn_live_channels();
+    });
+}
+
+/// A channel setup setting the control plane did not keep: said on its row,
+/// and in the notice once the setup is left.
+fn live_setting_refused(row: screens::live::SetupRow, before: screens::live::Refused, message: String) {
+    let _ = slint::invoke_from_event_loop(move || {
+        with_app(|app| {
+            if let Some(live) = app.live.as_mut() {
+                live.setting_refused(row, before);
+            }
+            app.say(format!("Ayar kaydedilemedi — {message}"));
+            app.paint();
+        })
     });
 }
 
@@ -13115,10 +13400,6 @@ enum HereCommand {
     Subtitle(i64),
     SubtitleChoose(String),
     SubtitleAutoSync,
-    SubtitlePreference(Option<String>),
-    AudioLanguage(String),
-    SubtitleAutoSyncSet(bool),
-    SubtitleShowIncompatibleSet(bool),
     Audio(i64),
     SubtitleDelay(f64),
     AudioDelay(f64),
@@ -13319,30 +13600,30 @@ fn spawn_content(change: Option<screens::content::Change>, uid: Option<String>) 
     asked
 }
 
-fn spawn_subtitle_preferences(generation: u64) {
-    detached("mediabox-tv-subtitle-prefs", async move {
-        let client = rpc::Client::new(socket_path());
-        match client.status_here().await {
-            Ok(status) => {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_app(|app| app.subtitle_preferences_read(generation, status));
-                });
-            }
-            Err(e) => eprintln!("mediabox-tv.subtitles preferences unavailable: {e}"),
-        }
-    });
-}
-
 /// Asks the interface's own player where it has got to.
+/// One question at a time: asked for while one is out, it is asked once more
+/// when that one is answered, which may have been read before whatever the
+/// asker had just changed.
 fn spawn_here_status() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static WANTED: AtomicU32 = AtomicU32::new(0);
+    if WANTED.fetch_add(1, Ordering::SeqCst) > 0 {
+        return;
+    }
     detached("mediabox-tv-here-status", async move {
         let client = rpc::Client::new(socket_path());
-        let Ok(status) = client.status_here().await else {
-            return;
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.film_moved(status));
-        });
+        loop {
+            let wanted = WANTED.load(Ordering::SeqCst);
+            if let Ok(status) = client.status_here().await {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.film_moved(status));
+                });
+            }
+            // However many asked meanwhile, one more answers them all.
+            if WANTED.compare_exchange(wanted, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return;
+            }
+        }
     });
 }
 
@@ -13354,6 +13635,77 @@ fn ending_of(status: &Value, film: Option<u64>) -> Option<Value> {
         .get("finished")
         .filter(|finished| finished.get("film").and_then(Value::as_u64) == Some(film))
         .cloned()
+}
+
+/// What the queue of the subtitle settings carries.
+enum SubtitleSetting {
+    Keep(Value),
+    /// What the control plane keeps, for `App::subtitle_preferences_read`.
+    Read,
+}
+
+/// Whether a later press of the same setting is waiting behind this one,
+/// which then need not be sent: the later one says it all.
+fn overtaken(request: &Value, waiting: &std::collections::VecDeque<SubtitleSetting>) -> bool {
+    waiting
+        .iter()
+        .any(|later| matches!(later, SubtitleSetting::Keep(later) if later["command"] == request["command"]))
+}
+
+/// The settings the control plane keeps in its subtitle preferences. One at a
+/// time, in the order pressed: sent on a thread each, two presses could
+/// arrive the other way round and the first be the one kept. Reading them
+/// waits its turn too, so it is never of a moment before a choice it follows.
+///
+/// A choice that is refused, or is in force and not on the disk, is said, and
+/// what the control plane keeps is read back.
+fn spawn_subtitle_setting(setting: SubtitleSetting) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<SubtitleSetting>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<SubtitleSetting>();
+        detached("mediabox-tv-subset", async move {
+            let client = rpc::Client::new(socket_path());
+            let mut waiting = std::collections::VecDeque::new();
+            // Of the choices made here, how many are behind a reading.
+            let mut answered = 0;
+            while let Some(setting) = waiting.pop_front().or_else(|| receive.recv().ok()) {
+                waiting.extend(receive.try_iter());
+                let request = match setting {
+                    SubtitleSetting::Keep(request) => request,
+                    SubtitleSetting::Read => {
+                        match client.subtitle_settings().await {
+                            Ok(status) => {
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    with_app(|app| app.subtitle_preferences_read(answered, status));
+                                });
+                            }
+                            Err(e) => eprintln!("mediabox-tv.subtitles preferences unavailable: {e}"),
+                        }
+                        continue;
+                    }
+                };
+                answered += 1;
+                if overtaken(&request, &waiting) {
+                    continue;
+                }
+                let failed = match client.keep_setting(request).await {
+                    Ok(answer) => answer
+                        .get("unsaved")
+                        .and_then(Value::as_str)
+                        .map(|why| format!("Seçim şimdilik geçerli ama kaydedilemedi: {why}")),
+                    Err(rpc::Error::Io(error)) => Some(format!("Ayarın uygulandığı doğrulanamadı: {error}")),
+                    Err(error) => Some(format!("Ayar uygulanamadı: {error}")),
+                };
+                if let Some(message) = failed {
+                    eprintln!("mediabox-tv.settings {message}");
+                    let _ = slint::invoke_from_event_loop(move || with_app(|app| app.say(message)));
+                    waiting.push_back(SubtitleSetting::Read);
+                }
+            }
+        });
+        send
+    });
+    let _ = queue.send(setting);
 }
 
 fn spawn_here(command: HereCommand) {
@@ -13384,26 +13736,7 @@ fn spawn_here(command: HereCommand) {
             HereCommand::SubtitleAutoSync => {
                 client.transport_here(serde_json::json!("subtitle_auto_sync")).await
             }
-            HereCommand::SubtitlePreference(language) => {
-                client
-                    .call(serde_json::json!({"command": "subtitle_preference_set", "language": language}))
-                    .await
-            }
-            HereCommand::AudioLanguage(language) => {
-                client
-                    .call(serde_json::json!({"command": "audio_language_set", "language": language}))
-                    .await
-            }
-            HereCommand::SubtitleAutoSyncSet(enabled) => {
-                client
-                    .call(serde_json::json!({"command": "subtitle_auto_sync_set", "enabled": enabled}))
-                    .await
-            }
-            HereCommand::SubtitleShowIncompatibleSet(enabled) => {
-                client
-                    .call(serde_json::json!({"command": "subtitle_show_incompatible_set", "enabled": enabled}))
-                    .await
-            }
+
             HereCommand::Audio(id) => {
                 client
                     .transport_here(serde_json::json!({"audio": {"id": id}}))
@@ -13570,6 +13903,14 @@ enum KodiCommand {
 fn spawn_kodi(command: KodiCommand) {
     detached("mediabox-tv-control", async move {
         let client = rpc::Client::new(socket_path());
+        // Asked for from the settings or the power menu, whose line still
+        // says it is being done. The player's own keys have no such line.
+        let failed = match command {
+            KodiCommand::RestartPlayer => Some("Oynatıcı yeniden başlatılamadı"),
+            KodiCommand::WakeTelevision => Some("Televizyon açma komutu iletilemedi"),
+            KodiCommand::StandbyTelevision => Some("Televizyon kapatma komutu iletilemedi"),
+            KodiCommand::PlayPause | KodiCommand::Stop | KodiCommand::Seek(_) => None,
+        };
         let answer = match command {
             KodiCommand::PlayPause => client.kodi_play_pause().await,
             KodiCommand::Stop => client.kodi_stop().await,
@@ -13580,6 +13921,11 @@ fn spawn_kodi(command: KodiCommand) {
         };
         if let Err(e) = answer {
             eprintln!("mediabox-tv.control failed: {e}");
+            if let Some(failed) = failed {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.say(format!("{failed}: {e}")));
+                });
+            }
         }
     });
 }
@@ -13596,17 +13942,25 @@ fn spawn_media_login(email: String, password: String) {
         let answer = match client.media_login(&email, &password).await {
             // The login's own reply is not what the screen shows: a fresh
             // status is, so that what is drawn is what the box would tell
-            // anybody else who asked.
-            Ok(_) => match client.status().await {
-                Ok(status) => Ok(status),
-                Err(error) => Err(error.to_string()),
-            },
-            Err(error) => Err(error.to_string()),
+            // anybody else who asked. Only whether it was written down is
+            // the reply's to say.
+            Ok(reply) => (client.status().await, not_saved(&reply)),
+            Err(error) => (Err(error), false),
         };
         drop(password);
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.account_answered(answer));
-        });
+        account_answer(answer);
+    });
+}
+
+/// What signing in or out says when it holds only until the next start.
+fn not_saved(reply: &Value) -> bool {
+    reply.get("sessionSaved").and_then(Value::as_bool) == Some(false)
+}
+
+fn account_answer((answer, lost): (rpc::Result<Value>, bool)) {
+    let answer = answer.map_err(|error| error.to_string());
+    let _ = slint::invoke_from_event_loop(move || {
+        with_app(|app| app.account_answered(answer, lost));
     });
 }
 
@@ -13614,15 +13968,10 @@ fn spawn_media_logout() {
     detached("mediabox-tv-account", async move {
         let client = rpc::Client::new(socket_path());
         let answer = match client.media_logout().await {
-            Ok(_) => match client.status().await {
-                Ok(status) => Ok(status),
-                Err(error) => Err(error.to_string()),
-            },
-            Err(error) => Err(error.to_string()),
+            Ok(reply) => (client.status().await, not_saved(&reply)),
+            Err(error) => (Err(error), false),
         };
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.account_answered(answer));
-        });
+        account_answer(answer);
     });
 }
 
@@ -13770,8 +14119,8 @@ fn follow_output(output: &Value) {
     }
 }
 
-/// Save a fan curve for the next boot, or `None` to go back to the board's
-/// own. The answer comes back to the event loop either way: a refusal is the
+/// Save a fan curve for the next boot, or `None` to go back to this product's
+/// default. The answer comes back to the event loop either way: a refusal is the
 /// daemon's to explain.
 fn spawn_fan(curve: Option<mediabox_core::FanCurve>) {
     detached("mediabox-tv-fan", async move {
@@ -13791,20 +14140,80 @@ fn spawn_fan(curve: Option<mediabox_core::FanCurve>) {
     });
 }
 
-fn spawn_cec_settings(settings: mediabox_core::CecSettings) {
-    detached("mediabox-tv-cec", async move {
-        let client = rpc::Client::new(socket_path());
-        let answer = client.cec_settings_set(settings).await.map_err(|error| {
-            eprintln!("mediabox-tv.cec settings failed: {error}");
-            match error {
-                rpc::Error::Refused { message, .. } => message,
-                other => other.to_string(),
+/// A section of the status drawn as pressed, before the daemon has answered.
+///
+/// `kept` is the section as the daemon last said it was, while an answer is
+/// waited for: what is drawn again when the last press is refused.
+#[derive(Default)]
+struct Drawn {
+    kept: Option<Value>,
+    sent: u64,
+}
+
+impl Drawn {
+    /// A press, over a section drawn as `now`. Presses on top of one still
+    /// waited for leave what the daemon said alone.
+    fn pressed(&mut self, now: Value) -> u64 {
+        self.kept.get_or_insert(now);
+        self.sent += 1;
+        self.sent
+    }
+
+    fn waiting(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// The daemon's answer to one press, `None` when it refused. Gives back
+    /// what to draw, if that changes: a later press is still drawn as pressed.
+    fn answered(&mut self, ticket: u64, answer: Option<Value>) -> Option<Value> {
+        if ticket == self.sent {
+            let kept = self.kept.take();
+            return answer.or(kept);
+        }
+        if answer.is_some() && self.kept.is_some() {
+            self.kept = answer;
+        }
+        None
+    }
+}
+
+/// Presses of these and answers to them, counted: a status asked for before
+/// one and read after it is older than what is drawn.
+static PANEL_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long one of these may go unanswered: claiming the CEC bus is seconds.
+const PANEL_DEADLINE: Duration = Duration::from_secs(15);
+
+/// The HDMI-CEC panel's and the lights' changes, in the order pressed: each
+/// carries the whole setting, so one arriving late would undo the next.
+fn spawn_panel(request: mediabox_core::Request, ticket: u64) {
+    type Queue = std::sync::OnceLock<std::sync::mpsc::Sender<(mediabox_core::Request, u64)>>;
+    static CEC: Queue = Queue::new();
+    static LEDS: Queue = Queue::new();
+    PANEL_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let cec = matches!(request, mediabox_core::Request::CecSettingsSet { .. });
+    let (queue, name) = if cec { (&CEC, "mediabox-tv-cec") } else { (&LEDS, "mediabox-tv-leds") };
+    let queue = queue.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<(mediabox_core::Request, u64)>();
+        detached(name, async move {
+            let client = rpc::Client::new(socket_path());
+            while let Ok((request, ticket)) = receive.recv() {
+                let answer = match tokio::time::timeout(PANEL_DEADLINE, client.request(&request)).await {
+                    Ok(answer) => answer.map_err(|error| error.to_string()),
+                    Err(_) => Err("yanıt gelmedi".into()),
+                };
+                if let Err(error) = &answer {
+                    eprintln!("{name} {request:?} failed: {error}");
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    PANEL_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    with_app(|app| if cec { app.cec_answered(ticket, answer) } else { app.leds_answered(ticket, answer) });
+                });
             }
         });
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.cec_answered(answer));
-        });
+        send
     });
+    let _ = queue.send((request, ticket));
 }
 
 fn spawn_live_startup(policy: mediabox_core::LiveReceiverStartupPolicy) {
@@ -13843,22 +14252,6 @@ fn spawn_live_tolerance(tolerance: mediabox_core::LiveSignalTolerance) {
             .and_then(|kept| screens::settings::kept_live_tolerance(&kept));
         let _ = slint::invoke_from_event_loop(move || {
             with_app(|app| app.live_tolerance_answered(answer));
-        });
-    });
-}
-
-fn spawn_leds(mode: mediabox_core::LedMode) {
-    detached("mediabox-tv-leds", async move {
-        let client = rpc::Client::new(socket_path());
-        let answer = match client.leds_set(mode).await {
-            Ok(status) => Some(status),
-            Err(error) => {
-                eprintln!("mediabox-tv.leds failed: {error}");
-                None
-            }
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.leds_answered(answer));
         });
     });
 }
@@ -13908,6 +14301,7 @@ fn spawn_machine_poll() {
     detached("mediabox-tv-vitals", async move {
         let client = rpc::Client::new(socket_path());
         loop {
+            let asked_at = PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst);
             let (display, status, diagnostics, kodi) = tokio::join!(
                 client.applications(),
                 client.status(),
@@ -13919,7 +14313,8 @@ fn spawn_machine_poll() {
             let diagnostics = diagnostics.ok();
             let kodi = kodi.ok();
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.machine_read(display, status, diagnostics, kodi));
+                let overtaken = asked_at != PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst);
+                with_app(|app| app.machine_read(overtaken, display, status, diagnostics, kodi));
             });
             tokio::time::sleep(vitals::EVERY).await;
         }
@@ -14301,7 +14696,50 @@ fn deliver(line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Peripheral, connected_peripherals, peripheral_changes};
+    use super::{Drawn, Peripheral, connected_peripherals, next_signal_request, peripheral_changes};
+    use mediabox_core::{LiveSource, SatellitePolarisation};
+    use serde_json::json;
+
+    /// Back while ten readings wait sends the end next, not eleventh; and an
+    /// end is not lost to a reading started after it.
+    #[test]
+    fn the_end_of_a_signal_reading_does_not_wait_behind_the_readings() {
+        let on = |frequency_khz| {
+            Some(LiveSource::Satellite { frequency_khz, symbol_rate_ksps: 27500, polarisation: SatellitePolarisation::Vertical })
+        };
+        let mut waiting = vec![on(1), on(1), on(2), None];
+        assert_eq!(next_signal_request(&mut waiting), None);
+        assert!(waiting.is_empty());
+        let mut waiting = vec![on(1), None, on(2), on(3)];
+        assert_eq!(next_signal_request(&mut waiting), None);
+        assert_eq!(waiting, [on(3)]);
+        assert_eq!(next_signal_request(&mut waiting), on(3));
+        assert!(waiting.is_empty());
+        let mut waiting = vec![on(1), on(2)];
+        assert_eq!(next_signal_request(&mut waiting), on(2));
+        assert!(waiting.is_empty());
+    }
+
+    /// A refused press goes back to what the daemon last kept, not to what
+    /// an earlier press drew.
+    #[test]
+    fn a_refused_setting_is_drawn_as_the_daemon_kept_it() {
+        let mut drawn = Drawn::default();
+        let first = drawn.pressed(json!("kept"));
+        assert_eq!(drawn.answered(first, None), Some(json!("kept")));
+        assert!(!drawn.waiting());
+
+        let first = drawn.pressed(json!("kept"));
+        let second = drawn.pressed(json!("drawn by the first"));
+        assert_eq!(drawn.answered(first, None), None);
+        assert!(drawn.waiting());
+        assert_eq!(drawn.answered(second, None), Some(json!("kept")));
+
+        let first = drawn.pressed(json!("kept"));
+        let second = drawn.pressed(json!("drawn by the first"));
+        assert_eq!(drawn.answered(first, Some(json!("first"))), None);
+        assert_eq!(drawn.answered(second, None), Some(json!("first")));
+    }
 
     /// One look at bluez can find several devices come and gone, and each
     /// is said; one whose battery alone moved is not.

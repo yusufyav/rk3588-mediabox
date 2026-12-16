@@ -9,8 +9,8 @@
 //! A shutdown handler alone would not do: `PAMName=login` puts this process
 //! outside the unit's own cgroup, the reaper escalates to SIGKILL when it has
 //! waited long enough, and a signal that may never be delivered is not
-//! somewhere to keep the only copy of anything. SIGTERM here is a last flush,
-//! not the mechanism.
+//! somewhere to keep the only copy of anything. SIGTERM here is a last flush
+//! -- of what the debounce below was still holding -- not the mechanism.
 //!
 //! Writes are debounced and atomic: a temporary file, fsync, rename. A half
 //! written snapshot read at startup would be worse than none.
@@ -49,7 +49,8 @@ pub struct Store {
 
 enum Message {
     Put(Snapshot),
-    Flush,
+    /// Written now; whoever waits for it is told once it is.
+    Flush(Option<Sender<bool>>),
 }
 
 impl Store {
@@ -61,6 +62,7 @@ impl Store {
             .name("mediabox-tv-state".into())
             .spawn(move || {
                 let mut pending: Option<Snapshot> = None;
+                let mut kept = true;
                 loop {
                     // With something waiting, sleep out the debounce and write
                     // whatever the position ended up being. With nothing
@@ -80,9 +82,17 @@ impl Store {
 
                     match message {
                         Some(Message::Put(snapshot)) => pending = Some(snapshot),
-                        Some(Message::Flush) | None => {
+                        Some(Message::Flush(done)) => {
                             if let Some(snapshot) = pending.take() {
-                                write_atomically(&path, &snapshot);
+                                kept = write_atomically(&path, &snapshot);
+                            }
+                            if let Some(done) = done {
+                                let _ = done.send(kept);
+                            }
+                        }
+                        None => {
+                            if let Some(snapshot) = pending.take() {
+                                kept = write_atomically(&path, &snapshot);
                             }
                         }
                     }
@@ -111,7 +121,12 @@ impl Store {
     }
 
     pub fn flush(&self) {
-        let _ = self.tx.send(Message::Flush);
+        let _ = self.tx.send(Message::Flush(None));
+    }
+
+    /// [`Store::flush`], and `done` told whether the position is on the disk.
+    pub fn flush_then(&self, done: Sender<bool>) {
+        let _ = self.tx.send(Message::Flush(Some(done)));
     }
 }
 
@@ -120,9 +135,10 @@ pub fn read(path: impl AsRef<Path>) -> Option<Snapshot> {
     serde_json::from_str(&text).ok()
 }
 
-fn write_atomically(path: &PathBuf, snapshot: &Snapshot) {
+/// Whether it is on the disk.
+fn write_atomically(path: &PathBuf, snapshot: &Snapshot) -> bool {
     let Ok(text) = serde_json::to_vec(snapshot) else {
-        return;
+        return false;
     };
     let temporary = path.with_extension("tmp");
 
@@ -133,9 +149,10 @@ fn write_atomically(path: &PathBuf, snapshot: &Snapshot) {
     })();
 
     if written.is_ok() {
-        let _ = std::fs::rename(&temporary, path);
+        std::fs::rename(&temporary, path).is_ok()
     } else {
         let _ = std::fs::remove_file(&temporary);
+        false
     }
 }
 
@@ -265,5 +282,33 @@ pub fn on_shutdown(then: impl Fn() + Send + 'static) {
                 let _ = slint::quit_event_loop();
             })
             .expect("the shutdown thread could not be started");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last flush is answered when the position is on the disk, not when
+    /// it was asked for: what `SIGTERM` waits on.
+    #[test]
+    fn a_flush_is_answered_once_the_position_is_written() {
+        let path = std::env::temp_dir().join(format!("mediabox-tv-state-{}.json", std::process::id()));
+        let mut store = Store::new(&path);
+        for n in 0..20 {
+            let position = Snapshot { home_col: n, screen: "home".into(), ..Default::default() };
+            store.put(position.clone());
+            let (done, wait) = std::sync::mpsc::channel();
+            store.flush_then(done);
+            assert_eq!(wait.recv_timeout(Duration::from_secs(10)), Ok(true));
+            assert_eq!(read(&path), Some(position));
+        }
+        // Nowhere to write it: answered, and not said to be kept.
+        let mut store = Store::new(path.join("under-a-file.json"));
+        store.put(Snapshot { home_col: 1, ..Default::default() });
+        let (done, wait) = std::sync::mpsc::channel();
+        store.flush_then(done);
+        assert_eq!(wait.recv_timeout(Duration::from_secs(10)), Ok(false));
+        let _ = std::fs::remove_file(&path);
     }
 }

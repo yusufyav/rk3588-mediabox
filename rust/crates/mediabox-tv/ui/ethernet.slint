@@ -1,7 +1,7 @@
 import { Theme, Metrics } from "theme.slint";
 import { KeyRow, Keyboard } from "components.slint";
 import {
-    Icon, SettingCard, ActionButton, StatusChip, InfoPanel, InfoLine, Badge, Dialog,
+    Icon, SettingCard, ActionButton, StatusChip, InfoPanel, InfoLine, Badge, Dialog, DialogTitle,
     StateNote, ChoiceItem, ChoiceSheet, TrialSheet,
 } from "kit.slint";
 import { OutSimple, OutAction } from "output.slint";
@@ -61,12 +61,7 @@ component EntrySheet inherits Dialog {
     in property <EthernetView> view;
     panel-w: max(Metrics.dialog-w * 0.9, Metrics.key-w * 3 + Metrics.key-gap * 2 + Metrics.dialog-pad * 2);
 
-    Text {
-        text: view.entry-title;
-        color: Theme.text;
-        font-size: Metrics.t-section;
-        font-weight: 750;
-    }
+    DialogTitle { ask: "GİRİN"; text: view.entry-title; }
     // What has been typed, in a field of its own, with a caret after it.
     Rectangle {
         height: Metrics.set-h-flat;

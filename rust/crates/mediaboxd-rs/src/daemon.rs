@@ -416,37 +416,36 @@ impl AppState {
                 // Why nothing is on although a language was asked for, and
                 // which providers are not taking part.
                 status["subtitle_status"] = self.subtitles.status();
-                // The settings panel's "Tercih edilen altyazı dili".
-                let preferences = self.subtitles.preferences();
-                status["subtitle_preference"] = json!(match preferences.enabled {
-                    Some(true) => preferences.language.clone(),
-                    _ => None,
-                });
-                // ... and its "Otomatik eşitleme".
-                status["subtitle_auto_sync"] = json!(preferences.auto_sync());
-                // ... and its "AutoSync uyumsuz altyazıları göster".
-                status["subtitle_show_incompatible"] = json!(preferences.show_incompatible());
-                // ... and "Tercih edilen ses dili", from the next film.
-                status["audio_language"] = json!(preferences.audio_language());
+                // The settings panel's own.
+                if let (Some(status), Value::Object(kept)) =
+                    (status.as_object_mut(), self.subtitles.preferences().as_settings())
+                {
+                    status.extend(kept);
+                }
                 Response::success(status)
             }
+            Request::SubtitleSettings => Response::success(self.subtitles.preferences().as_settings()),
             Request::AudioLanguageSet { language } => {
-                if !self.subtitles.set_audio_language(&language) {
+                let Some(kept) = self.subtitles.set_audio_language(&language).await else {
                     return Response::failure("INVALID_REQUEST", "ses dili tanınmadı");
-                }
-                Response::success(json!({"applied": false, "language": self.subtitles.preferences().audio_language()}))
+                };
+                Response::success(json!({
+                    "applying": kept.applying,
+                    "unsaved": kept.unsaved,
+                    "language": self.subtitles.preferences().audio_language(),
+                }))
             }
             Request::SubtitlePreferenceSet { language } => {
-                let applied = self.subtitles.set_preference(language).await;
-                Response::success(json!({"applied": applied}))
+                let kept = self.subtitles.set_preference(language).await;
+                Response::success(json!({"applying": kept.applying, "unsaved": kept.unsaved}))
             }
             Request::SubtitleAutoSyncSet { enabled } => {
-                let applied = self.subtitles.set_auto_sync(enabled).await;
-                Response::success(json!({"applied": applied, "enabled": enabled}))
+                let kept = self.subtitles.set_auto_sync(enabled).await;
+                Response::success(json!({"applying": kept.applying, "unsaved": kept.unsaved, "enabled": enabled}))
             }
             Request::SubtitleShowIncompatibleSet { enabled } => {
-                self.subtitles.set_show_incompatible(enabled).await;
-                Response::success(json!({"applied": true, "enabled": enabled}))
+                let kept = self.subtitles.set_show_incompatible(enabled).await;
+                Response::success(json!({"applying": kept.applying, "unsaved": kept.unsaved, "enabled": enabled}))
             }
             Request::MediaSubtitleTextHere => Response::success(self.subtitles.text().await),
             Request::MediaTransportHere { action } => {
@@ -2750,15 +2749,15 @@ mod tests {
 
     /// "Tercih edilen ses dili": English until chosen, as Stremio's
     /// `audio_language`; kept canonical; nothing that is no language.
-    #[test]
-    fn the_audio_language_is_english_until_chosen_and_kept_canonical() {
+    #[tokio::test]
+    async fn the_audio_language_is_english_until_chosen_and_kept_canonical() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         assert_eq!(state.here_audio().language.as_deref(), Some("en"));
-        assert!(state.subtitles.set_audio_language("tur"));
+        assert!(state.subtitles.set_audio_language("tur").await.is_some());
         assert_eq!(state.here_audio().language.as_deref(), Some("tr"));
-        assert!(!state.subtitles.set_audio_language(" "));
-        assert!(!state.subtitles.set_audio_language("und"));
+        assert!(state.subtitles.set_audio_language(" ").await.is_none());
+        assert!(state.subtitles.set_audio_language("und").await.is_none());
         assert_eq!(state.here_audio().language.as_deref(), Some("tr"));
     }
 

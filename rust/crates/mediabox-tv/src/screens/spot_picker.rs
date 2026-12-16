@@ -230,7 +230,9 @@ impl SpotPicker {
             return false;
         }
         if letter == '\u{8}' {
-            self.query.pop();
+            if self.query.pop().is_none() {
+                return false;
+            }
         } else if !letter.is_control() {
             self.query.push(letter);
         } else {

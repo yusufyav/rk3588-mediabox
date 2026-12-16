@@ -39,6 +39,9 @@ set -eu
 
 say() { printf 'mediabox-wireless %s\n' "$*"; }
 
+# There while the viewer has Wi-Fi switched off (mediaboxd, wireless.rs).
+off=/var/lib/mediabox/wifi-off
+
 wifi_interface() {
     for path in /sys/class/net/wl*; do
         [ -e "$path" ] || continue
@@ -112,11 +115,21 @@ if [ -n "$interface" ]; then
     # Bounded: a netplan that cannot finish must not hold the boot, and the
     # line below it -- the one that switches Bluetooth on -- has to be
     # reached whatever happens here.
-    if [ -e /etc/netplan/20-mediabox-wifi.yaml ]; then
+    if [ -e /etc/netplan/20-mediabox-wifi.yaml ] && [ ! -e "$off" ]; then
         timeout 45 netplan apply 2>/dev/null || say "netplan apply did not finish"
     fi
 else
     say "wi-fi absent on this board"
+fi
+
+# Switched off by the viewer, and kept off over the reboot. Only now: the
+# driver has had its time with the chip, which is what the order above is for.
+# An interface that comes later still finds the radio off: rfkill gives a new
+# device the state last set for its type. mediaboxd applies netplan when Wi-Fi
+# is switched on.
+if [ -e "$off" ]; then
+    rfkill block wifi 2>/dev/null || say "wi-fi could not be switched off"
+    say "wi-fi kept off"
 fi
 
 # And only now the other half of the chip.

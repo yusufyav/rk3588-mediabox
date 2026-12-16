@@ -232,6 +232,10 @@ pub trait Account: Send + Sync {
         Err(MediaError::upstream("login is not available"))
     }
     fn logout(&self) {}
+    /// Whether the session outlives this process.
+    fn session_saved(&self) -> bool {
+        true
+    }
     fn get_user(&self) -> Result<Option<Map<String, Value>>, MediaError> {
         Ok(None)
     }
@@ -292,6 +296,9 @@ impl Account for StremioApi {
     }
     fn logout(&self) {
         StremioApi::logout(self);
+    }
+    fn session_saved(&self) -> bool {
+        self.store.saved()
     }
     fn get_user(&self) -> Result<Option<Map<String, Value>>, MediaError> {
         StremioApi::get_user(self)
@@ -1055,6 +1062,7 @@ impl HeadlessStremio {
             streaming_server_version: version,
             api_reachable,
             notes,
+            saved: self.api.session_saved(),
         })
     }
 

@@ -531,15 +531,23 @@ impl Account {
         self.notice = what.to_string();
     }
 
-    /// The answer to a login. The password goes either way.
-    pub fn signed_in(&mut self, status: Option<&Value>) {
+    /// Whether the field being typed into has anything in it.
+    pub fn holds_text(&mut self) -> bool {
+        self.text_mut().len() > 0
+    }
+
+    /// The answer to a login. The password goes either way. `lost`: the
+    /// change could not be written down, and goes at the next start.
+    pub fn signed_in(&mut self, status: Option<&Value>, lost: bool) {
         self.busy = false;
         self.forget_password();
         self.session = Session::from_status(status);
-        self.notice = if self.session.authenticated {
-            "Hesap bağlandı".into()
-        } else {
-            String::new()
+
+        self.notice = match (self.session.authenticated, lost) {
+            (true, false) => "Hesap bağlandı".into(),
+            (true, true) => "Hesap bağlandı, ama oturum kaydedilemedi: cihaz yeniden başlayınca giriş gerekecek".into(),
+            (false, false) => String::new(),
+            (false, true) => "Çıkış yapıldı, ama kaydedilemedi: cihaz yeniden başlayınca hesap geri gelebilir".into(),
         };
         self.focus = Focus::Field(Field::Email);
         self.field = Field::Email;
@@ -814,7 +822,7 @@ mod tests {
             typed(&mut account, "abc");
             assert!(!account.password().is_empty());
             if outcome == 0 {
-                account.signed_in(Some(&connected()));
+                account.signed_in(Some(&connected()), false);
             } else {
                 account.failed("yanlış parola");
             }

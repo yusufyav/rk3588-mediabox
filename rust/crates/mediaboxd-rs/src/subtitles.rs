@@ -129,6 +129,23 @@ impl Preferences {
         self.audio_language.clone().unwrap_or_else(|| "en".into())
     }
 
+    /// As the interface's settings panel reads them.
+    pub fn as_settings(&self) -> Value {
+        json!({
+            // "Tercih edilen altyazı dili".
+            "subtitle_preference": self.language.clone().filter(|_| self.enabled == Some(true)),
+            // "Kapalı" chosen, or nothing chosen yet: both name no language,
+            // and only the first starts a film without one.
+            "subtitle_chosen": self.enabled.is_some(),
+            // "Otomatik eşitleme".
+            "subtitle_auto_sync": self.auto_sync(),
+            // "AutoSync uyumsuz altyazıları göster".
+            "subtitle_show_incompatible": self.show_incompatible(),
+            // "Tercih edilen ses dili", from the next film.
+            "audio_language": self.audio_language(),
+        })
+    }
+
     pub fn auto_sync(&self) -> bool {
         self.auto_sync_enabled.unwrap_or(true)
     }
@@ -300,8 +317,52 @@ pub struct Subtitles {
     media: Arc<MediaClient>,
     player: Arc<PlayerManager>,
     preferences_file: PathBuf,
-    preferences: Mutex<Preferences>,
+    preferences: Arc<Mutex<Preferences>>,
+    /// Held across a write of the file: one at a time, each with what was
+    /// chosen last, so the last one on the disk is the last choice.
+    writing: Arc<Mutex<()>>,
     film: Mutex<Option<Film>>,
+    catching_up: Mutex<CatchingUp>,
+    /// `CatchingUp::turn`, for the one at it to hear that it has changed.
+    turns: tokio::sync::watch::Sender<u64>,
+    /// Held while a film is told of the settings: one at a time.
+    telling: tokio::sync::Mutex<()>,
+    /// Held from a file's being given to the player until it is in
+    /// `Film::loaded`: nothing is stopped between the two, which would leave
+    /// a track in the player that is nobody's.
+    adding: tokio::sync::Mutex<()>,
+}
+
+/// What a film has still to be told of the settings (`Subtitles::catch_up`).
+#[derive(Debug, Default)]
+struct CatchingUp {
+    film: u64,
+    language: bool,
+    incompatible: bool,
+    /// How many changes there have been: the last one is the one to tell.
+    turn: u64,
+}
+
+/// A setting changed: whether there is a film now that is being told of it,
+/// behind this answer, and why it is not on the disk where it is not. It is
+/// in force either way until the control plane starts again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    pub applying: bool,
+    pub unsaved: Option<String>,
+}
+
+/// A write of the preferences on its way to the disk.
+struct Writing(tokio::task::JoinHandle<Result<(), String>>);
+
+impl Writing {
+    async fn kept(self, applying: bool) -> Kept {
+        let unsaved = self.0.await.unwrap_or_else(|error| Err(error.to_string())).err();
+        if let Some(error) = &unsaved {
+            eprintln!("mediaboxd-rs: subtitle preferences not saved: {error}");
+        }
+        Kept { applying, unsaved }
+    }
 }
 
 impl Subtitles {
@@ -315,8 +376,13 @@ impl Subtitles {
             media,
             player,
             preferences_file,
-            preferences: Mutex::new(preferences),
+            preferences: Arc::new(Mutex::new(preferences)),
+            writing: Arc::default(),
             film: Mutex::new(None),
+            catching_up: Mutex::default(),
+            turns: tokio::sync::watch::Sender::new(0),
+            telling: tokio::sync::Mutex::default(),
+            adding: tokio::sync::Mutex::default(),
         })
     }
 
@@ -324,23 +390,21 @@ impl Subtitles {
         self.preferences.lock().unwrap().clone()
     }
 
-    fn remember(&self, change: impl FnOnce(&mut Preferences)) {
-        let snapshot = {
-            let mut preferences = self.preferences.lock().unwrap();
-            change(&mut preferences);
-            preferences.clone()
-        };
+    /// In force at once; on the disk when the answer is awaited.
+    fn remember(&self, change: impl FnOnce(&mut Preferences)) -> Writing {
+        change(&mut self.preferences.lock().unwrap());
         let path = self.preferences_file.clone();
+        let (preferences, writing) = (Arc::clone(&self.preferences), Arc::clone(&self.writing));
         // Written off the runtime: /var/lib is a disk and this is a remote
-        // press away from being asked again.
-        std::thread::spawn(move || {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
-                let temporary = path.with_extension("json.part");
-                if std::fs::write(&temporary, bytes).is_ok() {
-                    let _ = std::fs::rename(&temporary, &path);
-                }
-            }
-        });
+        // press away from being asked again. What is written is read under the
+        // writer's own lock: two presses may reach the disk in either order,
+        // and both write the later one.
+        Writing(tokio::task::spawn_blocking(move || {
+            let _one = writing.lock().unwrap();
+            let newest = preferences.lock().unwrap().clone();
+            let text = serde_json::to_string_pretty(&newest).map_err(|error| error.to_string())?;
+            crate::output::write_atomic(&path, &text)
+        }))
     }
 
     fn with_film<T>(&self, number: u64, f: impl FnOnce(&mut Film) -> T) -> Option<T> {
@@ -529,6 +593,11 @@ impl Subtitles {
         let url = answer.get("url").and_then(Value::as_str)?.to_owned();
         let key = answer.get("key").and_then(Value::as_str)?.to_owned();
         let title = title_for(&candidate);
+        let _whole = self.adding.lock().await;
+        // Waited for while the next film began: this is not a file of its.
+        if self.player.film() != number {
+            return None;
+        }
         let mpv = self
             .player
             .sub_add(&url, &title, candidate.language.as_deref())
@@ -926,23 +995,97 @@ impl Subtitles {
     ///
     /// The preference is only ever written here. A subtitle picked from the
     /// panel during a film is that film's business and leaves it alone.
-    pub async fn set_preference(self: &Arc<Self>, language: Option<String>) -> bool {
+    ///
+    /// Answered once it is kept. The film is told behind the answer: a player
+    /// that does not answer, or a subtitle that takes its time to be fetched,
+    /// holds up neither the next setting nor the disk.
+    pub async fn set_preference(self: &Arc<Self>, language: Option<String>) -> Kept {
         let language = canonical(language.as_deref());
-        self.remember(|p| {
+        let writing = self.remember(|p| {
             p.enabled = Some(language.is_some());
             if language.is_some() {
                 p.language = language.clone();
             }
         });
         let number = self.player.film();
-        let Some(candidates) = self.with_film(number, |film| {
-            // Asked for in so many words: the automatic choice is the
-            // viewer's own again for this film.
-            film.manual = false;
-            film.tried.clear();
-            usable(film)
+        // Asked for in so many words: the automatic choice is the viewer's
+        // own again for this film.
+        let playing = self.with_film(number, |film| film.manual = false).is_some();
+        if playing {
+            self.catch_up(number, |behind| behind.language = true);
+        }
+        writing.kept(playing).await
+    }
+
+    /// Have film `number` told of a setting, as it is kept by then. One at a
+    /// time: told of a later change, the one at it stops where it is waiting
+    /// -- on the worker's file, on the player -- and leaves what it had to do
+    /// to the next. So the last choice is what the film ends with, and waits
+    /// for none before it.
+    fn catch_up(self: &Arc<Self>, number: u64, changed: impl FnOnce(&mut CatchingUp)) {
+        let turn = {
+            let mut behind = self.catching_up.lock().unwrap();
+            // The next film has begun since: it starts with what is kept,
+            // and what it is being told is not to be stopped for this.
+            if self.player.film() != number {
+                return;
+            }
+            if behind.film != number {
+                (behind.film, behind.language, behind.incompatible) = (number, false, false);
+            }
+            changed(&mut behind);
+            behind.turn += 1;
+            self.turns.send_replace(behind.turn);
+            behind.turn
+        };
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let _one = this.telling.lock().await;
+            let (language, incompatible) = {
+                let behind = this.catching_up.lock().unwrap();
+                if behind.turn != turn {
+                    return;
+                }
+                (behind.language, behind.incompatible)
+            };
+            let mut turns = this.turns.subscribe();
+            tokio::select! {
+                () = this.tell(number, language, incompatible) => {}
+                _ = async {
+                    let _ = turns.wait_for(|now| *now != turn).await;
+                    this.adding.lock().await
+                } => return,
+            }
+            let mut behind = this.catching_up.lock().unwrap();
+            if behind.turn == turn {
+                (behind.language, behind.incompatible) = (false, false);
+            }
+        });
+    }
+
+    async fn tell(self: &Arc<Self>, number: u64, language: bool, incompatible: bool) {
+        if language {
+            self.put_preferred_on(number).await;
+        }
+        if incompatible && let Some(Some(id)) = self.with_film(number, |film| film.selected.clone()) {
+            self.withdraw(number, &id).await;
+        }
+    }
+
+    /// The preferred subtitle, on the film playing now.
+    async fn put_preferred_on(self: &Arc<Self>, number: u64) {
+        // Another film, which starts with what is kept; or a subtitle picked
+        // by hand since, which is newer than the setting.
+        if self.player.film() != number {
+            return;
+        }
+        let Some(Some(candidates)) = self.with_film(number, |film| {
+            (!film.manual).then(|| {
+                film.tried.clear();
+                usable(film)
+            })
         }) else {
-            return false;
+            return;
         };
         let tracks = self.player.tracks().await;
         let choice = auto_choice(&self.preferences(), &tracks, &candidates);
@@ -951,7 +1094,6 @@ impl Subtitles {
         if !external {
             spawn_survey(Arc::clone(self), number);
         }
-        true
     }
 
     async fn apply(self: &Arc<Self>, number: u64, choice: Choice) {
@@ -993,12 +1135,13 @@ impl Subtitles {
     /// "Otomatik eşitleme" was turned on or off in the settings panel: kept
     /// for every film from now on. Turned on during a film, the external
     /// subtitle that is on is checked and timed now.
-    pub async fn set_auto_sync(self: &Arc<Self>, enabled: bool) -> bool {
-        self.remember(|p| p.auto_sync_enabled = Some(enabled));
-        if !enabled {
-            return true;
-        }
+    pub async fn set_auto_sync(self: &Arc<Self>, enabled: bool) -> Kept {
+        let writing = self.remember(|p| p.auto_sync_enabled = Some(enabled));
         let number = self.player.film();
+        let playing = self.with_film(number, |_| ()).is_some();
+        if !enabled {
+            return writing.kept(playing).await;
+        }
         let waiting = self
             .with_film(number, |film| {
                 let selected = film.selected.clone().filter(|id| id.starts_with("ext:"))?;
@@ -1013,31 +1156,27 @@ impl Subtitles {
         if !chained {
             spawn_survey(Arc::clone(self), number);
         }
-        true
+        writing.kept(playing).await
+    }
+
+    /// Keep "Tercih edilen ses dili". The next film's sound is chosen in it;
+    /// `None` for a language that is no language.
+    pub async fn set_audio_language(&self, language: &str) -> Option<Kept> {
+        let language = canonical(Some(language))?;
+        Some(self.remember(|p| p.audio_language = Some(language)).kept(false).await)
     }
 
     /// "AutoSync uyumsuz altyazıları göster" was turned on or off: kept for
     /// every film, and the menu reads it on its next look. Turned off during
     /// a film, an incompatible subtitle that is on is taken off.
-    /// Keep "Tercih edilen ses dili". The next film's sound is chosen in it;
-    /// `false` for a language that is no language.
-    pub fn set_audio_language(&self, language: &str) -> bool {
-        let Some(language) = canonical(Some(language)) else {
-            return false;
-        };
-        self.remember(|p| p.audio_language = Some(language));
-        true
-    }
-
-    pub async fn set_show_incompatible(&self, enabled: bool) {
-        self.remember(|p| p.show_incompatible_subtitles = Some(enabled));
-        if enabled {
-            return;
-        }
+    pub async fn set_show_incompatible(self: &Arc<Self>, enabled: bool) -> Kept {
+        let writing = self.remember(|p| p.show_incompatible_subtitles = Some(enabled));
         let number = self.player.film();
-        if let Some(Some(id)) = self.with_film(number, |film| film.selected.clone()) {
-            self.withdraw(number, &id).await;
+        let playing = self.with_film(number, |_| ()).is_some();
+        if playing && !enabled {
+            self.catch_up(number, |behind| behind.incompatible = true);
         }
+        writing.kept(playing).await
     }
 
     /// The viewer moved the delay: automatic timing keeps off it from here.
@@ -1857,6 +1996,10 @@ mod flows {
         delay: f64,
         speed: f64,
         log: Vec<Value>,
+        /// Takes what it is told and answers nothing.
+        silent: bool,
+        /// How long it takes over each answer.
+        slow: Duration,
     }
 
     impl Mpv {
@@ -1929,7 +2072,14 @@ mod flows {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let request: Value = serde_json::from_str(&line).unwrap();
                     let command = request["command"].as_array().cloned().unwrap_or_default();
-                    let answer = mpv.lock().unwrap().answer(&command);
+                    if mpv.lock().unwrap().silent {
+                        continue;
+                    }
+                    let (answer, slow) = {
+                        let mut mpv = mpv.lock().unwrap();
+                        (mpv.answer(&command), mpv.slow)
+                    };
+                    tokio::time::sleep(slow).await;
                     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
                 }
             });
@@ -1957,6 +2107,8 @@ mod flows {
         metadata_refused: bool,
         /// A candidate whose provider's download quota is used up.
         quota: Option<&'static str>,
+        /// A subtitle's file is given only for a permit.
+        loads: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     async fn serve_worker(listener: TcpListener, worker: Worker, seen: Arc<StdMutex<Vec<String>>>) {
@@ -2005,6 +2157,9 @@ mod flows {
                         {"id": "org.v3", "name": "OpenSubtitles v3", "state": "ok", "count": 2},
                     ]})
                 } else if line.starts_with("POST /media/subtitles/load") {
+                    if let Some(loads) = &worker.loads {
+                        loads.acquire().await.unwrap().forget();
+                    }
                     let candidate: Value = serde_json::from_str(&body).unwrap();
                     let id = candidate["candidate"].as_str().unwrap().trim_start_matches("ext:");
                     if worker.quota == Some(id) {
@@ -2346,7 +2501,8 @@ mod flows {
         assert_eq!(rig.mpv.lock().unwrap().delay, 0.0);
         // Turned off now, it comes off the screen and out of the menu.
         rig.subtitles.set_show_incompatible(false).await;
-        assert_eq!(rig.mpv.lock().unwrap().sid, None);
+        let mpv = Arc::clone(&rig.mpv);
+        until("it is off", || mpv.lock().unwrap().sid.is_none()).await;
         let list = rig.subtitles.unified(&rig.subtitles.player.tracks().await);
         assert!(entry(&list, "ext:tr1").is_none() && entry(&list, "ext:tr2").is_none(), "{list:?}");
     }
@@ -2509,11 +2665,12 @@ mod flows {
         .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         // The file's English track.
-        assert!(rig.subtitles.set_preference(Some("eng".into())).await);
-        assert_eq!(rig.mpv.lock().unwrap().sid, Some(1));
+        assert!(rig.subtitles.set_preference(Some("eng".into())).await.applying);
+        let mpv = Arc::clone(&rig.mpv);
+        until("the English one is on", || mpv.lock().unwrap().sid == Some(1)).await;
         assert_eq!(rig.subtitles.preferences().language.as_deref(), Some("en"));
         // Turkish: only fetched ones exist, so one of those.
-        assert!(rig.subtitles.set_preference(Some("tr".into())).await);
+        assert!(rig.subtitles.set_preference(Some("tr".into())).await.applying);
         let mpv = Arc::clone(&rig.mpv);
         until("a Turkish one is on", || {
             let mpv = mpv.lock().unwrap();
@@ -2521,14 +2678,197 @@ mod flows {
         })
         .await;
         // Off.
-        assert!(rig.subtitles.set_preference(None).await);
-        assert_eq!(rig.mpv.lock().unwrap().sid, None);
+        assert_eq!(rig.subtitles.set_preference(None).await, Kept { applying: true, unsaved: None });
+        let mpv = Arc::clone(&rig.mpv);
+        until("it is off", || mpv.lock().unwrap().sid.is_none()).await;
         assert_eq!(rig.subtitles.preferences().enabled, Some(false));
-        // Kept on disk, for the next film.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // On the disk by the time it answers, for the next film.
         let kept: Preferences = serde_json::from_slice(&std::fs::read(&rig.subtitles.preferences_file).unwrap()).unwrap();
         assert_eq!(kept.enabled, Some(false));
         assert_eq!(kept.language.as_deref(), Some("tr"));
+    }
+
+    /// A subtitle that does not come and a player that does not answer hold
+    /// up no setting: each is on the disk when it answers, whatever came
+    /// before it is still waiting for. And the film has what was chosen last,
+    /// without waiting for what was asked for first, nor ever showing it.
+    #[tokio::test]
+    async fn settings_are_kept_while_the_film_is_not_answering() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let worker = Worker { loads: Some(Arc::clone(&gate)), ..Worker::default() };
+        let rig = rig(worker, Preferences::default()).await;
+        rig.subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
+        let subtitles = Arc::clone(&rig.subtitles);
+        until("the candidates are known", || {
+            subtitles.with_film(0, |film| !film.candidates.is_empty()) == Some(true)
+        })
+        .await;
+        let kept = || -> Preferences {
+            serde_json::from_slice(&std::fs::read(&rig.subtitles.preferences_file).unwrap()).unwrap()
+        };
+        let soon = Duration::from_millis(500);
+
+        // Turkish, whose file the worker is asked for and does not give.
+        let answer = tokio::time::timeout(soon, rig.subtitles.set_preference(Some("tr".into()))).await;
+        assert_eq!(answer.expect("kept without the film"), Kept { applying: true, unsaved: None });
+        let seen = Arc::clone(&rig.seen);
+        until("the file is asked for", || {
+            seen.lock().unwrap().iter().any(|l| l.starts_with("POST /media/subtitles/load"))
+        })
+        .await;
+        // And the player says nothing either.
+        rig.mpv.lock().unwrap().silent = true;
+        for language in ["de", "fr", "tr"] {
+            let answer = tokio::time::timeout(soon, rig.subtitles.set_audio_language(language)).await;
+            assert_eq!(answer.expect("kept without the film").unwrap().unsaved, None);
+            assert_eq!(kept().audio_language(), language);
+        }
+        for language in [Some("en"), None] {
+            let answer = tokio::time::timeout(soon, rig.subtitles.set_preference(language.map(str::to_owned))).await;
+            assert_eq!(answer.expect("kept without the film").unsaved, None);
+        }
+        assert_eq!(kept().enabled, Some(false));
+        assert_eq!(rig.subtitles.preferences().as_settings()["subtitle_chosen"], true);
+
+        // The player comes round, and the file is still not given: "Kapalı",
+        // pressed now that it can be told, is in effect at once. Then the
+        // file is given, and stays off the screen.
+        rig.mpv.lock().unwrap().silent = false;
+        rig.subtitles.set_preference(None).await;
+        until("the film has caught up", || !rig.subtitles.catching_up.lock().unwrap().language).await;
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mpv = rig.mpv.lock().unwrap();
+        let sids: Vec<&Value> =
+            mpv.log.iter().filter(|c| c[0] == "set_property" && c[1] == "sid").map(|c| &c[2]).collect();
+        assert_eq!(sids, [&json!("no")]);
+    }
+
+    /// The next film is told at once, whatever the one before it was still
+    /// being told: its subtitle does not stay on behind that.
+    #[tokio::test]
+    async fn the_next_film_does_not_wait_for_the_one_before() {
+        let worker = Worker { loads: Some(Arc::new(tokio::sync::Semaphore::new(0))), ..Worker::default() };
+        let rig = rig(worker, Preferences::default()).await;
+        let subtitles = Arc::clone(&rig.subtitles);
+        subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
+        until("the candidates are known", || {
+            subtitles.with_film(0, |film| !film.candidates.is_empty()) == Some(true)
+        })
+        .await;
+        subtitles.set_preference(Some("tr".into())).await;
+        until("the file is asked for", || {
+            rig.seen.lock().unwrap().iter().any(|l| l.starts_with("POST /media/subtitles/load"))
+        })
+        .await;
+
+        subtitles.player.film_for_tests(1);
+        *subtitles.film.lock().unwrap() = Some(Film { number: 1, ..Film::default() });
+        rig.mpv.lock().unwrap().sid = Some(1);
+        assert!(subtitles.set_preference(None).await.applying);
+        until("the second film's is off", || rig.mpv.lock().unwrap().sid.is_none()).await;
+        assert!(subtitles.with_film(1, |film| film.selected.as_deref() == Some("off")).unwrap());
+
+        // A change that was made during the film before, and comes late, has
+        // nothing to say to this one, nor stops what it is being told.
+        let turn = subtitles.catching_up.lock().unwrap().turn;
+        subtitles.catch_up(0, |behind| behind.language = true);
+        let behind = subtitles.catching_up.lock().unwrap();
+        assert_eq!((behind.film, behind.turn), (1, turn));
+    }
+
+    /// A file that waits its turn to be given to the player is not given to
+    /// the film that has begun meanwhile.
+    #[tokio::test]
+    async fn a_file_is_not_given_to_the_next_film() {
+        let rig = rig(Worker::default(), Preferences::default()).await;
+        let subtitles = Arc::clone(&rig.subtitles);
+        subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
+        until("the candidates are known", || {
+            subtitles.with_film(0, |film| !film.candidates.is_empty()) == Some(true)
+        })
+        .await;
+        let another = subtitles.adding.lock().await;
+        let late = tokio::spawn({
+            let subtitles = Arc::clone(&subtitles);
+            async move { subtitles.load(0, "ext:tr1").await }
+        });
+        until("the worker has given it", || {
+            rig.seen.lock().unwrap().iter().any(|l| l.starts_with("POST /media/subtitles/load"))
+        })
+        .await;
+        subtitles.player.film_for_tests(1);
+        drop(another);
+        assert_eq!(late.await.unwrap(), None);
+        assert!(rig.mpv.lock().unwrap().log.iter().all(|c| c[0] != "sub-add"));
+    }
+
+    /// Stopped while the player is taking a file in: the file is put down as
+    /// the film's before anything else, so no track is left that the menu
+    /// would show as the film's own; and it is not put on.
+    #[tokio::test]
+    async fn a_file_the_player_was_given_is_put_down_before_stopping() {
+        let rig = rig(Worker::default(), Preferences::default()).await;
+        let subtitles = Arc::clone(&rig.subtitles);
+        subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
+        until("the candidates are known", || {
+            subtitles.with_film(0, |film| !film.candidates.is_empty()) == Some(true)
+        })
+        .await;
+        rig.mpv.lock().unwrap().slow = Duration::from_millis(250);
+        subtitles.set_preference(Some("tr".into())).await;
+        let mpv = Arc::clone(&rig.mpv);
+        until("the player has the file", || mpv.lock().unwrap().log.iter().any(|c| c[0] == "sub-add")).await;
+        subtitles.set_preference(None).await;
+        until("the film has caught up", || !subtitles.catching_up.lock().unwrap().language).await;
+        assert!(subtitles.with_film(0, |film| film.loaded.contains_key("ext:tr1")).unwrap());
+        let mpv = rig.mpv.lock().unwrap();
+        assert_eq!(mpv.log.iter().filter(|c| c[0] == "sub-add").count(), 1);
+        assert_eq!(mpv.sid, None);
+    }
+
+    /// Picked by hand after the setting and before the film was told of it:
+    /// the pick is the newer of the two.
+    #[tokio::test]
+    async fn a_subtitle_picked_after_the_setting_stays() {
+        let rig = rig(Worker::default(), Preferences::default()).await;
+        rig.subtitles.begin(0, "s".repeat(32), None, None);
+        rig.subtitles.with_film(0, |film| film.manual = true).expect("a film");
+        rig.subtitles.put_preferred_on(0).await;
+        assert!(rig.mpv.lock().unwrap().log.iter().all(|c| c[0] != "set_property"), "left alone");
+    }
+
+    /// Languages pressed faster than the disk: whichever write runs last, the
+    /// file ends as the last choice, and no half-written one is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rapid_choices_leave_the_last_one_on_the_disk() {
+        let rig = rig(Worker::default(), Preferences::default()).await;
+        for round in 0..20 {
+            let mut writes: Vec<Writing> = (0..12)
+                .map(|n| rig.subtitles.remember(|p| p.language = Some(format!("l{round}-{n}"))))
+                .collect();
+            // Awaited in the order that would hide nothing.
+            while let Some(writing) = writes.pop() {
+                assert_eq!(writing.kept(true).await.unsaved, None);
+            }
+            let kept: Preferences =
+                serde_json::from_slice(&std::fs::read(&rig.subtitles.preferences_file).unwrap()).unwrap();
+            assert_eq!(kept.language.as_deref(), Some(format!("l{round}-11").as_str()));
+        }
+        assert!(!rig.subtitles.preferences_file.with_extension("partial").exists());
+    }
+
+    /// A disk that takes nothing: the choice is in force and its answer says
+    /// that it will not outlive the control plane.
+    #[tokio::test]
+    async fn a_choice_that_cannot_be_saved_says_so() {
+        let rig = rig(Worker::default(), Preferences::default()).await;
+        std::fs::remove_file(&rig.subtitles.preferences_file).unwrap();
+        std::fs::create_dir(&rig.subtitles.preferences_file).unwrap();
+        let kept = rig.subtitles.set_audio_language("tur").await.unwrap();
+        assert!(kept.unsaved.is_some());
+        assert_eq!(rig.subtitles.preferences().audio_language(), "tr");
+        let _ = std::fs::remove_dir(&rig.subtitles.preferences_file);
     }
 
     #[tokio::test]
@@ -2620,7 +2960,7 @@ mod flows {
         until("the Turkish subtitle is on", || mpv.lock().unwrap().sid == Some(3)).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(syncs(&rig.seen), 0);
-        assert!(rig.subtitles.set_auto_sync(true).await);
+        assert!(rig.subtitles.set_auto_sync(true).await.applying);
         let mpv = Arc::clone(&rig.mpv);
         until("the timing is on", || (mpv.lock().unwrap().delay - 1.82).abs() < 1e-9).await;
         tokio::time::sleep(Duration::from_millis(200)).await;

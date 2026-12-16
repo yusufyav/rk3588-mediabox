@@ -108,6 +108,13 @@ pub enum Lifecycle {
 }
 
 struct Inner {
+    /// "Kanal listesini sil" under way: no setup starts until it is done.
+    clearing: bool,
+    /// The selections written to this receiver, counted (`select.json`'s
+    /// `seq`), and whose guide the receiver's `guide.json` is under the last
+    /// one: the multiplex it is of, or none while a scan's.
+    selects: u64,
+    guide_of: Option<(u64, LiveSource)>,
     lifecycle: Lifecycle,
     service_id: Option<u16>,
     source: Option<LiveSource>,
@@ -146,6 +153,8 @@ impl Inner {
 struct Setup {
     /// A manual scan, not the TKGS read.
     scan: bool,
+    /// Its result is being written to the channel list: too late to cancel.
+    committing: bool,
     /// The receiver is on the TKGS multiplex and reading the table.
     reading: bool,
     sections: u64,
@@ -227,9 +236,161 @@ impl CarrierCheck {
     }
 }
 
+/// Whose guide the receiver's `guide.json` is once a selection is applied.
+enum GuideOf {
+    /// That multiplex's: a channel's, or TKGS's carrier.
+    Multiplex(LiveSource),
+    /// A scanned carrier's: for the scan's draft alone.
+    Scan,
+    /// The one before's (standby: nothing is retuned).
+    Same,
+}
+
 struct ScanRestore {
     started: bool,
     playing: Option<(Option<u16>, Option<LiveSource>)>,
+}
+
+/// What a scan learned, kept apart from the channel list until the scan
+/// ends: `change_guide` then plays it over the list as it is at that moment,
+/// so a TKGS or DiSEqC setting changed, or a guide kept, while the scan ran
+/// stays. Nothing of a scan that ends without a lock, is cancelled or loses
+/// its receiver reaches the list.
+/// What a scan put in the list, counted after it was written.
+#[derive(Debug, PartialEq)]
+struct ScanAdded {
+    count: usize,
+    first: Option<u16>,
+}
+
+#[derive(Debug, Default)]
+struct ScanDraft {
+    /// The list as the scan started, and with its steps played over it:
+    /// what the progress and each carrier's answer count, never written.
+    base: GuideStore,
+    preview: GuideStore,
+    steps: Vec<ScanStep>,
+    /// The home carrier's NIT, from the guide its scan took.
+    network: Vec<(LiveSource, (u16, u16))>,
+    /// Each carrier that locked and the services of it `filter` kept: a
+    /// re-scan renews the scanned rows of these carriers only.
+    locked: Vec<(LiveSource, Vec<u16>)>,
+}
+
+#[derive(Debug)]
+enum ScanStep {
+    /// What a neighbour's lock had put under this carrier.
+    Drop { source: LiveSource, transport_stream_id: Option<u16> },
+    /// A carrier's multiplex and the services of it kept.
+    Absorb {
+        source: LiveSource,
+        transport_stream_id: Option<u16>,
+        original_network_id: Option<u16>,
+        services: Vec<StoredService>,
+        kept: Vec<u16>,
+        now: i64,
+        /// Every SDT section was read (`absorb_scan`).
+        whole: bool,
+    },
+}
+
+impl ScanStep {
+    /// Into `stored`; the services the step added to the channel list.
+    fn apply(&self, stored: &mut GuideStore) -> Vec<(LiveSource, u16)> {
+        match self {
+            // Only the neighbour's transport stream: rows this carrier's own
+            // multiplex gave stay.
+            ScanStep::Drop { source, transport_stream_id } => {
+                stored.multiplexes.retain(|m| !(m.source == *source && m.transport_stream_id == *transport_stream_id));
+                stored.channels.retain(|c| {
+                    !(c.list == ChannelList::Scan && c.source == *source && c.transport_stream_id == *transport_stream_id)
+                });
+                Vec::new()
+            }
+            ScanStep::Absorb { source, transport_stream_id, original_network_id, services, kept, now, whole } => stored
+                .absorb_scan(source, *transport_stream_id, *original_network_id, services.clone(), kept, *now, *whole)
+                .into_iter()
+                .map(|sid| (source.clone(), sid))
+                .collect(),
+        }
+    }
+}
+
+/// Whether a whole satellite scan reaches the channel list: not when it
+/// broke off (cancelled, its receiver gone), not when a cancel came after
+/// the last carrier, and not when no carrier locked -- a dish or cable
+/// fault, not an empty sky.
+fn scan_verdict(outcome: Result<(), String>, cancelled: bool, locked: u64) -> Result<(), String> {
+    outcome?;
+    if cancelled {
+        return Err("Kanal kurulumu iptal edildi.".into());
+    }
+    if locked == 0 {
+        return Err(describe("no_lock", None));
+    }
+    Ok(())
+}
+
+impl ScanDraft {
+    fn over(stored: GuideStore) -> Self {
+        Self { preview: stored.clone(), base: stored, ..Self::default() }
+    }
+
+    /// A step kept for the end, and played over the preview now; the
+    /// services it would add. A carrier found to have locked a neighbour's
+    /// stream takes back what this scan took from that stream under it,
+    /// and is no longer one a re-scan renews.
+    fn record(&mut self, step: ScanStep) -> Vec<u16> {
+        if let ScanStep::Drop { source, transport_stream_id } = &step {
+            self.locked.retain(|(locked, _)| locked != source);
+            let before = self.steps.len();
+            self.steps.retain(|kept| {
+                !matches!(kept, ScanStep::Absorb { source: s, transport_stream_id: t, .. } if s == source && t == transport_stream_id)
+            });
+            if self.steps.len() != before {
+                self.preview = self.base.clone();
+                for kept in &self.steps {
+                    kept.apply(&mut self.preview);
+                }
+            }
+        }
+        let added = step.apply(&mut self.preview);
+        self.steps.push(step);
+        added.into_iter().map(|(_, sid)| sid).collect()
+    }
+
+    /// A carrier that locked and what of it was kept; scanned again, the
+    /// later one counts.
+    fn lock_on(&mut self, source: &LiveSource, kept: &[u16]) {
+        self.locked.retain(|(locked, _)| locked != source);
+        self.locked.push((source.clone(), kept.to_vec()));
+    }
+}
+
+impl GuideStore {
+    /// A whole scan into the list. `rescan` (Sony's Satellite Re-scan): the
+    /// scanned rows of every carrier that locked are what it kept there and
+    /// nothing else; those of a carrier that did not lock stay as they were,
+    /// as do TKGS's rows. The rows it added that the list still has.
+    fn apply_scan(&mut self, draft: &ScanDraft, rescan: bool) -> ScanAdded {
+        let mut added: Vec<(LiveSource, u16)> = draft.steps.iter().flat_map(|step| step.apply(self)).collect();
+        if rescan {
+            self.channels.retain(|c| {
+                c.list != ChannelList::Scan
+                    || draft.locked.iter().find(|(source, _)| *source == c.source).is_none_or(|(_, kept)| kept.contains(&c.service_id))
+            });
+        }
+        added.retain(|(source, sid)| {
+            self.channels.iter().any(|c| c.list == ChannelList::Scan && c.source == *source && c.service_id == *sid)
+        });
+        added.dedup();
+        // The first television channel added, else the first one.
+        let radio = |(source, sid): &(LiveSource, u16)| {
+            self.channels.iter().any(|c| c.source == *source && c.service_id == *sid && is_radio(c.service_type))
+        };
+        let first = added.iter().find(|row| !radio(row)).or(added.first()).map(|(_, sid)| *sid);
+        ScanAdded { count: added.len(), first }
+    }
 }
 
 pub struct LiveManager {
@@ -238,6 +399,9 @@ pub struct LiveManager {
     starts: AtomicU64,
     /// One settings write at a time: they share the file beside.
     settings_lock: Mutex<()>,
+    /// One change of the channel list at a time, from its read to its
+    /// rename (`change_guide`); never held across an await.
+    guide_lock: Mutex<()>,
     #[cfg(test)]
     seam: TestSeam,
 }
@@ -253,6 +417,8 @@ struct TestSeam {
     hold_final: std::sync::atomic::AtomicBool,
     final_read: tokio::sync::Notify,
     resume_final: tokio::sync::Notify,
+    /// `keep_guide` fails before it writes anything.
+    fail_guide_write: std::sync::atomic::AtomicBool,
 }
 
 /// What the receiver's ending means to the viewer.
@@ -303,6 +469,9 @@ impl LiveManager {
         Self {
             paths,
             inner: Mutex::new(Inner {
+                clearing: false,
+                selects: 0,
+                guide_of: None,
                 lifecycle: Lifecycle::Idle,
                 service_id: None,
                 source: None,
@@ -317,6 +486,7 @@ impl LiveManager {
             }),
             starts: AtomicU64::new(0),
             settings_lock: Mutex::new(()),
+            guide_lock: Mutex::new(()),
             #[cfg(test)]
             seam: TestSeam::default(),
         }
@@ -471,6 +641,7 @@ impl LiveManager {
             inner.service_id = Some(service_id);
             inner.source = Some(source.clone());
             inner.token = Some(token.clone());
+            inner.guide_of = Some((0, source.clone()));
             inner.failure = None;
             inner.last = None;
             inner.fifo = None;
@@ -543,8 +714,19 @@ impl LiveManager {
 
     /// Write `select.json`. `rid`: the viewer's request it is for, on the
     /// timeline; none for the receiver's own housekeeping (a scan, TKGS).
-    fn select(&self, rid: Option<u64>, want: Value) -> Result<(), String> {
-        let token = self.lock().token.clone().ok_or("uydu alıcısı çalışmıyor")?;
+    fn select(&self, rid: Option<u64>, want: Value, guide: GuideOf) -> Result<u64, String> {
+        let (token, seq) = {
+            let mut inner = self.lock();
+            let token = inner.token.clone().ok_or("uydu alıcısı çalışmıyor")?;
+            inner.selects += 1;
+            let seq = inner.selects;
+            inner.guide_of = match guide {
+                GuideOf::Multiplex(source) => Some((seq, source)),
+                GuideOf::Scan => None,
+                GuideOf::Same => inner.guide_of.take().map(|(_, source)| (seq, source)),
+            };
+            (token, seq)
+        };
         let path = self.paths.run_dir.join("select.json");
         let temporary = path.with_extension("json.tmp");
         mediabox_core::timeline!(
@@ -555,10 +737,11 @@ impl LiveManager {
         );
         std::fs::write(
             &temporary,
-            json!({"token": token, "rid": rid, "want": want}).to_string(),
+            json!({"token": token, "rid": rid, "seq": seq, "want": want}).to_string(),
         )
         .and_then(|()| std::fs::rename(&temporary, &path))
-        .map_err(|error| format!("alıcıya istek yazılamadı: {error}"))
+        .map_err(|error| format!("alıcıya istek yazılamadı: {error}"))?;
+        Ok(seq)
     }
 
     /// Wait until the receiver says `done`, or has ended; given up as soon
@@ -625,7 +808,7 @@ impl LiveManager {
             "new_fifo": name,
             "original_network_id": onid,
             "transport_stream_id": tsid,
-        }))?;
+        }), GuideOf::Multiplex(source.clone()))?;
         if let Some(name) = name {
             self.lock().fifo = Some(self.paths.run_dir.join(name));
         }
@@ -666,6 +849,10 @@ impl LiveManager {
         self.select(None, json!({
             "kind": "tkgs",
             "transponder": {"frequency_khz": 12_380_000u32, "symbol_rate_ksps": 27_500u32, "polarisation": "vertical"},
+        }), GuideOf::Multiplex(LiveSource::Satellite {
+            frequency_khz: 12_380_000,
+            symbol_rate_ksps: 27_500,
+            polarisation: SatellitePolarisation::Vertical,
         }))?;
         let deadline = Instant::now() + Duration::from_secs(85);
         let result = loop {
@@ -703,7 +890,7 @@ impl LiveManager {
             let _ = self.select(None, json!({
                 "kind": "play", "service_id": service_id,
                 "transponder": {"frequency_khz": frequency_khz, "symbol_rate_ksps": symbol_rate_ksps, "polarisation": polarisation}, "new_fifo": null,
-            }));
+            }), GuideOf::Multiplex(LiveSource::Satellite { frequency_khz, symbol_rate_ksps, polarisation }));
         }
         result
     }
@@ -1007,11 +1194,11 @@ impl LiveManager {
     /// Call the channel setup off. False when none runs.
     pub fn cancel_setup(&self) -> bool {
         match self.lock().setup.as_mut() {
-            Some(setup) => {
+            Some(setup) if !setup.committing => {
                 setup.cancelled = true;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 }
@@ -1093,6 +1280,10 @@ struct ReceiverGuide {
     /// Every section of the SDT actual is in; of the NIT actual too.
     #[serde(default)]
     sdt_complete: bool,
+    /// The selection the receiver's guide answers (`select.json`'s `seq`);
+    /// none from a receiver that does not count them.
+    #[serde(default)]
+    select_seq: Option<u64>,
     #[serde(default)]
     nit_complete: bool,
     /// The NIT's carriers (a network scan's list).
@@ -1381,10 +1572,27 @@ impl GuideStore {
     /// has them, and a row in the channel table for each of `kept` the table
     /// does not have yet (by its transport stream, else its carrier). The
     /// service ids of the rows added.
+    /// `whole`: every section of the SDT was read. A part of it only adds:
+    /// what it does not name may be in the sections that never came.
+    #[allow(clippy::too_many_arguments)]
     fn absorb_scan(
         &mut self, source: &LiveSource, transport_stream_id: Option<u16>, original_network_id: Option<u16>,
-        services: Vec<StoredService>, kept: &[u16], now: i64,
+        services: Vec<StoredService>, kept: &[u16], now: i64, whole: bool,
     ) -> Vec<u16> {
+        // A part of an SDT from another transport stream than the one this
+        // carrier is known to carry (a neighbour's lock) teaches nothing.
+        let known = self.multiplex(source).and_then(|m| m.transport_stream_id);
+        if !whole && known.is_some() && transport_stream_id.is_some() && known != transport_stream_id {
+            return Vec::new();
+        }
+        let services = if whole {
+            services
+        } else {
+            let mut all = self.multiplex(source).map(|m| m.services.clone()).unwrap_or_default();
+            all.retain(|old| !services.iter().any(|new| new.service_id == old.service_id));
+            all.extend(services);
+            all
+        };
         let at = self
             .multiplexes
             .iter()
@@ -1406,7 +1614,7 @@ impl GuideStore {
             c.original_network_id = original_network_id.or(c.original_network_id);
         }
         self.channels.retain(|c| {
-            c.list != ChannelList::Scan || c.source != *source || services.iter().any(|s| s.service_id == c.service_id)
+            !whole || c.list != ChannelList::Scan || c.source != *source || services.iter().any(|s| s.service_id == c.service_id)
         });
         let mut added = Vec::new();
         let mut order: Vec<&StoredService> = services.iter().filter(|s| kept.contains(&s.service_id)).collect();
@@ -1680,17 +1888,100 @@ impl LiveManager {
             .map_or_else(|| source.clone(), |channel| channel.source)
     }
 
+    /// Every change of the channel list: read under `guide_lock`, changed
+    /// by `change`, and written back -- when it says so -- before the lock
+    /// goes, so two changes never start from the same copy. A list that is
+    /// there but cannot be read is not replaced by an empty one.
+    fn change_guide<R>(&self, change: impl FnOnce(&mut GuideStore) -> Result<(R, bool), String>) -> Result<R, String> {
+        let _changing = self.guide_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stored = match std::fs::read_to_string(&self.paths.guide_store) {
+            Ok(text) => GuideStore::parse(&text).ok_or("kanal listesi okunamadı; değiştirilmedi")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => GuideStore::default(),
+            Err(error) => return Err(format!("kanal listesi okunamadı: {error}")),
+        };
+        let (value, write) = change(&mut stored)?;
+        if write {
+            self.keep_guide(&stored)?;
+        }
+        Ok(value)
+    }
+
+    /// A scan's draft into the list, unless its setup was cancelled: the
+    /// check and the mark that makes a later cancel too late are one step
+    /// under the setup's lock, inside the list's, so a cancel the viewer was
+    /// told was taken never meets a written scan.
+    fn commit_scan(&self, draft: &ScanDraft, rescan: bool) -> Result<ScanAdded, String> {
+        self.change_guide(|stored| {
+            if let Some(setup) = self.lock().setup.as_mut() {
+                if setup.cancelled {
+                    return Err("Kanal kurulumu iptal edildi.".into());
+                }
+                setup.committing = true;
+            }
+            Ok((stored.apply_scan(draft, rescan), true))
+        })
+    }
+
+    /// Written beside under a name of its own, flushed, and renamed over:
+    /// a reader, or a power cut, finds the old list or the new one. A write
+    /// that fails leaves the old list and no file beside it.
     fn keep_guide(&self, stored: &GuideStore) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let path = &self.paths.guide_store;
         let text = serde_json::to_string(stored).map_err(|error| format!("kanal listesi yazılamadı: {error}"))?;
-        let temporary = self.paths.guide_store.with_extension("json.tmp");
-        std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &self.paths.guide_store))
-            .map_err(|error| format!("kanal listesi yazılamadı: {error}"))
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let temporary = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            WRITES.fetch_add(1, Ordering::Relaxed)
+        ));
+        // A name never opened before (`create_new`), readable by root's
+        // group only, whatever the umask.
+        // One left by a write that died before its rename: under
+        // `guide_lock` no other write is under way, and none other writes
+        // this file.
+        let prefix = format!(".{name}.");
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let leftover = entry.file_name().to_string_lossy().into_owned();
+            if leftover.starts_with(&prefix) && leftover.ends_with(".tmp") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Opened here or not at all: a failure to open leaves nothing to
+        // take away.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(&temporary)
+            .map_err(|error| format!("kanal listesi yazılamadı: {error}"))?;
+        let written = (|| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            #[cfg(test)]
+            if self.seam.fail_guide_write.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("test"));
+            }
+            std::fs::rename(&temporary, path)
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("kanal listesi yazılamadı: {error}"));
+        }
+        // The new list is in place; one whose directory entry is not on disk
+        // may be the old one after a power cut, and that is said.
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("kanal listesi diske tam yazılamadı: {error}"))
     }
 
     pub async fn update_tkgs(&self) -> Result<Value, String> {
         {
             let mut inner = self.lock();
-            if inner.setup.is_some() {
+            if inner.setup.is_some() || inner.clearing {
                 return Err("Kanal listesi zaten alınıyor.".into());
             }
             inner.setup = Some(Setup::default());
@@ -1732,9 +2023,10 @@ impl LiveManager {
         }
         let value = value?;
         let receiver: ReceiverTkgs = serde_json::from_value(value).map_err(|error| format!("TKGS sonucu okunamadı: {error}"))?;
-        let mut stored = self.stored_guide().unwrap_or_default();
-        stored.absorb_tkgs(receiver, now_utc());
-        self.keep_guide(&stored)?;
+        let stored = self.change_guide(|stored| {
+            stored.absorb_tkgs(receiver, now_utc());
+            Ok((stored.clone(), true))
+        })?;
         let tkgs = stored.tkgs.as_ref().expect("TKGS was just stored");
         let channels = stored.channels();
         let radio = channels.iter().filter(|channel| channel.radio).count();
@@ -1746,23 +2038,26 @@ impl LiveManager {
     }
 
     pub fn set_tkgs_ordering(&self, hd_first: bool) -> Result<Value, String> {
-        let mut stored = self.stored_guide().unwrap_or_default();
-        stored.tkgs_hd_first = hd_first;
-        self.keep_guide(&stored)?;
+        self.change_guide(|stored| {
+            stored.tkgs_hd_first = hd_first;
+            Ok(((), true))
+        })?;
         Ok(json!({"hd_first": hd_first}))
     }
 
     pub fn set_tkgs_mode(&self, off: bool) -> Result<Value, String> {
-        let mut stored = self.stored_guide().unwrap_or_default();
-        stored.tkgs_off = off;
-        self.keep_guide(&stored)?;
+        self.change_guide(|stored| {
+            stored.tkgs_off = off;
+            Ok(((), true))
+        })?;
         Ok(json!({"off": off}))
     }
 
     pub fn set_tkgs_categories(&self, shown: bool) -> Result<Value, String> {
-        let mut stored = self.stored_guide().unwrap_or_default();
-        stored.categories_hidden = !shown;
-        self.keep_guide(&stored)?;
+        self.change_guide(|stored| {
+            stored.categories_hidden = !shown;
+            Ok(((), true))
+        })?;
         Ok(json!({"shown": shown}))
     }
 
@@ -1778,7 +2073,7 @@ impl LiveManager {
         source.validate()?;
         {
             let mut inner = self.lock();
-            if inner.setup.is_some() {
+            if inner.setup.is_some() || inner.clearing {
                 return Err("Kanal kurulumu zaten sürüyor.".into());
             }
             inner.setup = Some(Setup { scan: true, ..Setup::default() });
@@ -1807,16 +2102,16 @@ impl LiveManager {
         carriers[1..].sort_by_key(|s| match s { LiveSource::Satellite { frequency_khz, .. } => *frequency_khz, _ => 0 });
         {
             let mut inner = self.lock();
-            if inner.setup.is_some() {
+            if inner.setup.is_some() || inner.clearing {
                 return Err("Kanal kurulumu zaten sürüyor.".into());
             }
             inner.setup = Some(Setup { scan: true, carriers: carriers.len() as u64, ..Setup::default() });
         }
-        let (mut found, mut television, mut radio, mut added, mut first, mut locked) = (0, 0, 0, 0, None, 0);
+        let (mut found, mut television, mut radio, mut added, mut locked) = (0, 0, 0, 0, 0);
         let mut outcome = Ok(());
-        // A re-scan (Sony's Satellite Re-scan): once it has gone through
-        // every carrier, the list is what it found and nothing else.
-        let mut kept_by_carrier: Vec<(LiveSource, Vec<u16>)> = Vec::new();
+        // Nothing reaches the list until the scan has gone through every
+        // carrier (`ScanDraft`).
+        let mut draft = ScanDraft::over(stored);
         let mut check = CarrierCheck::default();
         let restore = match self.scan_receiver(&carriers[0]).await {
             Ok(restore) => restore,
@@ -1838,11 +2133,11 @@ impl LiveManager {
                 setup.kinds = [0; 3];
                 setup.locked = false;
             }
-            let result = self.scan_carrier(source, filter, at == 1, &mut check).await;
+            let result = self.scan_carrier(source, filter, at == 1, &mut check, &mut draft).await;
             // The home carrier's NIT is the network's; the others' NITs are
             // other networks', which name other satellites as well.
             if at == 1 {
-                check.network = self.read_network();
+                check.network = std::mem::take(&mut draft.network);
                 for (carrier, _) in &check.network {
                     if !carriers.contains(carrier) {
                         carriers.push(carrier.clone());
@@ -1857,9 +2152,6 @@ impl LiveManager {
                     television += n("television");
                     radio += n("radio");
                     added += n("added");
-                    first = first.or(result.get("first").and_then(Value::as_u64));
-                    let kept = result.get("kept").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as u16).collect()).unwrap_or_default();
-                    kept_by_carrier.push((source.clone(), kept));
                     if let Some(setup) = self.lock().setup.as_mut() {
                         setup.added = added;
                         setup.found_before = found;
@@ -1884,18 +2176,15 @@ impl LiveManager {
             }
         }
         self.scan_restore(restore).await;
+        // A cancel that came after the last carrier still cancels; the
+        // setup stays until the list is written, so neither a cancel nor
+        // another setup or "Kanal listesini sil" falls in between.
+        let cancelled = self.lock().setup.is_some_and(|setup| setup.cancelled);
+        let kept = scan_verdict(outcome, cancelled, locked).and_then(|()| self.commit_scan(&draft, !add_only));
         self.lock().setup = None;
-        outcome?;
-        let mut stored = self.stored_guide().unwrap_or_default();
-        if !add_only {
-            stored.channels.retain(|c| {
-                c.list != ChannelList::Scan
-                    || kept_by_carrier.iter().any(|(source, kept)| *source == c.source && kept.contains(&c.service_id))
-            });
-        }
-        self.keep_guide(&stored)?;
+        let kept = kept?;
         Ok(json!({
-            "found": found, "television": television, "radio": radio, "added": added, "first": first,
+            "found": found, "television": television, "radio": radio, "added": kept.count, "first": kept.first,
             "carriers": carriers.len(), "locked": locked,
         }))
     }
@@ -1904,16 +2193,23 @@ impl LiveManager {
     /// row of the channel table, TKGS's and the scans'. The setup's
     /// settings stay as they are. The channel on goes with them.
     pub async fn clear_channels(&self) -> Result<Value, String> {
-        if self.lock().setup.is_some() {
-            return Err("Kanal kurulumu sürüyor.".into());
+        {
+            let mut inner = self.lock();
+            if inner.setup.is_some() || inner.clearing {
+                return Err("Kanal kurulumu sürüyor.".into());
+            }
+            inner.clearing = true;
         }
         self.end_probe().await;
         self.stop().await;
-        let mut stored = self.stored_guide().unwrap_or_default();
         // The channels the list showed, not the table's rows.
-        let removed = stored.channels().len();
-        stored.channels.clear();
-        self.keep_guide(&stored)?;
+        let removed = self.change_guide(|stored| {
+            let removed = stored.channels().len();
+            stored.channels.clear();
+            Ok((removed, true))
+        });
+        self.lock().clearing = false;
+        let removed = removed?;
         Ok(json!({"removed": removed}))
     }
 
@@ -1923,9 +2219,10 @@ impl LiveManager {
         if port.is_some_and(|port| port > 3) {
             return Err("DiSEqC portu A, B, C ya da D olur.".into());
         }
-        let mut stored = self.stored_guide().unwrap_or_default();
-        stored.diseqc_port = port;
-        self.keep_guide(&stored)?;
+        self.change_guide(|stored| {
+            stored.diseqc_port = port;
+            Ok(((), true))
+        })?;
         Ok(json!({"diseqc_port": port}))
     }
 
@@ -1961,16 +2258,21 @@ impl LiveManager {
             let restore = self.scan_receiver(&source).await?;
             self.lock().probe = Some((restore, source.clone()));
         }
-        if on.as_ref() != Some(&source) {
+        let selected = on.as_ref() != Some(&source);
+        if selected {
             self.select(None, json!({
                 "kind": "scan",
                 "transponder": {"frequency_khz": frequency_khz, "symbol_rate_ksps": symbol_rate_ksps, "polarisation": polarisation},
-            }))?;
+            }), GuideOf::Scan)?;
             if let Some((_, on)) = self.lock().probe.as_mut() {
                 *on = source.clone();
             }
         }
-        let status = self.read_status();
+        // The receiver just told, or still tuning: what its status says of
+        // the signal is the carrier's before this one.
+        let status = self
+            .read_status()
+            .filter(|status| !selected && status.get("state").and_then(Value::as_str) != Some("tuning"));
         let locked = status.as_ref().and_then(|s| s.get("state")).and_then(Value::as_str) == Some("streaming");
         Ok(json!({
             "probe": true, "locked": locked,
@@ -1988,16 +2290,11 @@ impl LiveManager {
     }
 
     /// The carriers the NIT of the multiplex just scanned names.
-    fn read_network(&self) -> Vec<(LiveSource, (u16, u16))> {
-        let Some(guide) = std::fs::read_to_string(self.paths.guide())
-            .ok()
-            .and_then(|text| serde_json::from_str::<ReceiverGuide>(&text).ok())
-        else {
-            return Vec::new();
-        };
+    /// The carriers the NIT of the guide `scan_wait` took names.
+    fn network_of(guide: &ReceiverGuide) -> Vec<(LiveSource, (u16, u16))> {
         guide
             .network
-            .into_iter()
+            .iter()
             // Only Türksat 42.0°E's: a NIT may name other satellites' too.
             .filter(|c| c.east && c.orbital_position_tenths == 420)
             .filter_map(|c| {
@@ -2012,11 +2309,22 @@ impl LiveManager {
             .collect()
     }
 
+    /// One carrier: what it taught goes into the list as it is when the
+    /// scan ends -- the neighbour's rows it found under this carrier even
+    /// when that ends the scan -- unless the setup was cancelled.
     async fn scan_and_keep(&self, source: &LiveSource, filter: ScanFilter) -> Result<Value, String> {
         let restore = self.scan_receiver(source).await?;
-        let result = self.scan_carrier(source, filter, false, &mut CarrierCheck::default()).await;
+        let mut draft = ScanDraft::over(self.stored_guide().unwrap_or_default());
+        let result = self.scan_carrier(source, filter, false, &mut CarrierCheck::default(), &mut draft).await;
         self.scan_restore(restore).await;
-        result
+        if draft.steps.is_empty() {
+            return result;
+        }
+        let added = self.commit_scan(&draft, false)?;
+        let mut result = result?;
+        result["added"] = json!(added.count);
+        result["first"] = json!(added.first);
+        Ok(result)
     }
 
     /// The receiver for a scan: one already up is retuned (and put back by
@@ -2043,30 +2351,37 @@ impl LiveManager {
     }
 
     async fn scan_restore(&self, restore: ScanRestore) {
+        // The last carrier scanned is not the channel put back.
+        let _ = std::fs::remove_file(self.paths.guide());
         if restore.started {
             self.stop().await;
         } else if let Some((Some(service_id), Some(LiveSource::Satellite { frequency_khz, symbol_rate_ksps, polarisation }))) = restore.playing {
             let _ = self.select(None, json!({
                 "kind": "play", "service_id": service_id,
                 "transponder": {"frequency_khz": frequency_khz, "symbol_rate_ksps": symbol_rate_ksps, "polarisation": polarisation}, "new_fifo": null,
-            }));
+            }), GuideOf::Multiplex(LiveSource::Satellite { frequency_khz, symbol_rate_ksps, polarisation }));
         } else {
-            let _ = self.select(None, json!({"kind": "standby"}));
+            let _ = self.select(None, json!({"kind": "standby"}), GuideOf::Same);
         }
     }
 
     /// One carrier scanned and what `filter` lets through kept.
-    async fn scan_carrier(&self, source: &LiveSource, filter: ScanFilter, network: bool, check: &mut CarrierCheck) -> Result<Value, String> {
+    async fn scan_carrier(
+        &self, source: &LiveSource, filter: ScanFilter, network: bool, check: &mut CarrierCheck, draft: &mut ScanDraft,
+    ) -> Result<Value, String> {
         let LiveSource::Satellite { frequency_khz, symbol_rate_ksps, polarisation } = *source else {
             return Err("Yalnız uydu taşıyıcısı taranır.".into());
         };
         // Only what this scan's multiplex says counts.
         let _ = std::fs::remove_file(self.paths.guide());
-        self.select(None, json!({
+        let seq = self.select(None, json!({
             "kind": "scan",
             "transponder": {"frequency_khz": frequency_khz, "symbol_rate_ksps": symbol_rate_ksps, "polarisation": polarisation},
-        }))?;
-        let receiver = self.scan_wait(frequency_khz, network).await?;
+        }), GuideOf::Scan)?;
+        let receiver = self.scan_wait(frequency_khz, network, seq).await?;
+        if network {
+            draft.network = Self::network_of(&receiver);
+        }
         let offset_khz = self
             .read_status()
             .and_then(|status| status.pointer("/tune/search_offset_khz").and_then(Value::as_i64))
@@ -2077,10 +2392,7 @@ impl LiveManager {
         };
         if let Some((wrong, error)) = wrong {
             // What a neighbour's lock put under that carrier goes with it.
-            let mut stored = self.stored_guide().unwrap_or_default();
-            stored.multiplexes.retain(|m| !(m.source == wrong && m.transport_stream_id == receiver.transport_stream_id));
-            stored.channels.retain(|c| !(c.list == ChannelList::Scan && c.source == wrong));
-            self.keep_guide(&stored)?;
+            draft.record(ScanStep::Drop { source: wrong, transport_stream_id: receiver.transport_stream_id });
             if let Some(error) = error {
                 return Err(error);
             }
@@ -2098,12 +2410,22 @@ impl LiveManager {
         };
         let kept: Vec<u16> = receiver.services.iter().filter(|s| wanted(s)).map(|s| s.service_id).collect();
         let radio = receiver.services.iter().filter(|s| wanted(s) && is_radio(s.service_type)).count();
-        let mut stored = self.stored_guide().unwrap_or_default();
         let services = receiver.services;
-        let added = stored.absorb_scan(
-            source, receiver.transport_stream_id, receiver.original_network_id, services.clone(), &kept, now_utc(),
-        );
-        self.keep_guide(&stored)?;
+        // A carrier whose SDT came only in part (`scan_wait` gave up on the
+        // rest) adds what it named and is not renewed by a re-scan.
+        let whole = receiver.sdt_complete;
+        let added = draft.record(ScanStep::Absorb {
+            source: source.clone(),
+            transport_stream_id: receiver.transport_stream_id,
+            original_network_id: receiver.original_network_id,
+            services: services.clone(),
+            kept: kept.clone(),
+            now: now_utc(),
+            whole,
+        });
+        if whole {
+            draft.lock_on(source, &kept);
+        }
         let is_tv = |sid: &u16| services.iter().any(|s| s.service_id == *sid && !is_radio(s.service_type));
         let first = added.iter().find(|sid| is_tv(sid)).or(added.first()).copied();
         Ok(json!({
@@ -2117,7 +2439,7 @@ impl LiveManager {
     /// `SCAN_SETTLE` after the first services in it (the file itself is
     /// rewritten with every EIT and NIT repetition), at most `SCAN_MOST`. No signal, nothing on it, the receiver gone, or the setup called
     /// off end it with the reason.
-    async fn scan_wait(&self, frequency_khz: u32, network: bool) -> Result<ReceiverGuide, String> {
+    async fn scan_wait(&self, frequency_khz: u32, network: bool, seq: u64) -> Result<ReceiverGuide, String> {
         const SCAN_SETTLE: Duration = Duration::from_secs(5);
         const NIT_WAIT: Duration = Duration::from_secs(12);
         const SCAN_MOST: Duration = Duration::from_secs(45);
@@ -2135,7 +2457,11 @@ impl LiveManager {
             let token = self.lock().token.clone();
             let text = std::fs::read_to_string(self.paths.guide()).ok();
             let guide = text.as_deref().and_then(|text| serde_json::from_str::<ReceiverGuide>(text).ok())
-                .filter(|guide| guide.token.is_some() && guide.token == token);
+                .filter(|guide| guide.token.is_some() && guide.token == token)
+                // The answer to this scan's selection, not what the receiver
+                // said of the carrier before it (a receiver that does not
+                // count selections is taken as before).
+                .filter(|guide| guide.select_seq.is_none_or(|said| said == seq));
             let found = guide.as_ref().map_or(0, |g| g.services.iter().filter(|s| is_playable(s.service_type)).count());
             let mut kinds = [0u64; 3];
             for s in guide.iter().flat_map(|g| g.services.iter()).filter(|s| !s.name.trim().is_empty()) {
@@ -2192,10 +2518,16 @@ impl LiveManager {
     /// Take in what this start's receiver has said of its multiplex; written
     /// to the store when it changed anything.
     pub fn absorb_guide(&self) -> bool {
-        let (token, source, service_id) = {
+        let (token, source, service_id, guide_of) = {
             let inner = self.lock();
+            // A scan's receiver says what the carrier scanned carries, not
+            // the channel it was started or left on; that reaches the list
+            // through the scan's own draft alone.
+            if inner.setup.is_some_and(|setup| setup.scan) {
+                return false;
+            }
             match (inner.token.clone(), inner.source.clone()) {
-                (Some(token), Some(source)) => (token, source, inner.service_id),
+                (Some(token), Some(source)) => (token, source, inner.service_id, inner.guide_of.clone()),
                 _ => return false,
             }
         };
@@ -2203,30 +2535,54 @@ impl LiveManager {
             .ok()
             .and_then(|text| serde_json::from_str::<ReceiverGuide>(&text).ok())
             .filter(|guide| guide.token.as_deref() == Some(token.as_str()))
+            // A receiver that counts selections says which one its guide
+            // answers: taken only for the multiplex that selection was of,
+            // never for a scan's.
+            .filter(|guide| guide.select_seq.is_none_or(|said| guide_of.as_ref().is_some_and(|(seq, of)| *seq == said && *of == source)))
             .filter(|guide| service_id.is_none_or(|wanted| {
                 guide.services.iter().any(|service| service.service_id == wanted)
-            }));
-        let mut stored = self.stored_guide().unwrap_or_default();
-        let mut changed = receiver.is_some_and(|receiver| stored.absorb(receiver, &source, now_utc()));
+            }))
+            // And whichever it is: a carrier on another transport stream
+            // than the channel's -- the last one a scan read, before the
+            // receiver is back on the channel, or a neighbour's let in -- is
+            // not the channel's, even with a service of the same id.
+            .filter(|guide| {
+                let (_, tsid) = service_id.map_or((None, None), |sid| self.expected_ids(sid, &source));
+                let tsid = tsid.or_else(|| self.stored_guide()?.multiplex(&source)?.transport_stream_id);
+                tsid.is_none_or(|tsid| guide.transport_stream_id == Some(tsid))
+            });
         // What the tune taught, once the receiver streams: where the
         // carrier locked, and the rate of the service on now.
-        if let Some(status) = self.read_status()
-            && status.get("state").and_then(Value::as_str) == Some("streaming")
-            && status.pointer("/selection/pmt_pid").is_some_and(|pid| !pid.is_null())
-        {
+        let learnt = self.read_status().filter(|status| {
+            status.get("state").and_then(Value::as_str) == Some("streaming")
+                && status.pointer("/selection/pmt_pid").is_some_and(|pid| !pid.is_null())
+        }).map(|status| {
             let offset = status.pointer("/tune/search_offset_khz").and_then(Value::as_i64).map(|o| o as i32);
             let sid = status.get("service_id").and_then(Value::as_u64).map(|sid| sid as u16);
-            let rate = sid.and_then(|sid| self.stream_rate(sid).map(|rate| (sid, rate)));
-            changed |= stored.learn(&source, offset, rate);
-        }
-        if !changed {
+            (offset, sid.and_then(|sid| self.stream_rate(sid).map(|rate| (sid, rate))))
+        });
+        if receiver.is_none() && learnt.is_none() {
             return false;
         }
-        if let Err(error) = self.keep_guide(&stored) {
+        let kept = self.change_guide(|stored| {
+            // A scan, or another selection, that began since: the guide read
+            // is no longer this multiplex's to write.
+            {
+                let inner = self.lock();
+                if inner.setup.is_some_and(|setup| setup.scan) || inner.guide_of != guide_of {
+                    return Ok((false, false));
+                }
+            }
+            let mut changed = receiver.is_some_and(|receiver| stored.absorb(receiver, &source, now_utc()));
+            if let Some((offset, rate)) = learnt {
+                changed |= stored.learn(&source, offset, rate);
+            }
+            Ok((changed, changed))
+        });
+        kept.unwrap_or_else(|error| {
             eprintln!("mediaboxd-rs: live guide not kept: {error}");
-            return false;
-        }
-        true
+            false
+        })
     }
 
     /// `LiveChannels`.
@@ -2290,6 +2646,227 @@ mod tests {
             describe("service_not_found", None),
             "Kanal bu yayında bulunamadı."
         );
+    }
+
+    fn service(service_id: u16, name: &str) -> StoredService {
+        StoredService { service_id, name: name.into(), provider: None, service_type: Some(1), free_ca_mode: false }
+    }
+
+    fn carrier(frequency_khz: u32) -> LiveSource {
+        LiveSource::Satellite { frequency_khz, symbol_rate_ksps: 27_500, polarisation: SatellitePolarisation::Vertical }
+    }
+
+    /// Two TKGS rows and two carriers scanned by hand, one row each.
+    fn hand_scanned_list() -> GuideStore {
+        let mut store = GuideStore::default();
+        for (sid, number) in [(10800, 1), (10801, 2)] {
+            let mut row = StoredChannel::scanned(&service(sid, "TKGS"), &carrier(12_380_000), Some(1), Some(1070));
+            row.list = ChannelList::Tkgs;
+            row.number = number;
+            store.channels.push(row);
+        }
+        store.absorb_scan(&carrier(11_000_000), Some(10), Some(1), vec![service(1, "A1")], &[1], 0, true);
+        store.absorb_scan(&carrier(12_000_000), Some(20), Some(1), vec![service(2, "B1")], &[2], 0, true);
+        store
+    }
+
+    fn rows(store: &GuideStore) -> Vec<(ChannelList, u16)> {
+        store.channels.iter().map(|c| (c.list, c.service_id)).collect()
+    }
+
+    fn absorb(draft: &mut ScanDraft, source: LiveSource, tsid: u16, services: Vec<StoredService>, kept: &[u16]) {
+        draft.record(ScanStep::Absorb {
+            source: source.clone(), transport_stream_id: Some(tsid), original_network_id: Some(1),
+            services, kept: kept.to_vec(), now: 0, whole: true,
+        });
+        draft.lock_on(&source, kept);
+    }
+
+    #[test]
+    fn a_rescan_renews_only_the_carriers_that_locked() {
+        let mut store = hand_scanned_list();
+        let mut draft = ScanDraft::over(store.clone());
+        // 11000 locked with one new service; 12000 had no signal.
+        absorb(&mut draft, carrier(11_000_000), 10, vec![service(1, "A1"), service(3, "A3")], &[3]);
+        let added = store.apply_scan(&draft, true);
+        assert_eq!(added, ScanAdded { count: 1, first: Some(3) });
+        assert_eq!(
+            rows(&store),
+            [(ChannelList::Tkgs, 10800), (ChannelList::Tkgs, 10801), (ChannelList::Scan, 2), (ChannelList::Scan, 3)],
+            "12000's row stays, 11000's is what the rescan kept there, TKGS untouched"
+        );
+        // Adding only drops nothing the carrier still carries.
+        let mut store = hand_scanned_list();
+        store.apply_scan(&draft, false);
+        assert!(rows(&store).contains(&(ChannelList::Scan, 1)) && rows(&store).contains(&(ChannelList::Scan, 3)));
+    }
+
+    #[test]
+    fn a_scan_that_breaks_off_or_locks_nothing_is_not_kept() {
+        let no_lock = describe("no_lock", None);
+        assert_eq!(scan_verdict(Ok(()), false, 0), Err(no_lock));
+        assert!(scan_verdict(Ok(()), true, 3).unwrap_err().contains("iptal"));
+        assert_eq!(scan_verdict(Err("alıcı yok".into()), false, 2), Err("alıcı yok".into()));
+        assert_eq!(scan_verdict(Ok(()), false, 1), Ok(()));
+    }
+
+    #[test]
+    fn a_neighbours_rows_found_under_a_carrier_go_with_the_scan() {
+        // A neighbour's stream under 12000: its own rows stay.
+        let mut store = hand_scanned_list();
+        let mut draft = ScanDraft::over(store.clone());
+        draft.record(ScanStep::Drop { source: carrier(12_000_000), transport_stream_id: Some(99) });
+        store.apply_scan(&draft, true);
+        assert!(rows(&store).contains(&(ChannelList::Scan, 2)));
+        // Its own stream found to be another carrier's: those rows go.
+        let mut draft = ScanDraft::over(store.clone());
+        draft.record(ScanStep::Drop { source: carrier(12_000_000), transport_stream_id: Some(20) });
+        store.apply_scan(&draft, false);
+        assert!(!rows(&store).contains(&(ChannelList::Scan, 2)));
+        assert!(store.multiplex(&carrier(12_000_000)).is_none());
+        assert_eq!(store.channels.iter().filter(|c| c.list == ChannelList::Tkgs).count(), 2);
+        // A carrier first taken for itself, then found to have locked a
+        // neighbour: what it added goes, and a re-scan leaves its old rows.
+        let mut store = hand_scanned_list();
+        let mut draft = ScanDraft::over(store.clone());
+        absorb(&mut draft, carrier(11_000_000), 30, vec![service(5, "N5")], &[5]);
+        draft.record(ScanStep::Drop { source: carrier(11_000_000), transport_stream_id: Some(30) });
+        let added = store.apply_scan(&draft, true);
+        assert_eq!(added, ScanAdded { count: 0, first: None });
+        assert!(rows(&store).contains(&(ChannelList::Scan, 1)) && !rows(&store).contains(&(ChannelList::Scan, 5)));
+    }
+
+    #[test]
+    fn a_carrier_whose_sdt_came_in_part_only_adds() {
+        let mut store = hand_scanned_list();
+        let mut draft = ScanDraft::over(store.clone());
+        // 11000's SDT gave up before the section naming service 1.
+        draft.record(ScanStep::Absorb {
+            source: carrier(11_000_000), transport_stream_id: Some(10), original_network_id: Some(1),
+            services: vec![service(4, "A4")], kept: vec![4], now: 0, whole: false,
+        });
+        assert!(draft.locked.is_empty(), "not a carrier a re-scan renews");
+        store.apply_scan(&draft, true);
+        assert!(rows(&store).contains(&(ChannelList::Scan, 1)) && rows(&store).contains(&(ChannelList::Scan, 4)));
+        let services: Vec<u16> = store.multiplex(&carrier(11_000_000)).unwrap().services.iter().map(|s| s.service_id).collect();
+        assert_eq!(services, [1, 4]);
+        // A part of another stream's SDT under 11000 (TSID 10 known): nothing.
+        let before = rows(&store);
+        let mut draft = ScanDraft::over(store.clone());
+        draft.record(ScanStep::Absorb {
+            source: carrier(11_000_000), transport_stream_id: Some(77), original_network_id: Some(1),
+            services: vec![service(9, "N9")], kept: vec![9], now: 0, whole: false,
+        });
+        store.apply_scan(&draft, true);
+        assert_eq!(rows(&store), before);
+        assert!(store.channels.iter().all(|c| c.transport_stream_id != Some(77)));
+    }
+
+    #[test]
+    fn what_a_scan_says_it_added_is_what_the_list_took() {
+        let mut store = hand_scanned_list();
+        let mut draft = ScanDraft::over(store.clone());
+        let radio = StoredService { service_type: Some(2), ..service(7, "Radyo") };
+        absorb(&mut draft, carrier(11_000_000), 10, vec![service(1, "A1"), radio, service(8, "TV")], &[1, 7, 8]);
+        assert_eq!(store.apply_scan(&draft, true), ScanAdded { count: 2, first: Some(8) }, "the television one first");
+        // Played again over a list that has them: nothing new.
+        assert_eq!(store.apply_scan(&draft, true), ScanAdded { count: 0, first: None });
+    }
+
+    #[test]
+    fn a_cancel_is_taken_or_the_scan_is_written_never_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = manager(dir.path());
+        let mut draft = ScanDraft::over(hand_scanned_list());
+        absorb(&mut draft, carrier(11_000_000), 10, vec![service(3, "A3")], &[3]);
+        // Cancelled before the write: nothing written.
+        live.lock().setup = Some(Setup { scan: true, ..Setup::default() });
+        assert!(live.cancel_setup());
+        assert!(live.commit_scan(&draft, false).is_err());
+        assert!(live.stored_guide().is_none());
+        // Written: a cancel after it is refused.
+        live.lock().setup = Some(Setup { scan: true, ..Setup::default() });
+        assert_eq!(live.commit_scan(&draft, false).unwrap().count, 1);
+        assert!(!live.cancel_setup());
+        // "Kanal listesini sil" meets a setup that began under it.
+        assert!(live.change_guide(|stored| {
+            if live.lock().setup.is_some() { return Err("sürüyor".into()); }
+            stored.channels.clear();
+            Ok(((), true))
+        }).is_err());
+        assert_eq!(live.stored_guide().unwrap().channels.len(), 1);
+    }
+
+    #[test]
+    fn settings_changed_while_a_scan_runs_stay_when_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = manager(dir.path());
+        live.change_guide(|stored| {
+            *stored = hand_scanned_list();
+            Ok(((), true))
+        }).unwrap();
+        // The scan starts from this copy ...
+        let mut draft = ScanDraft::over(live.stored_guide().unwrap());
+        absorb(&mut draft, carrier(11_000_000), 10, vec![service(1, "A1"), service(3, "A3")], &[1, 3]);
+        // ... while the settings and a guide change under it.
+        live.set_diseqc_port(Some(2)).unwrap();
+        live.set_tkgs_mode(true).unwrap();
+        live.change_guide(|stored| Ok(((), stored.learn(&carrier(12_000_000), Some(-2000), None)))).unwrap();
+        live.change_guide(|stored| Ok((stored.apply_scan(&draft, true), true))).unwrap();
+        let kept = live.stored_guide().unwrap();
+        assert_eq!(kept.diseqc_port, Some(2));
+        assert!(kept.tkgs_off);
+        assert_eq!(kept.multiplex(&carrier(12_000_000)).unwrap().carrier_offset_khz, Some(-2000));
+        assert_eq!(
+            rows(&kept),
+            [(ChannelList::Tkgs, 10800), (ChannelList::Tkgs, 10801), (ChannelList::Scan, 1), (ChannelList::Scan, 2), (ChannelList::Scan, 3)]
+        );
+    }
+
+    #[test]
+    fn two_changes_at_once_keep_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = std::sync::Arc::new(manager(dir.path()));
+        let (inside, read) = std::sync::mpsc::channel();
+        let slow = {
+            let live = live.clone();
+            std::thread::spawn(move || {
+                live.change_guide(|stored| {
+                    // It has read its copy; the other change starts now.
+                    inside.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    stored.diseqc_port = Some(3);
+                    Ok(((), true))
+                })
+            })
+        };
+        read.recv().unwrap();
+        live.set_tkgs_ordering(false).unwrap();
+        slow.join().unwrap().unwrap();
+        let kept = live.stored_guide().unwrap();
+        assert_eq!((kept.diseqc_port, kept.tkgs_hd_first), (Some(3), false));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_or_written_is_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = manager(dir.path());
+        let path = dir.path().join("live-guide.json");
+        let leftovers = || std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "live-guide.json").count();
+        std::fs::write(&path, "{\"channels\": [").unwrap();
+        assert!(live.set_diseqc_port(Some(1)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"channels\": [", "a list it cannot read is not replaced");
+        std::fs::write(&path, serde_json::to_string(&hand_scanned_list()).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        live.seam.fail_guide_write.store(true, Ordering::SeqCst);
+        assert!(live.set_tkgs_mode(true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        live.seam.fail_guide_write.store(false, Ordering::SeqCst);
+        // One a write that died before its rename left behind.
+        std::fs::write(dir.path().join(format!(".live-guide.json.{}.999.tmp", std::process::id())), "x").unwrap();
+        live.set_tkgs_mode(true).unwrap();
+        assert!(live.stored_guide().unwrap().tkgs_off);
+        assert_eq!(leftovers(), 0, "no file beside it is left");
     }
 
     fn manager(dir: &std::path::Path) -> LiveManager {
@@ -2516,7 +3093,7 @@ mod tests {
         assert!(second.is_ok());
         assert_eq!(select_rid(dir.path()), Some(12));
         // Housekeeping carries no request.
-        live.select(None, json!({"kind": "standby"})).unwrap();
+        live.select(None, json!({"kind": "standby"}), GuideOf::Same).unwrap();
         assert_eq!(select_rid(dir.path()), None);
     }
 
@@ -2729,6 +3306,42 @@ mod tests {
             ]}],
         });
         std::fs::write(dir.path().join("guide.json"), receiver.to_string()).unwrap();
+        // While a scan has the receiver its guide is the scan's.
+        live.lock().setup = Some(Setup { scan: true, ..Setup::default() });
+        assert!(!live.absorb_guide());
+        assert!(live.stored_guide().is_none());
+        live.lock().setup = None;
+        // The channel's transport stream is known to be another: not its guide.
+        let mut other = hand_scanned_list();
+        other.channels.clear();
+        let mut row = StoredChannel::scanned(&service(10801, "TRT HABER HD"), &live.lock().source.clone().unwrap(), Some(999), None);
+        row.list = ChannelList::Scan;
+        other.channels.push(row);
+        live.change_guide(|stored| { *stored = other.clone(); Ok(((), true)) }).unwrap();
+        live.lock().service_id = Some(10801);
+        assert!(!live.absorb_guide());
+        live.lock().service_id = None;
+        std::fs::remove_file(dir.path().join("live-guide.json")).unwrap();
+        // A receiver that counts selections: its guide is taken only for the
+        // selection it says it answers, and never for a scan's.
+        let counted = |seq: u64| {
+            let mut guide = receiver.clone();
+            guide["select_seq"] = json!(seq);
+            std::fs::write(dir.path().join("guide.json"), guide.to_string()).unwrap();
+        };
+        let channel = live.lock().source.clone().unwrap();
+        live.lock().guide_of = Some((4, channel.clone()));
+        counted(3);
+        assert!(!live.absorb_guide(), "an earlier selection's");
+        live.lock().guide_of = None;
+        counted(4);
+        assert!(!live.absorb_guide(), "a scan's");
+        live.lock().guide_of = Some((4, carrier(11_000_000)));
+        assert!(!live.absorb_guide(), "another multiplex's");
+        live.lock().guide_of = Some((4, channel));
+        assert!(live.absorb_guide());
+        std::fs::remove_file(dir.path().join("live-guide.json")).unwrap();
+        std::fs::write(dir.path().join("guide.json"), receiver.to_string()).unwrap();
         assert!(live.absorb_guide());
         assert!(!live.absorb_guide(), "nothing new the second time");
         // A tune keeps the multiplex; only the setup makes channels.
@@ -2743,7 +3356,7 @@ mod tests {
     }
 
     fn receiver(tsid: u16, services: &[(u16, &str)]) -> ReceiverGuide {
-        ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false,
+        ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false, select_seq: None,
             token: None,
             transport_stream_id: Some(tsid),
             services: services
@@ -2780,8 +3393,8 @@ mod tests {
         // Scanned, the channel table has their rows, numbered in its order.
         let mux = |at: usize| store.multiplexes[at].services.clone();
         let (first, second) = (mux(0), mux(1));
-        store.absorb_scan(&s12188, Some(41306), Some(1070), first, &[10800, 10801], 0);
-        store.absorb_scan(&s11794, Some(40301), Some(1070), second, &[10601, 10800], 0);
+        store.absorb_scan(&s12188, Some(41306), Some(1070), first, &[10800, 10801], 0, true);
+        store.absorb_scan(&s11794, Some(40301), Some(1070), second, &[10601, 10800], 0, true);
         let channels = store.channels();
         let shown: Vec<_> = channels.iter().map(|c| (c.number, c.service_id, c.source == s11794)).collect();
         assert_eq!(shown, [(1, 10800, false), (2, 10801, false), (3, 10601, true)], "a service id already listed is left out");
@@ -2828,14 +3441,14 @@ mod tests {
         let source = LiveSource::Recording;
         let mut stored = StoredGuide::empty(source.clone());
         let now = 1_000_000;
-        let first = ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false,
+        let first = ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false, select_seq: None,
             token: None,
             transport_stream_id: Some(1),
             services: vec![],
             events: vec![ReceiverEvents { service_id: 5, events: vec![event(now, 60, "A"), event(now + 3600, 60, "B")] }],
         };
         assert!(stored.absorb(first, &source, now));
-        let moved = ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false,
+        let moved = ReceiverGuide { original_network_id: None, network: vec![], sdt_complete: false, nit_complete: false, select_seq: None,
             token: None,
             transport_stream_id: Some(1),
             services: vec![],

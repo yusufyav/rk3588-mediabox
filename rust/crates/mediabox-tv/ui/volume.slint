@@ -39,7 +39,7 @@ export component VolumeOsd inherits Rectangle {
     border-width: quiet ? 1px : 0px;
     border-color: #d0dce224;
     opacity: shown ? 1 : 0;
-    animate opacity { duration: shown ? 120ms : 300ms; easing: ease-out; }
+    animate opacity { duration: !Theme.motion ? 0ms : shown ? 120ms : 300ms; easing: ease-out; }
 
     if quiet: Rectangle {
         x: parent.width * 0.3;
@@ -84,7 +84,7 @@ export component VolumeOsd inherits Rectangle {
             y: parent.height - self.height;
             border-radius: parent.border-radius;
             background: root.bitstream && !root.muted ? (quiet ? #8b99a5 : #7f848c) : (quiet ? #dfc9a5 : #DADCE0);
-            animate height { duration: 90ms; easing: ease-out; }
+            animate height { duration: Theme.motion ? 90ms : 0ms; easing: ease-out; }
         }
     }
 

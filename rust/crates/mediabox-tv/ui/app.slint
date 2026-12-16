@@ -122,6 +122,10 @@ export component MediaBoxWindow inherits Window {
     property <bool> quiet-family: layout == "quiet" && (screen == "settings" || screen == "wifi"
         || screen == "bluetooth" || screen == "account" || screen == "diagnostics");
     changed quiet-family => { Theme.quiet = quiet-family; }
+    // "Azaltılmış hareket" is Quiet OS's, and under it the controls both
+    // faces share are as still as its own (theme.slint, `Theme.motion`).
+    property <bool> still: layout == "quiet" && QuietMotion.reduced;
+    changed still => { Theme.motion = !still; }
     property <float> device-scale: 1px / 1phx;
     changed device-scale => { Quiet.scale = device-scale; }
     // The screen the panel showed before this one, told by Rust with the
@@ -424,6 +428,13 @@ export component MediaBoxWindow inherits Window {
     in property <float> live-setup-progress: -1;
     in property <[string]> live-setup-actions;
     in property <int> live-setup-focus;
+    // The manual form's number pad (screens::live::NumberEntry).
+    in property <bool> live-entry-shown;
+    in property <string> live-entry-label;
+    in property <string> live-entry-text;
+    in property <string> live-entry-unit;
+    in property <[string]> live-entry-keys;
+    in property <int> live-entry-key;
 
     // ---- now playing
     in property <image> np-art;
@@ -1136,6 +1147,12 @@ export component MediaBoxWindow inherits Window {
             setup-progress: root.live-setup-progress;
             setup-actions: root.live-setup-actions;
             setup-focus: root.live-setup-focus;
+            entry-shown: root.live-entry-shown;
+            entry-label: root.live-entry-label;
+            entry-text: root.live-entry-text;
+            entry-unit: root.live-entry-unit;
+            entry-keys: root.live-entry-keys;
+            entry-key: root.live-entry-key;
         }
 
         // A sheet is modal and takes the keys first (src/main.rs,

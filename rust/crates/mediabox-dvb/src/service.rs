@@ -1037,6 +1037,10 @@ struct Select {
     /// The control plane's request this selection is for, on the timeline.
     #[serde(default)]
     rid: Option<u64>,
+    /// The control plane's count of its selections, said back in
+    /// `guide.json` once this one is applied.
+    #[serde(default)]
+    seq: Option<u64>,
     want: Want,
 }
 
@@ -1113,6 +1117,11 @@ pub struct Guide<'a> {
     /// scan has all this multiplex says of its services and network.
     pub sdt_complete: bool,
     pub nit_complete: bool,
+    /// The `seq` of the last selection applied (0: none since the start):
+    /// what the services are the answer to. A selection on another
+    /// multiplex empties the analyser as it is applied, so nothing of the
+    /// multiplex before is said under its number.
+    pub select_seq: u64,
     pub services: Vec<GuideService<'a>>,
     pub events: Vec<GuideEvents<'a>>,
 }
@@ -1156,6 +1165,8 @@ struct GuideFile {
     token: Option<String>,
     /// The analyser's change count last written, and when.
     written: std::cell::Cell<(u64, Option<Instant>)>,
+    /// `Select::seq` of the selection applied last.
+    select_seq: std::cell::Cell<u64>,
 }
 
 impl GuideFile {
@@ -1164,6 +1175,7 @@ impl GuideFile {
             path: status.map(|status| status.with_file_name("guide.json")),
             token,
             written: std::cell::Cell::new((0, None)),
+            select_seq: std::cell::Cell::new(0),
         }
     }
 
@@ -1182,7 +1194,8 @@ impl GuideFile {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let guide = guide_of(analyser, self.token.as_deref(), now);
+        let mut guide = guide_of(analyser, self.token.as_deref(), now);
+        guide.select_seq = self.select_seq.get();
         let Ok(text) = serde_json::to_string(&guide) else { return };
         let temporary = path.with_extension("json.tmp");
         if std::fs::write(&temporary, text).is_ok() {
@@ -1201,6 +1214,7 @@ pub fn guide_of<'a>(analyser: &'a Analyser, token: Option<&'a str>, now: i64) ->
         nit_tables: analyser.nit_tables.iter().copied().collect(),
         sdt_complete: analyser.sdt_sections.complete(),
         nit_complete: analyser.nit_sections.complete(),
+        select_seq: 0,
         network: analyser
             .network
             .iter()
@@ -1716,6 +1730,18 @@ impl Pipeline {
             wanted.rid.unwrap_or(0),
             format!("{:?}", wanted.want).replace(' ', "")
         );
+        // A session reopened on the start transponder after a disconnect
+        // (`play_satellite`): what is tuned is not `tuned`, so this
+        // selection is tuned whatever `tuned` says.
+        let untracked = self.guide.select_seq.get() == u64::MAX;
+        // From here on what the guide says answers this selection: on
+        // another multiplex the analyser is emptied below, before the next
+        // packet is read.
+        // A standby retunes nothing: an untracked guide stays untracked.
+        if let Some(seq) = wanted.seq.filter(|_| !(untracked && matches!(wanted.want, Want::Standby))) {
+            self.guide.select_seq.set(seq);
+            self.guide.force();
+        }
         let (service_id, transponder, tkgs, scan) = match wanted.want {
             Want::Standby => {
                 log.line("SELECT standby");
@@ -1761,7 +1787,7 @@ impl Pipeline {
                 high_band: t.frequency_khz >= BAND_SPLIT_KHZ,
                 diseqc_port: tuned.lnb.and_then(|lnb| lnb.diseqc_port),
             });
-            ((tuned.rf_khz, tuned.symbol_rate_ksps, tuned.lnb) != (rf_khz, t.symbol_rate_ksps, lnb)).then(|| TuneParams {
+            (untracked || (tuned.rf_khz, tuned.symbol_rate_ksps, tuned.lnb) != (rf_khz, t.symbol_rate_ksps, lnb)).then(|| TuneParams {
                 rf_khz,
                 symbol_rate_ksps: t.symbol_rate_ksps,
                 lnb,
@@ -2309,6 +2335,15 @@ fn play_satellite(
     loop {
         if STOP.load(Ordering::SeqCst) {
             return (End::Stopped, None);
+        }
+        // A session after a disconnect opens on the transponder the receiver
+        // started on. When the last selection tuned another, what the guide
+        // says from here on answers no selection the control plane made
+        // (`u64::MAX` matches none) until the next one is applied.
+        if pipeline.tuned.as_ref().is_some_and(|tuned| {
+            (tuned.rf_khz, tuned.symbol_rate_ksps, tuned.lnb) != (params.rf_khz, params.symbol_rate_ksps, params.lnb)
+        }) {
+            pipeline.guide.select_seq.set(u64::MAX);
         }
         let session = match Session::open(access) {
             Ok(session) => session,
@@ -3584,7 +3619,7 @@ mod tests {
         let select = |sid: u16, frequency: u32| {
             std::fs::write(
                 dir.join("select.json"),
-                format!(r#"{{"token":"t","want":{{"kind":"play","service_id":{sid},"transponder":{{"frequency_khz":{frequency},"symbol_rate_ksps":30000}}}}}}"#),
+                format!(r#"{{"token":"t","seq":{sid},"want":{{"kind":"play","service_id":{sid},"transponder":{{"frequency_khz":{frequency},"symbol_rate_ksps":30000}}}}}}"#),
             )
             .unwrap();
         };
@@ -3620,6 +3655,10 @@ mod tests {
             Order::Retune(_)
         ));
         assert_eq!(pipeline.left_tsid, Some(NEW.tsid));
+        // The guide answers the retune's selection from an empty analyser:
+        // nothing of the multiplex before is said under its number.
+        assert_eq!(pipeline.guide.select_seq.get(), 10300);
+        assert!(pipeline.analyser.sdt.is_empty() && pipeline.analyser.pat.is_empty());
         let _ = written(pipeline, &out);
         let _ = std::fs::remove_dir_all(&dir);
     }

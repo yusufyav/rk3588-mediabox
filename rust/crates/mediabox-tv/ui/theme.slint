@@ -129,6 +129,14 @@ export global Theme {
     out property <duration> t-row: motion ? 160ms : 0ms;
     out property <duration> t-dialog: motion ? 200ms : 0ms;
     out property <duration> t-fade: motion ? 220ms : 0ms;
+    // A key of the letter grid, and a field of a form: `focus-in`, stilled.
+    out property <duration> t-key: motion ? focus-in : 0ms;
+
+    // The weights of a name, a value that answers it and a figure. Quiet OS
+    // says the same with size and ink: its own screens stop at 560.
+    out property <int> w-title: quiet ? 560 : 750;
+    out property <int> w-strong: quiet ? 560 : 700;
+    out property <int> w-heavy: quiet ? 600 : 800;
 }
 
 // Line marks, drawn rather than shipped, in a 24×24 box and stroked. Rust names
