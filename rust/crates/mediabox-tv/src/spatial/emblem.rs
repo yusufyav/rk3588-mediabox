@@ -1,6 +1,7 @@
 //! The settings' solid emblems (ui/quiet/emblems.slint): metal and glass under
 //! a lens, one small model for each subject that has a body -- a screen's
-//! layers, a loudspeaker's rings, a fan, a board, a processor, platters.
+//! layers, a loudspeaker's rings, a fan, a board, a processor, platters, a
+//! panel going to sleep.
 //!
 //! One pair of shaders draws them all and is made once for the context
 //! (`Tools`); a model is its geometry, resident, and where its parts are for a
@@ -34,10 +35,11 @@ pub enum Model {
     Device,
     System,
     Storage,
+    Power,
 }
 
 impl Model {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Media,
         Self::Links,
         Self::Remote,
@@ -50,6 +52,7 @@ impl Model {
         Self::Device,
         Self::System,
         Self::Storage,
+        Self::Power,
     ];
 
     /// The scene it is drawn for: a category's id or a page's
@@ -68,6 +71,7 @@ impl Model {
             Self::Device => "device",
             Self::System => "system",
             Self::Storage => "storage",
+            Self::Power => "power",
         }
     }
 }
@@ -313,6 +317,75 @@ fn dish() -> Shape {
         let ((a, b), r) = ((2.0 * PI * s).sin_cos(), t.max(0.002));
         [r * b, r * a, 0.42 * r * r]
     })
+}
+
+/// A crescent of radius 1 facing z, `thick` deep: the disc less the one that
+/// covers it from its upper right. Its faces, its side and its outline share
+/// one edge (`crescent_rim`), so they meet without a gap, at the tips too.
+fn crescent(thick: f32) -> Shape {
+    let (outer, inner) = crescent_edges();
+    let face = |z: f32| {
+        surface(CRESCENT_STEPS as u32, 4, move |s, t| {
+            let u = crescent_u(s);
+            let (a, b) = (outer(u), inner(u));
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, z]
+        })
+    };
+    let rim = crescent_rim();
+    let last = rim.len() - 1;
+    let side = surface(last as u32, 1, |s, t| {
+        // On the rim's own points at every step, between them in between.
+        let x = (s * last as f32).clamp(0.0, last as f32);
+        let k = (x.floor() as usize).min(last - 1);
+        let (a, b, f) = (rim[k], rim[k + 1], x - k as f32);
+        [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, thick * (2.0 * t - 1.0)]
+    });
+    let mut all = face(thick);
+    for (v, i) in [face(-thick), side] {
+        let first = all.0.len() as u32 / 6;
+        all.0.extend(v);
+        all.1.extend(i.into_iter().map(|k| k + first));
+    }
+    all
+}
+
+/// How many steps the crescent's edges are taken in.
+const CRESCENT_STEPS: usize = 48;
+
+/// Along an edge, kept off the tips themselves, where the two edges meet and
+/// a face has no width to take a normal from.
+fn crescent_u(s: f32) -> f32 {
+    0.004 + 0.992 * s
+}
+
+/// The crescent's outline, closed: the outer edge tip to tip, the inner one
+/// back, at the faces' own steps.
+fn crescent_rim() -> Vec<[f32; 2]> {
+    let (outer, inner) = crescent_edges();
+    let at = |k: usize| crescent_u(k as f32 / CRESCENT_STEPS as f32);
+    let mut rim: Vec<[f32; 2]> = (0..=CRESCENT_STEPS).map(|k| outer(at(k))).collect();
+    rim.extend((0..=CRESCENT_STEPS).rev().map(|k| inner(at(k))));
+    rim.push(rim[0]);
+    rim
+}
+
+/// The crescent's two edges, tip to tip, as `u` goes from 0 to 1.
+fn crescent_edges() -> (impl Fn(f32) -> [f32; 2] + Copy, impl Fn(f32) -> [f32; 2] + Copy) {
+    // The disc that covers it: where, how far, how large.
+    let (toward, off, r) = (0.6f32, 0.42f32, 0.86f32);
+    let along = (off * off + 1.0 - r * r) / (2.0 * off);
+    let half = (1.0 - along * along).sqrt();
+    let (outer_from, inner_from) = (half.atan2(along), half.atan2(along - off));
+    let (s, c) = toward.sin_cos();
+    let outer = move |u: f32| {
+        let a = toward + outer_from + u * (2.0 * PI - 2.0 * outer_from);
+        [a.cos(), a.sin()]
+    };
+    let inner = move |u: f32| {
+        let a = toward + inner_from + u * (2.0 * PI - 2.0 * inner_from);
+        [off * c + r * a.cos(), off * s + r * a.sin()]
+    };
+    (outer, inner)
 }
 
 /// Where a fan's blade is: from the hub (u 0) to the tip, across its width.
@@ -755,6 +828,37 @@ fn build(model: Model) -> Build {
             );
             b.solid(drum(), &[one(3, [0.1, 0.0, 0.0], [0.13, 0.13, 0.07], 0.0, METAL)]);
         }
+        // The hours behind, a panel with a clock's hands on it, and the
+        // crescent of the night before it.
+        Model::Power => {
+            b.circle(Pen { run: true, ..Pen::fine(0, 0.5) }, 1.12, 0.0);
+            b.arc(Pen::line(0, 0.7), 1.12, 0.0, 1.2, 2.3);
+            for k in 0..12 {
+                let (s, c) = (2.0 * PI * k as f32 / 12.0).sin_cos();
+                let from = if k % 3 == 0 { 0.98 } else { 1.04 };
+                b.line(Pen { heavy: k % 3 == 0, ..Pen::fine(0, 0.6) }, &[[from * c, from * s, 0.0], [1.12 * c, 1.12 * s, 0.0]]);
+            }
+            b.solid(cube(), &[one(1, [0.0; 3], [0.8, 0.48, 0.024], 0.0, DARK)]);
+            b.frame(Pen::line(1, 0.85), [0.0, 0.0, 0.025], [0.8, 0.48]);
+            b.frame(Pen::fine(1, 0.4), [0.0, 0.0, 0.025], [0.73, 0.41]);
+            b.line(Pen::line(1, 0.6), &[[-0.26, -0.7, 0.0], [0.26, -0.7, 0.0]]);
+            b.line(Pen::line(1, 0.6), &[[0.0, -0.7, 0.0], [0.0, -0.48, 0.0]]);
+            // Its standby light, lit of its own.
+            b.solid(drum(), &[one(1, [0.66, -0.445, 0.026], [0.022, 0.022, 0.008], 0.0, [0.9, 1.0, 0.7])]);
+            // The picture: dark at rest, lit on the way.
+            b.glass(cube(), &[one(5, [0.0, 0.0, 0.026], [0.73, 0.41, 0.004], 0.0, [0.6, 0.12, 0.25])]);
+            // The minute hand and the hour hand, about the panel's middle.
+            b.line(Pen::line(2, 0.9), &[[0.0, -0.05, 0.0], [0.0, 0.33, 0.0]]);
+            b.solid(ball(), &[one(2, [0.0; 3], [0.035; 3], 0.0, METAL)]);
+            b.line(Pen::line(3, 0.75), &[[0.0, -0.03, 0.0], [0.0, 0.21, 0.0]]);
+            b.circle(Pen::fine(2, 0.45), 0.38, 0.0);
+            b.solid(crescent(0.06), &[one(4, [0.0; 3], [1.0; 3], 0.0, METAL)]);
+            let rim = crescent_rim();
+            for z in [0.061, -0.061] {
+                let edge: Vec<[f32; 3]> = rim.iter().map(|&[x, y]| [x, y, z]).collect();
+                b.line(Pen { glow: z > 0.0, ..Pen::line(4, if z > 0.0 { 0.75 } else { 0.35 }) }, &edge);
+            }
+        }
     }
     b
 }
@@ -893,6 +997,24 @@ fn pose(model: Model, cam: &Cam) -> Pose {
             lit[0][0] = f_far;
             lit[2][0] = f_near;
             part[3] = mul(&translate([1.08, -0.2, 0.2 * open]), &rotate_z(0.28 + 0.7 * near));
+        }
+        Model::Power => {
+            view = mul(&rotate_x(0.16), &rotate_y(0.46 - 0.5 * d));
+            part[0] = mul(&translate([0.1, -0.04, -0.46 * open]), &rotate_z(0.2 + 1.4 * far));
+            lit[0][0] = f_far;
+            let panel = translate([0.0, -0.12, 0.0]);
+            part[1] = panel;
+            // Gone round as the camera goes; ten past ten at rest.
+            part[2] = mul(&mul(&panel, &translate([0.0, 0.0, 0.03 + 0.12 * (open - 1.0)])), &rotate_z(-1.05 - 5.2 * d));
+            part[3] = mul(&mul(&panel, &translate([0.0, 0.0, 0.032 + 0.12 * (open - 1.0)])), &rotate_z(1.05 - 0.45 * d));
+            part[4] = mul(
+                &mul(&translate([0.66 + 0.3 * near, 0.42 + 0.28 * near, 0.3 * open]), &rotate_z(-0.25 + 0.9 * near)),
+                &mul(&rotate_y(0.5 * near), &scale(0.3)),
+            );
+            lit[4][0] = f_near.max(f * 0.6);
+            part[5] = panel;
+            // Its own light is none at rest: the shader's floor taken off.
+            lit[5][1] = -0.45 + 1.3 * swell;
         }
     }
     for part in &mut part {

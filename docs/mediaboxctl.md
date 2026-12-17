@@ -14,6 +14,11 @@ mediaboxctl kodi stop
 mediaboxctl kodi seek +30
 mediaboxctl kodi open https://example.invalid/video.mp4 --resume 120
 mediaboxctl kodi restart
+mediaboxctl power status                      # docs/power.md
+mediaboxctl power set screensaver off|on|5|10|15|30|60
+mediaboxctl power set style clock|black
+mediaboxctl power set sleep off|15|30|60|120
+mediaboxctl power set keep-on-while-playing on|off
 mediaboxctl cec status
 mediaboxctl cec devices
 mediaboxctl cec active-source

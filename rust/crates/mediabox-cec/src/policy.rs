@@ -34,7 +34,7 @@ pub const BROADCAST: u8 = 15;
 
 const ROUTING_CHANGE: u8 = 0x80;
 const ACTIVE_SOURCE: u8 = 0x82;
-const REQUEST_ACTIVE_SOURCE: u8 = 0x85;
+pub const REQUEST_ACTIVE_SOURCE: u8 = 0x85;
 const SET_STREAM_PATH: u8 = 0x86;
 const GIVE_DEVICE_POWER_STATUS: u8 = 0x8f;
 const REPORT_POWER_STATUS: u8 = 0x90;

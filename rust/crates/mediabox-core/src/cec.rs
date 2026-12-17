@@ -278,6 +278,9 @@ pub struct CecSession {
     pub active_source: ActiveSource,
     /// The last `<Report Power Status>` the television sent.
     pub tv_power: TvPower,
+    /// This box put the television in standby because nobody was using it,
+    /// and has not woken it since (mediaboxd-rs, `power`).
+    pub rested: bool,
 }
 
 #[cfg(test)]

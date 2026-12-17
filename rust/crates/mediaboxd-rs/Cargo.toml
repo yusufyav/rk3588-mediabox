@@ -16,6 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# The browser's compositor says when nobody is at it (power_port.rs). The
+# protocol in Rust: no libwayland on the appliance or in the build.
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

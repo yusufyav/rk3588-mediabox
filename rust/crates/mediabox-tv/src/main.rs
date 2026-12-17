@@ -14,6 +14,7 @@ mod textfit;
 mod actions;
 mod appearance;
 mod board_gate;
+mod cover;
 mod detail;
 mod fdstore;
 mod gamepad;
@@ -414,6 +415,10 @@ struct App {
     /// A CEC panel change on its way: the drawn value is the one pressed, and
     /// the machine poll does not put the old one back meanwhile.
     cec_drawn: Drawn,
+    power_drawn: Drawn,
+    /// What covers the interface while nobody is using the box.
+    cover: cover::Cover,
+    cover_timer: slint::Timer,
     /// The seconds last drawn on the display question, and whether its
     /// buttons were taking Ok yet, so it is redrawn when either changes and
     /// not four times a second.
@@ -2853,6 +2858,126 @@ impl App {
             self.say(format!("HDMI-CEC ayarı uygulanmadı: {message}"));
         }
         self.recompose_settings();
+    }
+
+    /// The daemon's answer to one of the power settings being changed.
+    fn power_answered(&mut self, ticket: u64, answer: Result<Value, String>) {
+        let (answer, refusal) = match answer {
+            Ok(power) => (Some(power), None),
+            Err(message) => (None, Some(message)),
+        };
+        if let Some(power) = self.power_drawn.answered(ticket, answer) {
+            self.draw_section("power", power);
+        }
+        if let Some(message) = refusal {
+            self.say(format!("Güç ayarı kaydedilemedi: {message}"));
+        }
+        self.recompose_settings();
+    }
+
+    // -------------------------------------------------------------- the cover
+
+    /// What an input device did, before anything is made of it: the daemon is
+    /// told the box is in use, and the first of it on a covered interface is
+    /// spent on taking the cover away (`cover.rs`).
+    fn take_input(&mut self, input: cover::Input) -> bool {
+        if input.tell {
+            spawn_activity(Duration::ZERO);
+        }
+        if input.lift {
+            self.uncover();
+        }
+        input.spent
+    }
+
+    pub fn input_press(&mut self) -> bool {
+        let input = self.cover.press(Instant::now());
+        self.take_input(input)
+    }
+
+    pub fn input_pointer(&mut self) -> bool {
+        let input = self.cover.pointer(Instant::now());
+        self.take_input(input)
+    }
+
+    pub fn input_motion(&mut self, motion: pointer::Motion) -> bool {
+        let input = self.cover.motion(motion, Instant::now());
+        self.take_input(input)
+    }
+
+    fn power_event(&mut self, event: mediabox_core::PowerEvent) {
+        use mediabox_core::PowerEvent;
+        match event {
+            PowerEvent::Cover { style, after_ms, asleep } => {
+                let now = Instant::now();
+                if self.cover.cover(Duration::from_millis(after_ms), asleep, now) {
+                    self.draw_cover(style);
+                } else {
+                    // Used since the daemon was last told: it counts from
+                    // then.
+                    spawn_activity(self.cover.idle(now).unwrap_or_default());
+                }
+            }
+            PowerEvent::Uncover => self.uncover(),
+            PowerEvent::Changed if self.route() == Route::Settings => spawn_power_status(),
+            PowerEvent::Changed => {}
+        }
+    }
+
+    fn draw_cover(&mut self, style: mediabox_core::ScreensaverStyle) {
+        self.hide_pointer();
+        let Some(window) = self.window.upgrade() else { return };
+        let cover = window.global::<Cover>();
+        let clock = style == mediabox_core::ScreensaverStyle::Clock;
+        cover.set_clock(clock);
+        cover.set_still(self.layout == layout::Layout::Quiet && self.appearance.motion.reduced);
+        if clock {
+            cover.set_standing(false);
+            self.cover_clock();
+        } else {
+            self.cover_timer.stop();
+        }
+        cover.set_shown(true);
+        eprintln!("mediabox-tv.cover {style:?}");
+    }
+
+    /// The clock where it now is, and the next time it moves: out a moment
+    /// before the minute turns, and up again in its next place.
+    fn cover_clock(&mut self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let cover = window.global::<Cover>();
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let (time, date) = vitals::clock();
+        cover.set_time(time.into());
+        cover.set_date(date.into());
+        let (across, down) = cover::place(since.as_secs() / 60);
+        cover.set_across(across);
+        cover.set_down(down);
+        cover.set_standing(true);
+        const FADE: Duration = Duration::from_secs(1);
+        let left = Duration::from_secs(60) - Duration::from_millis((since.as_millis() % 60_000) as u64);
+        self.cover_timer.start(slint::TimerMode::SingleShot, left.saturating_sub(FADE), move || {
+            with_app(|app| {
+                if let Some(window) = app.window.upgrade() {
+                    window.global::<Cover>().set_standing(false);
+                }
+                // A little past the minute, so it is the new one that is read.
+                let turn = left.min(FADE) + Duration::from_millis(50);
+                app.cover_timer.start(slint::TimerMode::SingleShot, turn, || with_app(|app| app.cover_clock()));
+            });
+        });
+    }
+
+    fn uncover(&mut self) {
+        if !self.cover.covered() {
+            return;
+        }
+        self.cover.uncover(Instant::now());
+        self.cover_timer.stop();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Cover>().set_shown(false);
+        }
+        eprintln!("mediabox-tv.cover off");
     }
 
     /// The daemon's answer to a startup method being chosen: kept, it is
@@ -7075,6 +7200,10 @@ impl App {
     /// (`Player.onGamepadSeekAndVol`). Nothing while the setting is off.
     fn gamepad(&mut self, pad: gamepad::Pad) {
         use gamepad::Pad;
+        let input = self.cover.pad(pad, Instant::now());
+        if self.take_input(input) {
+            return;
+        }
         if !self.ui_prefs.gamepad || self.opening_takes(matches!(pad, Pad::A | Pad::B), true) {
             return;
         }
@@ -8843,6 +8972,41 @@ impl App {
                 self.recompose_settings();
                 spawn_panel(mediabox_core::Request::CecSettingsSet { settings }, ticket);
             }
+            Action::Power(change) => {
+                let Some(kept) = screens::settings::power_settings(self.status.as_ref()) else {
+                    return;
+                };
+                let settings = kept.with(change);
+                let Some(power) = self
+                    .status
+                    .as_mut()
+                    .and_then(|status| status.get_mut("power"))
+                    .and_then(Value::as_object_mut)
+                else {
+                    return;
+                };
+                // Drawn now; the daemon's answer replaces it.
+                let ticket = self.power_drawn.pressed(Value::Object(power.clone()));
+                power.insert("settings".into(), serde_json::to_value(settings).unwrap_or_default());
+                self.clear_notice();
+                self.recompose_settings();
+                spawn_panel(mediabox_core::Request::PowerSettingsChange { change }, ticket);
+            }
+            Action::ChooseScreensaverWait => {
+                if self.settings.open_screensaver_wait() {
+                    self.paint();
+                }
+            }
+            Action::ChooseScreensaverStyle => {
+                if self.settings.open_screensaver_style() {
+                    self.paint();
+                }
+            }
+            Action::ChooseDisplaySleep => {
+                if self.settings.open_display_sleep() {
+                    self.paint();
+                }
+            }
             Action::SetLeds(mode) => {
                 // No message along the bottom. A setting whose own row shows
                 // the new value has already said it, and this interface's
@@ -9130,6 +9294,9 @@ impl App {
     /// A press or a release from the daemon's bus.
     fn bus_input(&mut self, action: InputAction, pressed: bool, source: mediabox_core::InputSource) {
         if pressed {
+            // The daemon heard it first, and kept the one that uncovers.
+            self.cover.elsewhere(Instant::now());
+            self.uncover();
             self.hide_pointer();
         }
         if self.intro_takes(action, pressed) {
@@ -9434,6 +9601,12 @@ impl App {
                     .cloned();
                 if let (Some(kept), Some(fresh)) = (kept, fresh.as_object_mut()) {
                     fresh.insert("cec".into(), kept);
+                }
+            }
+            if overtaken || self.power_drawn.waiting() {
+                let kept = self.status.as_ref().and_then(|status| status.get("power")).cloned();
+                if let (Some(kept), Some(fresh)) = (kept, fresh.as_object_mut()) {
+                    fresh.insert("power".into(), kept);
                 }
             }
             if overtaken || self.leds_drawn.waiting() {
@@ -11823,6 +11996,9 @@ impl App {
             diag: None,
             leds_drawn: Drawn::default(),
             cec_drawn: Drawn::default(),
+            power_drawn: Drawn::default(),
+            cover: cover::Cover::default(),
+            cover_timer: slint::Timer::default(),
             output_seconds: (0, false),
             ethernet_seconds: None,
             fan_pending: false,
@@ -14190,9 +14366,14 @@ fn spawn_panel(request: mediabox_core::Request, ticket: u64) {
     type Queue = std::sync::OnceLock<std::sync::mpsc::Sender<(mediabox_core::Request, u64)>>;
     static CEC: Queue = Queue::new();
     static LEDS: Queue = Queue::new();
+    static POWER: Queue = Queue::new();
     PANEL_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let cec = matches!(request, mediabox_core::Request::CecSettingsSet { .. });
-    let (queue, name) = if cec { (&CEC, "mediabox-tv-cec") } else { (&LEDS, "mediabox-tv-leds") };
+    type Answered = fn(&mut App, u64, Result<Value, String>);
+    let (queue, name, answered): (&Queue, &str, Answered) = match request {
+        mediabox_core::Request::CecSettingsSet { .. } => (&CEC, "mediabox-tv-cec", App::cec_answered),
+        mediabox_core::Request::PowerSettingsChange { .. } => (&POWER, "mediabox-tv-power-settings", App::power_answered),
+        _ => (&LEDS, "mediabox-tv-leds", App::leds_answered),
+    };
     let queue = queue.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<(mediabox_core::Request, u64)>();
         detached(name, async move {
@@ -14207,13 +14388,49 @@ fn spawn_panel(request: mediabox_core::Request, ticket: u64) {
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     PANEL_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    with_app(|app| if cec { app.cec_answered(ticket, answer) } else { app.leds_answered(ticket, answer) });
+                    with_app(|app| answered(app, ticket, answer));
                 });
             }
         });
         send
     });
     let _ = queue.send((request, ticket));
+}
+
+/// Tells the daemon the box is in use, or was `ago`. That and nothing of what
+/// was pressed.
+fn spawn_activity(ago: Duration) {
+    detached("mediabox-tv-activity", async move {
+        let client = rpc::Client::new(socket_path());
+        let request = mediabox_core::Request::PowerActivity { ago_ms: ago.as_millis() as u64 };
+        match tokio::time::timeout(Duration::from_secs(5), client.request(&request)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("mediabox-tv.activity not told: {error}"),
+            Err(_) => eprintln!("mediabox-tv.activity not told: no answer"),
+        }
+    });
+}
+
+/// The power section again, after the daemon said it changed.
+fn spawn_power_status() {
+    detached("mediabox-tv-power-status", async {
+        let client = rpc::Client::new(socket_path());
+        let moves = PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst);
+        let Ok(Ok(power)) =
+            tokio::time::timeout(PANEL_DEADLINE, client.request(&mediabox_core::Request::PowerStatus)).await
+        else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| {
+                // Older than a press drawn since.
+                if moves == PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst) && !app.power_drawn.waiting() {
+                    app.draw_section("power", power);
+                    app.recompose_settings();
+                }
+            });
+        });
+    });
 }
 
 fn spawn_live_startup(policy: mediabox_core::LiveReceiverStartupPolicy) {
@@ -14678,6 +14895,12 @@ fn deliver(line: &str) {
     if let Ok(event) = serde_json::from_str::<mediabox_core::AudioEvent>(payload) {
         let _ = slint::invoke_from_event_loop(move || {
             with_app(|app| app.audio_event(event));
+        });
+        return;
+    }
+    if let Ok(event) = serde_json::from_str::<mediabox_core::PowerEvent>(payload) {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.power_event(event));
         });
         return;
     }

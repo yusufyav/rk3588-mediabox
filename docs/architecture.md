@@ -281,6 +281,9 @@ a deterministic transition rather than a race. The control plane, the media
 worker and the streaming server touch no display hardware and declare nothing.
 See [`platform/runtime-discovery.md`](platform/runtime-discovery.md).
 
+When the panel rests -- the screensaver, the television's standby and what
+holds both off -- is one policy in `mediaboxd-rs`: [`power.md`](power.md).
+
 `scripts/deploy-mediabox-v3.sh` hashes every file under
 `/opt/rk3588-screenbridge` before and after a deploy and fails if one moves.
 

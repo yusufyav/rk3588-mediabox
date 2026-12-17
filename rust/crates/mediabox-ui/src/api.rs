@@ -269,6 +269,14 @@ pub fn cec_settings_set(settings: mediabox_core::CecSettings) -> Value {
     json!({"command": "cec_settings_set", "settings": settings})
 }
 
+pub fn power_status() -> Value {
+    json!({"command": "power_status"})
+}
+
+pub fn power_settings_change(change: mediabox_core::PowerChange) -> Value {
+    json!({"command": "power_settings_change", "change": change})
+}
+
 pub fn cec_standby_tv() -> Value {
     json!({"command": "cec_standby_tv"})
 }

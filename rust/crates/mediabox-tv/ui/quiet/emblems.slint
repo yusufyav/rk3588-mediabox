@@ -15,8 +15,8 @@ import { Spatial, SpatialScene } from "spatial.slint";
 // the subject, and is never a reading of the machine.
 //
 // The solid ones are the GPU's (src/spatial/emblem.rs): media, links, remote,
-// live, diagnostics, picture, output, audio, cooling, device, system and
-// storage. Theirs here are what is drawn where the GPU cannot.
+// live, diagnostics, picture, output, audio, cooling, device, system,
+// storage and power. Theirs here are what is drawn where the GPU cannot.
 
 component EmblemBase inherits SceneBase {
     // The way a thing has gone along a line: none or all of it at rest.
@@ -1066,6 +1066,56 @@ component StorageEmblem inherits EmblemBase {
     }
 }
 
+// Güç: a panel laid flat with the crescent of the night over it, and the
+// hours going round outside.
+component PowerEmblem inherits EmblemBase {
+    Plane {
+        width: 100%;
+        height: 100%;
+        d: root.d-far;
+        layer: 0.5;
+        Ink {
+            opacity: root.f-far;
+            transform-rotation: root.d-far * 40deg;
+            stroke: root.ink.with-alpha(0.38);
+            stroke-width: root.fine;
+            commands: "M325 92A300 173 0 0 1 625 265M325 92A300 173 0 0 0 25 265M25 385A300 173 0 0 0 325 558M625 385A300 173 0 0 1 325 558M325 92V116M325 558V534M25 265L46 271M625 265L604 271M25 385L46 379M625 385L604 379";
+        }
+    }
+    Plane {
+        width: 100%;
+        height: 100%;
+        d: root.d;
+        Ink {
+            opacity: root.f-main;
+            fill: root.tint.with-alpha(0.05);
+            stroke: root.glow.with-alpha(0.62);
+            stroke-width: root.line;
+            commands: "M325 250L552 381L325 512L98 381ZM98 381V401L325 532L552 401V381M325 512V532";
+        }
+        Ink {
+            opacity: root.f-main;
+            stroke: root.ink.with-alpha(0.4);
+            stroke-width: root.fine;
+            commands: "M325 274L510 381L325 488L140 381Z";
+        }
+    }
+    Plane {
+        width: 100%;
+        height: 100%;
+        d: root.d-near;
+        layer: 1.7;
+        Ink {
+            opacity: root.f-near;
+            transform-rotation: root.d-near * -24deg;
+            fill: root.tint.with-alpha(0.08);
+            stroke: root.glow.with-alpha(0.7);
+            stroke-width: root.line;
+            commands: "M352 132A104 104 0 1 0 429 262A84 84 0 0 1 352 132Z";
+        }
+    }
+}
+
 // The scene of this id as Slint draws it; the mechanism's, for one there is
 // none for.
 component DrawnEmblem inherits Rectangle {
@@ -1091,6 +1141,7 @@ component DrawnEmblem inherits Rectangle {
     if id == "cooling": CoolingEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
     if id == "motion": MotionEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
     if id == "system": SystemEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
+    if id == "power": PowerEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
     if id == "diagnostics": DiagnosticsEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
     if id == "storage": StorageEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }
     if id == "services": ServicesEmblem { width: 100%; height: 100%; d: root.d; d-far: root.d-far; d-near: root.d-near; tint: root.tint; presence: root.presence; }

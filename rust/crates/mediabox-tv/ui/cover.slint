@@ -1,0 +1,61 @@
+import { Theme, Metrics } from "theme.slint";
+
+// What covers the interface while nobody is using the box (src/cover.rs): the
+// time, dim, somewhere else every minute, or nothing at all. Opaque over the
+// whole panel, so a paused film's picture is under it too.
+//
+// Nothing here runs. The only drawing is the fade as it comes and, once a
+// minute, the clock going out where it was and coming up where it now is.
+export global Cover {
+    // Set by the application.
+    in-out property <bool> shown;
+    in-out property <bool> clock;
+    in-out property <string> time;
+    in-out property <string> date;
+    // Where in the room it has, 0 to 1 across and down.
+    in-out property <float> across: 0.5;
+    in-out property <float> down: 0.5;
+    // Out while it moves.
+    in-out property <bool> standing;
+    // Without fades: "Azaltılmış hareket".
+    in-out property <bool> still;
+}
+
+// The ground, and the press it takes.
+export component CoverGround inherits Rectangle {
+    in property <color> ground: #000000;
+    property <bool> here;
+    width: 100%;
+    height: 100%;
+    background: ground;
+    opacity: here || Cover.still ? 1 : 0;
+    animate opacity { duration: 700ms; easing: ease-in-out; }
+    init => { here = true; }
+    TouchArea { }
+    @children
+}
+
+// The classic face's: its own hand, on black.
+export component ClassicCover inherits CoverGround {
+    if Cover.clock: VerticalLayout {
+        x: Metrics.gutter + (root.width - 2 * Metrics.gutter - self.width) * Cover.across;
+        y: Metrics.gutter + (root.height - 2 * Metrics.gutter - self.height) * Cover.down;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        spacing: Metrics.root-font * 0.2;
+        opacity: Cover.standing ? 1 : 0;
+        animate opacity { duration: Cover.still ? 0ms : 600ms; easing: ease-in-out; }
+        Text {
+            text: Cover.time;
+            color: Theme.text.with-alpha(0.5);
+            font-size: Metrics.title-hero * 1.5;
+            font-weight: 820;
+            letter-spacing: -0.038 * self.font-size;
+        }
+        Text {
+            text: Cover.date;
+            color: Theme.muted.with-alpha(0.5);
+            font-size: Metrics.text-meta;
+        }
+    }
+}

@@ -29,7 +29,7 @@ use mediabox_core::{
 use serde_json::Value;
 use wasm_bindgen::JsCast;
 
-const TABS: [(&str, &str); 10] = [
+const TABS: [(&str, &str); 11] = [
     ("account", "Hesap"),
     ("playback", "Oynatma"),
     ("network", "Ağ"),
@@ -38,6 +38,7 @@ const TABS: [(&str, &str); 10] = [
     ("display", "Ekran"),
     ("audio", "Ses"),
     ("cooling", "Soğutma"),
+    ("power", "Güç"),
     ("system", "Sistem"),
     ("diagnostics", "Tanılama"),
 ];
@@ -368,6 +369,7 @@ pub fn Settings() -> impl IntoView {
                             "cec" => view! { <Cec system=system /> }.into_any(),
                             "display" => view! { <Display /> }.into_any(),
                             "audio" => view! { <Audio caps=caps /> }.into_any(),
+                            "power" => view! { <Power system=system /> }.into_any(),
                             "cooling" => view! { <Cooling fan=fan /> }.into_any(),
                             "account" => view! { <Account /> }.into_any(),
                             "system" => view! { <SystemPanel system=system /> }.into_any(),
@@ -587,6 +589,150 @@ fn Bluetooth(system: SystemStatus) -> impl IntoView {
                 .into_any()
         }}
     }
+}
+
+/// When the panel rests, as the television's own "Güç" shows it: the same
+/// kept settings, changed the same way.
+#[component]
+fn Power(system: SystemStatus) -> impl IntoView {
+    use mediabox_core::power::minutes_label;
+    use mediabox_core::{DISPLAY_SLEEP_MINUTES, PowerChange, PowerSettings, SCREENSAVER_MINUTES, ScreensaverStyle};
+    let toaster = expect_context::<Toaster>();
+    let Some(power) = system.power.clone() else {
+        return view! { <Failure title="Güç durumu alınamadı" detail="".to_string() /> }.into_any();
+    };
+    let status = RwSignal::new(power);
+    let kept = Memo::new(move |_| status.get().settings);
+    let sleeps = Memo::new(move |_| {
+        let sleep = status.get().display_sleep;
+        sleep.supported || sleep.possible
+    });
+    // Only the answer to the last question asked is drawn.
+    let asked = StoredValue::new(0u32);
+    let ask = move |request: serde_json::Value, changes: bool| {
+        asked.update_value(|asked| *asked += 1);
+        let ticket = asked.get_value();
+        spawn_local(async move {
+            match api::typed::<mediabox_core::PowerStatus>(request).await {
+                Ok(answer) if asked.try_get_value() == Some(ticket) => status.set(answer),
+                Ok(_) => {}
+                Err(error) if changes => {
+                    toaster.warn(format!("Güç ayarı kaydedilemedi — {}", error.message));
+                    // One before it may have been kept, and its answer passed
+                    // over for this one's.
+                    if let Ok(now) = api::typed::<mediabox_core::PowerStatus>(api::power_status()).await
+                        && asked.try_get_value() == Some(ticket)
+                    {
+                        status.set(now);
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+    };
+    // The status this page was opened with is older than what was changed
+    // since, here or on the television.
+    ask(api::power_status(), false);
+    let change = move |change: PowerChange| ask(api::power_settings_change(change), true);
+    let choice = move |label: String, chosen: fn(&PowerSettings, u32) -> bool, value: u32, what: PowerChange, sleep: bool| {
+        view! {
+            <Action
+                label=Signal::derive(move || {
+                    if chosen(&kept.get(), value) { format!("● {label}") } else { label.clone() }
+                })
+                disabled=Signal::derive(move || sleep && !sleeps.get())
+                on_press=Callback::new(move |()| change(what))
+            />
+        }
+    };
+    let switch = move |label: &'static str, read: fn(&PowerSettings) -> bool, make: fn(bool) -> PowerChange| {
+        let on = Signal::derive(move || read(&kept.get()));
+        view! {
+            <div class="row switch">
+                <span class="row-label">{label}</span>
+                <span class=move || format!("row-value {}", if on.get() { "ok" } else { "" })>
+                    {move || if on.get() { "Açık" } else { "Kapalı" }}
+                </span>
+                <Action
+                    label=Signal::derive(move || if on.get() { "Kapat".to_string() } else { "Aç".to_string() })
+                    on_press=Callback::new(move |()| change(make(!on.get_untracked())))
+                />
+            </div>
+        }
+    };
+    view! {
+        <h2>"Güç"</h2>
+        <div class="rows">
+            {switch("Otomatik ekran koruması", |s| s.screensaver, PowerChange::Screensaver)}
+            {switch("Oynatma sırasında ekranı açık tut", |s| s.keep_on_while_playing, PowerChange::KeepOnWhilePlaying)}
+        </div>
+        <h3>"Ekran koruyucu süresi"</h3>
+        <div class="actions-row">
+            {SCREENSAVER_MINUTES
+                .into_iter()
+                .map(|wait| {
+                    choice(
+                        minutes_label(wait),
+                        |s, wait| s.screensaver && s.screensaver_minutes == wait,
+                        wait,
+                        PowerChange::ScreensaverMinutes(wait),
+                        false,
+                    )
+                })
+                .collect_view()}
+            {choice("Kapalı".into(), |s, _| !s.screensaver, 0, PowerChange::Screensaver(false), false)}
+        </div>
+        <h3>"Ekran koruyucu"</h3>
+        <div class="actions-row">
+            {ScreensaverStyle::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(at, style)| {
+                    choice(
+                        style.label().into(),
+                        |s, at| ScreensaverStyle::ALL.get(at as usize) == Some(&s.screensaver_style),
+                        at as u32,
+                        PowerChange::ScreensaverStyle(style),
+                        false,
+                    )
+                })
+                .collect_view()}
+        </div>
+        <h3>"Ekranı uykuya al"</h3>
+        <div class="actions-row">
+            {DISPLAY_SLEEP_MINUTES
+                .into_iter()
+                .map(|wait| {
+                    choice(
+                        minutes_label(wait),
+                        |s, wait| s.display_sleep_minutes == wait,
+                        wait,
+                        PowerChange::DisplaySleepMinutes(wait),
+                        true,
+                    )
+                })
+                .collect_view()}
+        </div>
+        <h3>"Durum"</h3>
+        <div class="rows">
+{move || {
+                let status = status.get();
+                view! {
+                    <Row label="Şu an" value=status.state.label() />
+                    <Row
+                        label="Ekran uykusu"
+                        value=match (&status.display_sleep.reason, sleeps.get()) {
+                            (Some(reason), false) => format!("Desteklenmiyor · {reason}"),
+                            (Some(reason), true) => reason.clone(),
+                            (None, _) => "Hazır".to_string(),
+                        }
+                    />
+                    {status.error.map(|error| view! { <Row label="Son deneme" value=error tone="bad" /> })}
+                }
+            }}
+        </div>
+    }
+        .into_any()
 }
 
 #[component]

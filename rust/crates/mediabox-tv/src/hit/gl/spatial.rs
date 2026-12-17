@@ -654,7 +654,7 @@ fn an_emblem_is_not_cut_by_its_place() {
 /// The settings' scenes, by their own ids.
 const EMBLEMS: &[&str] = &[
     "media", "picture", "links", "remote", "live", "device", "system", "diagnostics", "playback", "account", "cec", "output", "cooling",
-    "audio", "ethernet", "wifi", "storage", "services",
+    "audio", "ethernet", "wifi", "storage", "services", "power",
 ];
 
 /// Pictures of every emblem, at rest and on the way, the GPU's and Slint's.

@@ -20,6 +20,8 @@ import { QuietDeviceToast } from "quiet/peripherals.slint";
 import { QuietMotion, QuietReach, QuietRig, QuietCam, QuietDeck, QuietDeckRig } from "quiet/motion.slint";
 import { QuietMotionLab } from "quiet/lab.slint";
 import { QuietIntro, QuietIntroScreen } from "quiet/intro.slint";
+import { Cover, ClassicCover } from "cover.slint";
+import { QuietCover } from "quiet/cover.slint";
 import { Spatial, SpatialCam, SpatialPlace } from "quiet/spatial.slint";
 import { CoolingView, CoolChip, CoolRow, CoolInfo, CoolPoint, CoolTick, CoolSeg } from "cooling.slint";
 import { OutputView, OutRow, OutCell, OutAction, OutInfo, OutSimple, OutScreen } from "output.slint";
@@ -32,7 +34,7 @@ import { Diagnostics } from "diagnostics.slint";
 import { LiveTv, LiveCard, LiveMenuRow, LiveKeypadRow, LiveGuideCell, LiveGuideRow, LiveTime, LivePanelRow, LiveMonitorRow } from "live.slint";
 import { AccountChip } from "chrome.slint";
 import { PointerHub, PointerPan, PointerArrow } from "pointer.slint";
-export { ContentDrag, AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace, Metrics }
+export { ContentDrag, AccountChip, CaptionStyle, PointerHub, PointerPan, QuietIntro, Cover, QuietMotion, QuietReach, QuietCam, Spatial, SpatialCam, SpatialPlace, Metrics }
 import {
     RailModel, PosterItem, AppTile, VitalsModel, TechRow, SettingRow, DiagGroup, SocView,
     SheetRow, KeyCap, KeyRow, NpControl, TopBar, Sheet, PeripheralItem,
@@ -1225,6 +1227,11 @@ export component MediaBoxWindow inherits Window {
             opacity: QuietBoot.leaving ? 0 : QuietBoot.layered ? 0.9999 : 1;
             animate opacity { duration: 320ms; easing: ease-in-out; }
         }
+
+        // Nobody is using the box (cover.slint): over everything but the arrow,
+        // which is put away with it.
+        if Cover.shown && layout == "quiet": QuietCover { }
+        if Cover.shown && layout != "quiet": ClassicCover { }
 
         // The pointer's arrow, over everything.
         if pointer-shown: PointerArrow {

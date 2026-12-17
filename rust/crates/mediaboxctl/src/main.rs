@@ -34,6 +34,11 @@ enum Command {
         #[command(subcommand)]
         command: CecCommand,
     },
+    /// When the panel rests: the screensaver, the display's sleep and why not
+    Power {
+        #[command(subcommand)]
+        command: PowerCommand,
+    },
     Media {
         #[command(subcommand)]
         command: MediaCommand,
@@ -446,6 +451,42 @@ async fn cec_request(path: &PathBuf, command: &CecCommand) -> Result<Option<Requ
 }
 
 #[derive(Debug, Subcommand)]
+enum PowerCommand {
+    Status,
+    /// Change one power setting; the others stay as kept.
+    ///
+    /// screensaver: off | 5 | 10 | 15 | 30 | 60 (minutes), or on.
+    /// style: clock | black. sleep: off | 15 | 30 | 60 | 120.
+    /// keep-on-while-playing: on | off.
+    Set { setting: String, value: String },
+}
+
+fn power_change(setting: &str, value: &str) -> Result<mediabox_core::PowerChange, String> {
+    use mediabox_core::{DISPLAY_SLEEP_MINUTES, PowerChange, SCREENSAVER_MINUTES, ScreensaverStyle};
+    let minutes = |offered: &[u32]| {
+        value
+            .parse()
+            .ok()
+            .filter(|minutes| offered.contains(minutes))
+            .ok_or_else(|| format!("{setting}: {offered:?} dakikadan biri ya da off: '{value}'"))
+    };
+    Ok(match (setting, value) {
+        ("screensaver", "on") => PowerChange::Screensaver(true),
+        ("screensaver", "off") => PowerChange::Screensaver(false),
+        ("screensaver", _) => PowerChange::ScreensaverMinutes(minutes(&SCREENSAVER_MINUTES)?),
+        ("style", "clock") => PowerChange::ScreensaverStyle(ScreensaverStyle::Clock),
+        ("style", "black") => PowerChange::ScreensaverStyle(ScreensaverStyle::Black),
+        ("sleep", "off") => PowerChange::DisplaySleepMinutes(0),
+        ("sleep", _) => PowerChange::DisplaySleepMinutes(minutes(&DISPLAY_SLEEP_MINUTES)?),
+        ("keep-on-while-playing", "on") => PowerChange::KeepOnWhilePlaying(true),
+        ("keep-on-while-playing", "off") => PowerChange::KeepOnWhilePlaying(false),
+        ("style", _) => return Err(format!("style: clock ya da black: '{value}'")),
+        ("keep-on-while-playing", _) => return Err(format!("{setting}: on ya da off: '{value}'")),
+        _ => return Err(format!("bilinmeyen güç ayarı '{setting}'")),
+    })
+}
+
+#[derive(Debug, Subcommand)]
 enum InputCommand {
     Monitor,
 }
@@ -617,6 +658,17 @@ async fn main() {
             }
         }
     }
+    if let Command::Power { command } = &args.command {
+        if let PowerCommand::Set { setting, value } = command {
+            match power_change(setting, value) {
+                Ok(change) => request = Request::PowerSettingsChange { change },
+                Err(message) => {
+                    eprintln!("Hata: {message}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     if let Command::Display { command } = &args.command {
         match display_request(&args.socket, command).await {
             Ok(Some(resolved)) => request = resolved,
@@ -699,6 +751,8 @@ fn to_request(command: &Command) -> Request {
             // Resolved against the kept settings (`cec_request`).
             CecCommand::Set { .. } => Request::CecStatus,
         },
+        // A change is made of it once its words are read (`power_change`).
+        Command::Power { .. } => Request::PowerStatus,
         Command::Surface { command } => match command {
             SurfaceCommand::Status => Request::SurfaceStatus,
             SurfaceCommand::Switch { target } => Request::SurfaceSwitch {

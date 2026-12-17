@@ -202,6 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         media,
         playback,
         live: Arc::new(mediaboxd_rs::live::LiveManager::new(mediaboxd_rs::live::LivePaths::system())),
+        power: Arc::new(mediaboxd_rs::power::Power::system()),
         live_change: Arc::new(tokio::sync::Mutex::new(())),
         kodi_events: args.kodi_events,
         // Constructed here rather than lazily, because constructing it is what
@@ -316,8 +317,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A display setting on trial belongs to the owner it was sent to.
     transitions.on_begin({
         let output = state.output.clone();
-        move || output.owner_changing()
+        let power = state.power.clone();
+        move || {
+            output.owner_changing();
+            power.handover();
+        }
     });
+    // When the panel rests: one policy, told of films by the supervisor and
+    // asleep until its next deadline.
+    if state.cec.policy.session().rested {
+        state.power.found_asleep();
+    }
+    tokio::spawn({
+        let power = state.power.clone();
+        let mut playing = state.playback.playing();
+        async move {
+            loop {
+                let now = *playing.borrow_and_update();
+                power.film(now);
+                if playing.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    tokio::spawn(mediaboxd_rs::power::run(
+        state.power.clone(),
+        Arc::new(mediaboxd_rs::power_port::DaemonPort::new(state.clone())),
+    ));
     // The observer's snapshot, followed: level-triggered, once a second, so
     // a new generation -- a sink changed, a mode list read -- is acted on
     // whether or not anybody asks for the status.
@@ -391,6 +418,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 Ok(Some((_, Some(_)))) if !settings.remote_control => {}
                                 Ok(Some((parsed, Some((action, pressed))))) => {
+                                    // The press that wakes the panel does only that.
+                                    if state.cec_pressed(adapter, parsed.event.initiator, action, pressed) {
+                                        continue;
+                                    }
                                     let mode = input.mode();
                                     let decision = input.publish(
                                         action,

@@ -278,14 +278,37 @@ async fn serve_events(
     let mut output = state.output.subscribe();
     // And sound the interface did not ask for: a headset's own volume.
     let mut audio = state.audio.subscribe();
+    // The television alone is covered, and draws at once what it should be
+    // showing now.
+    let (mut power, covered) = state.power.subscribe(television);
     stream
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
               X-Accel-Buffering: no\r\nConnection: close\r\n\r\n: ready\n\n",
         )
         .await?;
+    // Whichever it is: an interface that was covered when its last connection
+    // went would stay so.
+    if television {
+        let now = covered.unwrap_or(mediabox_core::PowerEvent::Uncover);
+        let frame = format!("data: {}\n\n", serde_json::to_string(&now).expect("event JSON"));
+        stream.write_all(frame.as_bytes()).await?;
+    }
     loop {
         let payload = tokio::select! {
+            next = power.recv() => match next {
+                Ok(event) if television => format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&event).expect("event JSON")
+                ),
+                // What was missed may have been the cover going: said again.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) if television => format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&state.power.cover_now()).expect("event JSON")
+                ),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            },
             next = tokio::time::timeout(Duration::from_secs(20), events.recv()) => match next {
                 // A comment frame keeps a browser from deciding the stream died.
                 Err(_) => ": keepalive\n\n".to_string(),

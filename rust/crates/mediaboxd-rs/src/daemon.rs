@@ -150,6 +150,8 @@ pub struct AppState {
     pub playback: Arc<crate::playback::Supervisor>,
     /// Live television: the DVB receiver's process, started and stopped here.
     pub live: Arc<crate::live::LiveManager>,
+    /// When the panel rests.
+    pub power: Arc<crate::power::Power>,
     /// Player, FIFO and the single USB receiver form one channel-change
     /// transaction. Rapid key presses must not run those transactions at once.
     pub live_change: Arc<tokio::sync::Mutex<()>>,
@@ -159,6 +161,9 @@ pub struct AppState {
 
 impl AppState {
     pub async fn handle(&self, request: Request) -> Response {
+        if is_use(&request) {
+            self.power.used();
+        }
         match request {
             Request::Status => Response::success(self.status().await),
             Request::System => Response::success(system_snapshot()),
@@ -202,6 +207,15 @@ impl AppState {
             }
             Request::CecWakeTv => cec_action(&self.cec, |adapter| adapter.wake_tv()).await,
             Request::CecStandbyTv => cec_action(&self.cec, |adapter| adapter.standby_tv()).await,
+            Request::PowerStatus => Response::success(self.power.status(self.can_sleep())),
+            Request::PowerSettingsChange { change } => match self.power.set(change) {
+                Ok(()) => Response::success(self.power.status(self.can_sleep())),
+                Err((code, why)) => Response::failure(code, why),
+            },
+            Request::PowerActivity { ago_ms } => {
+                self.power.interface_used(std::time::Duration::from_millis(ago_ms));
+                Response::success(json!({"accepted": true}))
+            }
             Request::LedsStatus => Response::success(self.leds.status()),
             Request::LedsSet { mode } => match self.leds.set(mode) {
                 Ok(status) => Response::success(status),
@@ -549,6 +563,9 @@ impl AppState {
             Request::MediaSessionStop { id } => media_result(self.media.session_stop(&id).await),
             Request::InputInject { action, pressed, source } => {
                 let source = source.unwrap_or(InputSource::Api);
+                if self.power.pressed(action, pressed, source == InputSource::Cec) {
+                    return Response::success(json!({"accepted": true, "action": action, "route": "wake"}));
+                }
                 let decision = self.input.publish(action, source, pressed, None);
                 if let Err(error) = apply_kodi_route(&self.kodi, decision).await {
                     return Response::failure("INPUT_ROUTE_ERROR", error);
@@ -811,8 +828,28 @@ impl AppState {
         let (physical, Some(logical)) = adapter.addresses() else { return };
         let settings = self.cec.policy.settings();
         let reactions = self.cec.policy.session_update(|session| {
-            mediabox_cec::policy::receive(&settings, session, logical, physical, event)
+            let reactions = mediabox_cec::policy::receive(&settings, session, logical, physical, event);
+            if session.active_source == mediabox_core::ActiveSource::Other {
+                session.rested = false;
+            }
+            (reactions, session.active_source)
         });
+        let (reactions, source) = reactions;
+        match source {
+            // On another input it is awake, and this box has no business with
+            // it: nothing is sent.
+            mediabox_core::ActiveSource::Other => self.power.television_elsewhere(),
+            // Somebody chose this box on the television.
+            mediabox_core::ActiveSource::Us
+                if reactions.contains(&mediabox_cec::policy::Reaction::AnnounceActiveSource)
+                    && event.opcode != Some(mediabox_cec::policy::REQUEST_ACTIVE_SOURCE) =>
+            {
+                self.cec.policy.session_update(|session| session.rested = false);
+                self.power.television_elsewhere();
+                self.power.used();
+            }
+            _ => {}
+        }
         for reaction in reactions {
             let state = Arc::clone(self);
             let adapter = Arc::clone(adapter);
@@ -829,6 +866,29 @@ impl AppState {
                 }
             });
         }
+    }
+
+    /// A key of the television's own remote arrived, decoded, from `adapter`.
+    /// A television hands its remote to the device it is showing (CEC 1.4,
+    /// CEC 13.13), so it is showing this box: often the only word there is of
+    /// it, since a television on this input since before the box started says
+    /// nothing. Another device's key says nothing of it. Answers whether the
+    /// press is spent on waking the panel.
+    pub fn cec_pressed(
+        &self,
+        adapter: &Arc<Adapter>,
+        initiator: u8,
+        action: mediabox_core::InputAction,
+        pressed: bool,
+    ) -> bool {
+        if pressed
+            && initiator == mediabox_cec::policy::TV
+            && self.cec.adapter_quiet().is_ok_and(|selected| Arc::ptr_eq(&selected, adapter)) {
+            self.cec.policy.session_update(|session| {
+                session.active_source = mediabox_core::ActiveSource::Us
+            });
+        }
+        self.power.pressed(action, pressed, true)
     }
 
     /// "Aktif HDMI kaynağı kaybedildiğinde: Beklemeye geç".
@@ -1784,6 +1844,26 @@ fn sessions_to_end<'a>(listing: &'a Value, owners: &[&str], keep: Option<&str>) 
 }
 
 /// The owner the core records for sessions of `player`'s films.
+/// A command only a person gives, whichever remote it came from. Films and
+/// the waits they hold are not here: a film that begins says so itself, and
+/// the next episode is nobody's press.
+fn is_use(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::KodiPlayPause
+            | Request::KodiStop
+            | Request::KodiSeek { .. }
+            | Request::KodiOpen { .. }
+            | Request::ApplicationLaunch { .. }
+            | Request::BrowserOpen { .. }
+            | Request::SurfaceSwitch { .. }
+            | Request::AudioVolume { .. }
+            | Request::CecActiveSource
+            | Request::CecWakeTv
+            | Request::LivePlayHere { .. }
+    )
+}
+
 fn owner_of(player: crate::playback::PlayerKind) -> &'static str {
     match player {
         crate::playback::PlayerKind::Here => "player",
@@ -2025,6 +2105,7 @@ impl AppState {
             ethernet: self.ethernet.status(),
             audio: self.audio_status().await,
             live_receiver: self.live.receiver_settings(),
+            power: self.power.status(self.can_sleep()),
         }
     }
 
@@ -2872,6 +2953,7 @@ mod tests {
                 guide_store: dir.path().join("live-guide.json"),
                 settings: dir.path().join("live-receiver.json"),
             })),
+            power: Arc::new(crate::power::Power::load(dir.path().join("power.json"))),
             live_change: Arc::new(tokio::sync::Mutex::new(())),
             kodi_events: "127.0.0.1:9".parse().unwrap(),
             applications: ApplicationManager::load(
@@ -3522,7 +3604,7 @@ fn remember(owner: crate::owner::DisplayOwner) {
 }
 
 /// Whether a unit this product does not own is running.
-async fn unit_active(unit: &str) -> bool {
+pub(crate) async fn unit_active(unit: &str) -> bool {
     crate::lifecycle::systemctl(&["is-active", "--quiet", unit])
         .await
         .map(|output| output.status.success())

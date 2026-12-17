@@ -1,6 +1,6 @@
 //! What the box can be told, from the sofa.
 //!
-//! Eight categories down the left, the chosen one's contents on the right, and
+//! Categories down the left, the chosen one's contents on the right, and
 //! the same rule as the rest of the interface: the remote is on exactly one
 //! place at a time, crossing between the column and the right-hand side is
 //! Left and Right, and Back always goes one level up, never a guess.
@@ -18,7 +18,8 @@
 //! this screen restarts or shuts down the appliance on one press.
 
 use mediabox_core::{
-    CecChange, CecPowerTarget, CecSettings, CecSourceLost, FanStatus, LedMode, LiveReceiverStartupPolicy, LiveSignalTolerance,
+    CecChange, CecPowerTarget, CecSettings, CecSourceLost, DISPLAY_SLEEP_MINUTES, FanStatus, LedMode,
+    LiveReceiverStartupPolicy, LiveSignalTolerance, PowerChange, PowerSettings, SCREENSAVER_MINUTES, ScreensaverStyle,
 };
 use serde_json::Value;
 
@@ -74,6 +75,12 @@ pub enum Action {
     ChooseCecTarget,
     /// Opens the two answers to the television going to another input.
     ChooseCecSourceLost,
+    /// One of the power settings, changed: the application sends the kept
+    /// settings with this change.
+    Power(PowerChange),
+    ChooseScreensaverWait,
+    ChooseScreensaverStyle,
+    ChooseDisplaySleep,
     /// Opens the live receiver's two startup methods.
     ChooseLiveStartup,
     /// Keep this startup method for the next receiver: what choosing one in
@@ -142,6 +149,9 @@ impl Action {
                 | Action::ChooseLayout
                 | Action::ChooseCecTarget
                 | Action::ChooseCecSourceLost
+                | Action::ChooseScreensaverWait
+                | Action::ChooseScreensaverStyle
+                | Action::ChooseDisplaySleep
                 | Action::ChooseLiveStartup
                 | Action::ChooseLiveTolerance
                 | Action::ChooseIntroPolicy
@@ -429,6 +439,9 @@ enum ChoiceKind {
     Leds,
     CecTarget,
     CecSourceLost,
+    ScreensaverWait,
+    ScreensaverStyle,
+    DisplaySleep,
     LiveStartup,
     LiveTolerance,
     Layout,
@@ -449,6 +462,10 @@ pub struct ChoiceView {
     /// (title, line under it, chosen now)
     pub items: Vec<(String, String, bool)>,
 }
+
+const SCREENSAVER_WAIT: &str = "Ekran koruyucu süresi";
+const SCREENSAVER_STYLE: &str = "Ekran koruyucu";
+const DISPLAY_SLEEP: &str = "Ekranı uykuya al";
 
 const LIVE_STARTUP: &str = "Alıcı başlangıç yöntemi";
 
@@ -507,6 +524,8 @@ pub struct Settings {
     choice_kind: ChoiceKind,
     /// The HDMI-CEC panel as the daemon last reported it.
     cec: Option<CecSettings>,
+    /// The power settings, as the daemon last kept them.
+    power: Option<PowerSettings>,
     /// The live receiver's startup method, as the daemon last kept it.
     live_startup: Option<LiveReceiverStartupPolicy>,
     /// The signal-loss tolerance, as the daemon last kept it.
@@ -543,6 +562,7 @@ impl Settings {
             choice: None,
             choice_kind: ChoiceKind::Leds,
             cec: None,
+            power: None,
             live_startup: None,
             live_tolerance: None,
             layout: Layout::Classic,
@@ -741,6 +761,35 @@ impl Settings {
         true
     }
 
+    fn open_power(&mut self, kind: ChoiceKind, at: impl FnOnce(&PowerSettings) -> Option<usize>) -> bool {
+        let Some(settings) = self.power else { return false };
+        self.choice = Some(at(&settings).unwrap_or(0));
+        self.choice_kind = kind;
+        true
+    }
+
+    /// Opens the screensaver's waits, "Kapalı" last, on the one in force.
+    pub fn open_screensaver_wait(&mut self) -> bool {
+        self.open_power(ChoiceKind::ScreensaverWait, |settings| {
+            if !settings.screensaver {
+                return Some(SCREENSAVER_MINUTES.len());
+            }
+            SCREENSAVER_MINUTES.iter().position(|wait| *wait == settings.screensaver_minutes)
+        })
+    }
+
+    pub fn open_screensaver_style(&mut self) -> bool {
+        self.open_power(ChoiceKind::ScreensaverStyle, |settings| {
+            ScreensaverStyle::ALL.iter().position(|style| *style == settings.screensaver_style)
+        })
+    }
+
+    pub fn open_display_sleep(&mut self) -> bool {
+        self.open_power(ChoiceKind::DisplaySleep, |settings| {
+            DISPLAY_SLEEP_MINUTES.iter().position(|wait| *wait == settings.display_sleep_minutes)
+        })
+    }
+
     /// Opens the startup methods on the one the daemon keeps. Nothing
     /// changes until one is chosen and the daemon has kept it.
     pub fn open_live_startup(&mut self) -> bool {
@@ -819,6 +868,9 @@ impl Settings {
             ChoiceKind::IntroSkip => IntroSkip::ALL.len(),
             ChoiceKind::Motion(param) => param.steps().len(),
             ChoiceKind::Curve => Curve::ALL.len(),
+            ChoiceKind::ScreensaverWait => SCREENSAVER_MINUTES.len() + 1,
+            ChoiceKind::ScreensaverStyle => ScreensaverStyle::ALL.len(),
+            ChoiceKind::DisplaySleep => DISPLAY_SLEEP_MINUTES.len(),
             ChoiceKind::LiveTolerance => LiveSignalTolerance::ALL.len(),
             ChoiceKind::LiveStartup => LiveReceiverStartupPolicy::ALL.len(),
             ChoiceKind::Leds => LedMode::ALL.len(),
@@ -851,6 +903,19 @@ impl Settings {
             ChoiceKind::Curve => {
                 let curve = Curve::ALL.get(at).copied()?;
                 (self.appearance.motion.curve != curve).then_some(Action::SetCurve(curve))
+            }
+            ChoiceKind::ScreensaverWait | ChoiceKind::ScreensaverStyle | ChoiceKind::DisplaySleep => {
+                let change = match self.choice_kind {
+                    ChoiceKind::ScreensaverWait => SCREENSAVER_MINUTES
+                        .get(at)
+                        .map_or(PowerChange::Screensaver(false), |wait| PowerChange::ScreensaverMinutes(*wait)),
+                    ChoiceKind::ScreensaverStyle => {
+                        PowerChange::ScreensaverStyle(ScreensaverStyle::ALL.get(at).copied()?)
+                    }
+                    _ => PowerChange::DisplaySleepMinutes(DISPLAY_SLEEP_MINUTES.get(at).copied()?),
+                };
+                let kept = self.power?;
+                (kept.with(change) != kept).then_some(Action::Power(change))
             }
             ChoiceKind::LiveStartup => {
                 let policy = LiveReceiverStartupPolicy::ALL.get(at).copied()?;
@@ -931,6 +996,38 @@ impl Settings {
                         .map(|c| (c.label().to_string(), String::new(), motion.curve == *c))
                         .collect(),
                 });
+            }
+            ChoiceKind::ScreensaverWait | ChoiceKind::ScreensaverStyle | ChoiceKind::DisplaySleep => {
+                use mediabox_core::power::minutes_label;
+                let kept = self.power?;
+                let item = |title: String, chosen: bool| (title, String::new(), chosen);
+                let (title, items) = match self.choice_kind {
+                    ChoiceKind::ScreensaverWait => (
+                        SCREENSAVER_WAIT,
+                        SCREENSAVER_MINUTES
+                            .iter()
+                            .map(|wait| {
+                                item(minutes_label(*wait), kept.screensaver && kept.screensaver_minutes == *wait)
+                            })
+                            .chain(std::iter::once(item("Kapalı".into(), !kept.screensaver)))
+                            .collect(),
+                    ),
+                    ChoiceKind::ScreensaverStyle => (
+                        SCREENSAVER_STYLE,
+                        ScreensaverStyle::ALL
+                            .iter()
+                            .map(|style| item(style.label().into(), kept.screensaver_style == *style))
+                            .collect(),
+                    ),
+                    _ => (
+                        DISPLAY_SLEEP,
+                        DISPLAY_SLEEP_MINUTES
+                            .iter()
+                            .map(|wait| item(minutes_label(*wait), kept.display_sleep_minutes == *wait))
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                return Some(ChoiceView { title: title.into(), note: String::new(), focus, items });
             }
             _ => {}
         }
@@ -1243,12 +1340,18 @@ impl Settings {
         self.audio.load(audio_status(status));
         self.leds = led_mode(status);
         self.cec = cec_status(status).map(|cec| cec.settings);
+        self.power = power_status(status).map(|power| power.settings);
         self.live_startup = live_startup(status);
         self.live_tolerance = live_receiver(status).map(|settings| settings.signal_tolerance);
         // Lights that stopped answering have nothing left to choose, and a
         // CEC turned off has no target to choose.
         match self.choice_kind {
             ChoiceKind::Leds if self.leds.is_none() => self.choice = None,
+            ChoiceKind::ScreensaverWait | ChoiceKind::ScreensaverStyle | ChoiceKind::DisplaySleep
+                if self.power.is_none() =>
+            {
+                self.choice = None
+            }
             ChoiceKind::LiveStartup if self.live_startup.is_none() => self.choice = None,
             ChoiceKind::LiveTolerance if self.live_tolerance.is_none() => self.choice = None,
             ChoiceKind::CecTarget | ChoiceKind::CecSourceLost
@@ -1316,6 +1419,58 @@ fn cec_status(status: Option<&Value>) -> Option<mediabox_core::CecStatus> {
 /// The kept HDMI-CEC panel, for the application to change one row of.
 pub fn cec_settings(status: Option<&Value>) -> Option<CecSettings> {
     cec_status(status).map(|cec| cec.settings)
+}
+
+fn power_status(status: Option<&Value>) -> Option<mediabox_core::PowerStatus> {
+    serde_json::from_value(status?.get("power")?.clone()).ok()
+}
+
+/// The kept power settings, for the application to change one of.
+pub fn power_settings(status: Option<&Value>) -> Option<PowerSettings> {
+    power_status(status).map(|power| power.settings)
+}
+
+/// The "Güç" category: when the panel rests. What would keep the display from
+/// sleeping is said beside its wait, and only then: a display this box cannot
+/// put to sleep is greyed with why, one it cannot now has the reason after its
+/// minutes. What the last attempt came to follows, if it failed.
+fn power(status: Option<&Value>) -> Vec<Row> {
+    use mediabox_core::power::minutes_label;
+    let Some(power) = power_status(status) else {
+        return vec![Row::reading("Otomatik ekran koruması", "Okunuyor…")];
+    };
+    let kept = power.settings;
+    let switch = |label: &str, on: bool, change: fn(bool) -> PowerChange| Row {
+        toggle: Some(on),
+        ..Row::act(label, Action::Power(change(!on)))
+    };
+    let choice = |label: &str, value: String, action: Action| Row { value, ..Row::act(label, action) };
+    // Off, and not merely "not now": a television on another input can be
+    // put to sleep once it is back on this one.
+    let sleeps = power.display_sleep.supported || power.display_sleep.possible;
+    let wait = minutes_label(kept.display_sleep_minutes);
+    let sleep_value = match (sleeps, power.display_sleep.reason) {
+        (true, None) => wait,
+        (true, Some(reason)) if kept.display_sleep_minutes > 0 => format!("{wait} · {reason}"),
+        (true, Some(_)) => wait,
+        (false, reason) => reason.unwrap_or_else(|| "Desteklenmiyor".into()),
+    };
+    let mut rows = vec![
+        switch("Otomatik ekran koruması", kept.screensaver, PowerChange::Screensaver),
+        choice(
+            SCREENSAVER_WAIT,
+            minutes_label(if kept.screensaver { kept.screensaver_minutes } else { 0 }),
+            Action::ChooseScreensaverWait,
+        ),
+        choice(SCREENSAVER_STYLE, kept.screensaver_style.label().into(), Action::ChooseScreensaverStyle)
+            .disabled_if(!kept.screensaver),
+        choice(DISPLAY_SLEEP, sleep_value, Action::ChooseDisplaySleep).disabled_if(!sleeps),
+        switch("Oynatma sırasında ekranı açık tut", kept.keep_on_while_playing, PowerChange::KeepOnWhilePlaying),
+    ];
+    if let Some(error) = power.error {
+        rows.push(Row::toned("Son deneme", error, "bad"));
+    }
+    rows
 }
 
 fn fan_status(status: Option<&Value>) -> Option<FanStatus> {
@@ -2056,6 +2211,13 @@ fn compose(
             rows: appearance_rows(appearance),
         },
         Group {
+            id: "power",
+            title: "Güç".into(),
+            blurb: "Ekran koruyucu ve ekran uykusu",
+            icon: "power",
+            rows: power(status),
+        },
+        Group {
             id: "system",
             title: "Sistem".into(),
             blurb: "Sürüm, yeniden başlatma ve kapatma",
@@ -2361,6 +2523,7 @@ mod tests {
                 "Canlı TV",
                 "Cihaz",
                 "Arayüz ve Hareket",
+                "Güç",
                 "Sistem",
                 "Tanılama"
             ]
@@ -3210,5 +3373,109 @@ mod tests {
         // The panel itself stays usable: it is a setting, not a command.
         assert!(rows.iter().filter(|row| row.action.is_some()).all(Row::selectable));
     }
-}
 
+    #[test]
+    fn the_power_category_shows_and_changes_what_the_daemon_kept() {
+        let of = |power: mediabox_core::PowerStatus| serde_json::json!({ "power": power });
+        let ready = mediabox_core::DisplaySleepSupport { supported: true, possible: true, reason: None };
+        let mut status = mediabox_core::PowerStatus { display_sleep: ready.clone(), ..Default::default() };
+        let mut settings = Settings::new();
+        settings.compose(Some(&of(status.clone())), None, None);
+        section(&mut settings, "Güç");
+        settings.pane = Pane::Rows;
+        let shown = |settings: &Settings| -> Vec<(String, String, Option<bool>, bool)> {
+            settings.groups[settings.section]
+                .rows
+                .iter()
+                .take(5)
+                .map(|row| (row.label.clone(), row.value.clone(), row.toggle, row.disabled))
+                .collect()
+        };
+        let row = |label: &str, value: &str, toggle, disabled| (label.to_string(), value.to_string(), toggle, disabled);
+        assert_eq!(
+            shown(&settings),
+            [
+                row("Otomatik ekran koruması", "", Some(true), false),
+                row("Ekran koruyucu süresi", "15 dakika", None, false),
+                row("Ekran koruyucu", "Saat", None, false),
+                row("Ekranı uykuya al", "30 dakika", None, false),
+                row("Oynatma sırasında ekranı açık tut", "", Some(true), false),
+            ]
+        );
+        assert!(settings.open_screensaver_wait());
+        let view = settings.choice_view().unwrap();
+        assert_eq!((view.focus, view.items.len()), (2, 6));
+        assert_eq!(settings.choose(), None, "the one kept changes nothing");
+        assert!(settings.open_screensaver_wait());
+        settings.step(0, 2);
+        assert_eq!(settings.choose(), Some(Action::Power(PowerChange::ScreensaverMinutes(60))));
+        assert!(settings.open_screensaver_wait());
+        settings.step(0, 3);
+        assert_eq!(settings.choose(), Some(Action::Power(PowerChange::Screensaver(false))));
+        // Off: the wait says so and opens on it, and its look is not in force.
+        status.settings = status.settings.with(PowerChange::Screensaver(false));
+        // And a display that cannot sleep says that, and why.
+        status.display_sleep = mediabox_core::DisplaySleepSupport {
+            supported: false,
+            possible: false,
+            reason: Some("HDMI-CEC kullanılamıyor".into()),
+        };
+        settings.compose(Some(&of(status)), None, None);
+        let rows = shown(&settings);
+        assert_eq!(rows[1].1, "Kapalı");
+        assert!(rows[2].3);
+        assert_eq!((rows[3].1.as_str(), rows[3].3), ("HDMI-CEC kullanılamıyor", true));
+        assert_eq!(settings.groups[settings.section].rows.len(), 5, "no rows of state");
+        assert!(settings.open_screensaver_wait());
+        assert_eq!(settings.choice_view().unwrap().focus, 5);
+        // Every way the daemon says it, beside the wait (power.rs, `status`).
+        let support = |supported, possible, reason: Option<&str>| mediabox_core::DisplaySleepSupport {
+            supported,
+            possible,
+            reason: reason.map(Into::into),
+        };
+        let with = |display_sleep, minutes, error: Option<&str>| {
+            let mut status = mediabox_core::PowerStatus { display_sleep, ..Default::default() };
+            status.settings.display_sleep_minutes = minutes;
+            status.error = error.map(Into::into);
+            of(status)
+        };
+        for (display_sleep, minutes, value, disabled) in [
+            (support(true, true, None), 30, "30 dakika", false),
+            (support(true, true, None), 0, "Kapalı", false),
+            (support(false, true, Some("TV başka girişte")), 30, "30 dakika · TV başka girişte", false),
+            (support(false, true, Some("TV başka girişte")), 0, "Kapalı", false),
+            (support(false, false, None), 30, "Desteklenmiyor", true),
+            (support(false, false, Some("HDMI-CEC kapalı")), 0, "HDMI-CEC kapalı", true),
+        ] {
+            settings.compose(Some(&with(display_sleep, minutes, None)), None, None);
+            let rows = shown(&settings);
+            assert_eq!((rows[3].1.as_str(), rows[3].3), (value, disabled), "{minutes}: {value}");
+        }
+        // The chooser opens on the wait kept, whatever is said beside it.
+        settings.compose(Some(&with(support(false, true, Some("TV girişi bilinmiyor")), 60, None)), None, None);
+        assert!(settings.open_display_sleep());
+        let view = settings.choice_view().unwrap();
+        assert_eq!(DISPLAY_SLEEP_MINUTES[view.focus], 60);
+        assert_eq!(settings.choose(), None, "the one kept changes nothing");
+        // A focus on the wait stays on it as what is said changes, and as a
+        // failure comes and goes after it.
+        settings.compose(Some(&with(ready.clone(), 30, None)), None, None);
+        while settings.focused().map(|row| row.label.as_str()) != Some(DISPLAY_SLEEP) {
+            assert!(settings.step(0, 1), "down to the wait");
+        }
+        for (display_sleep, error) in [
+            (support(false, true, Some("TV başka girişte")), None),
+            (ready.clone(), Some("Televizyon bekleme komutuna uymadı")),
+            (ready.clone(), None),
+        ] {
+            settings.compose(Some(&with(display_sleep, 30, error)), None, None);
+            assert_eq!(settings.focused().map(|row| row.label.as_str()), Some(DISPLAY_SLEEP));
+            let last = settings.groups[settings.section].rows.last().unwrap();
+            assert_eq!(last.label == "Son deneme", error.is_some());
+            if error.is_some() {
+                assert_eq!(last.tone, "bad");
+            }
+        }
+    }
+}

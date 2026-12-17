@@ -219,7 +219,7 @@ pub enum SetError {
     Write(String),
 }
 
-fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     let temporary = path.with_extension("json.part");
     std::fs::write(&temporary, bytes)?;

@@ -3790,6 +3790,8 @@ struct SplitPlatform {
     /// process. Without it a held arrow moved one row, and a held volume key
     /// moved the volume one step.
     held: RefCell<Option<HeldKey>>,
+    /// Keys down that were spent on taking the cover away (`crate::cover`).
+    spent: RefCell<std::collections::HashSet<(String, u32)>>,
     /// Each device's own repeat delay and period (`EVIOCGREP`), read once:
     /// the same numbers Kodi reads, so a remote held down behaves alike in
     /// both.
@@ -3804,6 +3806,14 @@ struct SplitPlatform {
     /// name: on removal sysfs is already gone, so this is how a node that
     /// leaves is known to have been a Bluetooth device's.
     bluetooth: RefCell<std::collections::HashMap<String, String>>,
+}
+
+/// What the application makes of an input before anything else does: whether
+/// it was spent on the cover.
+fn input_spent(of: impl FnOnce(&mut crate::App) -> bool) -> bool {
+    let mut spent = false;
+    crate::with_app(|app| spent = of(app));
+    spent
 }
 
 /// A press being repeated.
@@ -3856,6 +3866,7 @@ impl SplitPlatform {
             proxy: Proxy { sender, wake },
             remotes: RefCell::new(std::collections::HashMap::new()),
             held: RefCell::new(None),
+            spent: RefCell::default(),
             rates: RefCell::new(std::collections::HashMap::new()),
             shift: std::cell::Cell::new(false),
             started: std::time::Instant::now(),
@@ -3934,6 +3945,10 @@ impl SplitPlatform {
     }
 
     fn device_removed(&self, device: &input::Device) {
+        // Its releases will not come, and the next device may have its name.
+        self.spent.borrow_mut().retain(|(sysname, _)| sysname != device.sysname());
+        self.shift.set(false);
+        self.held.borrow_mut().take_if(|held| held.sysname == device.sysname());
         if let Some(name) = self.bluetooth.borrow_mut().remove(device.sysname()) {
             self.announce(name, false);
         }
@@ -4010,6 +4025,10 @@ impl SplitPlatform {
                     _ => None,
                 };
                 if let Some(next) = next {
+                    // Over a cover it is only a hand, or a desk that shakes.
+                    if input_spent(|app| app.input_motion(next)) {
+                        continue;
+                    }
                     let (first, pending) = crate::pointer::Motion::coalesce(motion.take(), next);
                     if let Some(first) = first {
                         hand_over(first);
@@ -4018,6 +4037,34 @@ impl SplitPlatform {
                     continue;
                 }
                 flush(&mut motion);
+                // The click or the turn of the wheel that takes the cover away
+                // does nothing under it. Its release reaches nothing either: it
+                // is a click only where its press went down.
+                let used = {
+                    use input::event::pointer::{Axis, ButtonState, PointerScrollEvent};
+                    match pointer {
+                        input::event::PointerEvent::Button(button) => {
+                            matches!(button.button_state(), ButtonState::Pressed)
+                        }
+                        input::event::PointerEvent::ScrollWheel(_) => true,
+                        input::event::PointerEvent::ScrollFinger(fingers) => {
+                            // Nothing on either axis is the end of a scroll.
+                            [Axis::Horizontal, Axis::Vertical]
+                                .into_iter()
+                                .any(|axis| fingers.has_axis(axis) && fingers.scroll_value(axis) != 0.0)
+                        }
+                        input::event::PointerEvent::ScrollContinuous(continuous) => {
+                            // Nothing on either axis is the end of a scroll.
+                            [Axis::Horizontal, Axis::Vertical]
+                                .into_iter()
+                                .any(|axis| continuous.has_axis(axis) && continuous.scroll_value(axis) != 0.0)
+                        }
+                        _ => false,
+                    }
+                };
+                if used && input_spent(|app| app.input_pointer()) {
+                    continue;
+                }
                 match pointer {
                     // The main button: handed to Slint's hit testing at the
                     // arrow (`App::pointer_button`). The middle does nothing.
@@ -4118,6 +4165,16 @@ impl SplitPlatform {
             }
             let pressed = matches!(key.key_state(), KeyState::Pressed);
             let sysname = key.device().sysname().to_string();
+            // The key that takes the cover away does that alone, and its
+            // release belongs to it.
+            if pressed && input_spent(|app| app.input_press()) {
+                self.held.replace(None);
+                self.spent.borrow_mut().insert((sysname, key.key()));
+                continue;
+            }
+            if !pressed && self.spent.borrow_mut().remove(&(sysname.clone(), key.key())) {
+                continue;
+            }
             if !pressed
                 && self
                     .held

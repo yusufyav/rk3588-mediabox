@@ -44,7 +44,7 @@ fn human_size(bytes: f64) -> String {
 /// Worked out from the system clock rather than pulled in with a date library:
 /// this is the only date arithmetic in the interface, and a civil calendar is
 /// the one piece of arithmetic that has not changed since 1582.
-fn clock() -> (String, String) {
+pub fn clock() -> (String, String) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)

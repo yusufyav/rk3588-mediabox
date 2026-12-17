@@ -8,6 +8,7 @@ mod cadence;
 mod cec;
 mod ethernet;
 mod output;
+pub mod power;
 mod timing;
 pub mod timeline;
 pub mod ts_trace;
@@ -27,6 +28,10 @@ pub use cadence::{Cadence, CadenceFit};
 pub use cec::{
     ActiveSource, CEC_SETTINGS_SCHEMA, CecChange, CecPowerTarget, CecSession, CecSettings,
     CecSettingsError, CecSourceLost, TvPower,
+};
+pub use power::{
+    DISPLAY_SLEEP_MINUTES, DisplaySleepSupport, PowerChange, PowerEvent, PowerSettings, PowerState,
+    PowerStatus, SCREENSAVER_MINUTES, ScreensaverStyle,
 };
 pub use timing::{ModeTiming, Refresh, TimingKey, mode_flags};
 pub use ethernet::{
@@ -1601,6 +1606,9 @@ pub struct SystemStatus {
     /// The live receiver's kept settings: what the next receiver starts with.
     #[serde(default)]
     pub live_receiver: LiveReceiverSettings,
+    /// When the panel rests, and where it stands now.
+    #[serde(default)]
+    pub power: PowerStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1631,6 +1639,20 @@ pub enum Request {
     /// contradict each other.
     CecSettingsSet {
         settings: CecSettings,
+    },
+    /// When the panel rests: the settings, where it stands, and whether this
+    /// display can be put to sleep.
+    PowerStatus,
+    /// Change one power setting, keep it and put it into effect now.
+    PowerSettingsChange {
+        change: PowerChange,
+    },
+    /// Somebody is using the box, or was `ago_ms` ago, said by whoever holds
+    /// its input devices.
+    /// Which key, or what was typed, is nobody's to send here.
+    PowerActivity {
+        #[serde(default)]
+        ago_ms: u64,
     },
     LedsStatus,
     /// Set the indicator lights and remember the choice across boots. The

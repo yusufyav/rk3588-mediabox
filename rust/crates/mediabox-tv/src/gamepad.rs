@@ -34,6 +34,8 @@ pub enum Pad {
     Move(i32, i32),
     /// The right stick (`analogRight`).
     Right(i32, i32),
+    /// Everything let go.
+    Rest,
 }
 
 /// `BTN_SOUTH`, `BTN_EAST`, `BTN_X` (`BTN_NORTH`), `BTN_Y` (`BTN_WEST`),
@@ -162,6 +164,7 @@ impl Controller {
 
     fn run(mut self, emit: &dyn Fn(Pad)) {
         let mut buttons = 0u32;
+        let mut rested = true;
         let mut last_buttons = 0u32;
         let mut last_press = Instant::now() - BUTTON_REPEAT;
         let mut left_timer = Instant::now() - Duration::from_secs(10);
@@ -171,10 +174,10 @@ impl Controller {
             loop {
                 match self.file.read(&mut event) {
                     Ok(24) => {}
-                    Ok(_) => return,
+                    Ok(_) => return emit(Pad::Rest),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     // Unplugged.
-                    Err(_) => return,
+                    Err(_) => return emit(Pad::Rest),
                 }
                 let kind = u16::from_ne_bytes([event[16], event[17]]);
                 let code = u16::from_ne_bytes([event[18], event[19]]);
@@ -242,6 +245,14 @@ impl Controller {
             if turned {
                 right_timer = now;
             }
+            let resting = buttons == 0
+                && [ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY]
+                    .into_iter()
+                    .all(|axis| unit(axis).abs() <= DEAD_ZONE);
+            if resting && !std::mem::replace(&mut rested, resting) {
+                emit(Pad::Rest);
+            }
+            rested = resting;
             std::thread::sleep(FRAME);
         }
     }

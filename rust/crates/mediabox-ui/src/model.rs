@@ -881,6 +881,9 @@ pub struct SystemStatus {
     pub media: serde_json::Value,
     #[serde(default)]
     pub surface: Option<SurfaceStatus>,
+    /// Absent from a daemon older than this interface.
+    #[serde(default)]
+    pub power: Option<mediabox_core::PowerStatus>,
 }
 
 #[cfg(test)]

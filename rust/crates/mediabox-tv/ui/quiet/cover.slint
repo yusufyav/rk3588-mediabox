@@ -1,0 +1,40 @@
+import { Cover, CoverGround } from "../cover.slint";
+import { Quiet } from "core.slint";
+
+// Quiet OS's cover: its own type and its warm light, on its slate at its
+// darkest. See ../cover.slint.
+export component QuietCover inherits CoverGround {
+    ground: Cover.clock ? #030507 : #000000;
+    if Cover.clock: Rectangle {
+        x: Quiet.px(120px * Quiet.u + (root.width - 240px * Quiet.u - self.width) * Cover.across);
+        y: Quiet.px(100px * Quiet.u + (root.height - 200px * Quiet.u - self.height) * Cover.down);
+        width: words.preferred-width;
+        height: words.preferred-height;
+        opacity: Cover.standing ? 1 : 0;
+        animate opacity { duration: Cover.still ? 0ms : 900ms; easing: ease-in-out; }
+        words := VerticalLayout {
+            spacing: 14px * Quiet.u;
+            alignment: start;
+            Text {
+                text: Cover.time;
+                color: Quiet.warm-dim.with-alpha(0.62);
+                font-size: Quiet.t-display * 1.25;
+                font-weight: 300;
+                letter-spacing: -0.02 * self.font-size;
+            }
+            HorizontalLayout {
+                Rectangle {
+                    width: 46px * Quiet.u;
+                    height: Quiet.hairline;
+                    background: Quiet.warm-dim.with-alpha(0.4);
+                }
+            }
+            Text {
+                text: Cover.date;
+                color: Quiet.faint.with-alpha(0.75);
+                font-size: Quiet.t-row;
+                font-weight: 400;
+            }
+        }
+    }
+}

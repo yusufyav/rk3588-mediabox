@@ -270,6 +270,8 @@ pub struct Supervisor {
     /// Every start numbered up to this one is called off: the viewer pressed
     /// Back while it was opening, or a later start replaced it.
     starts_called_off: std::sync::atomic::AtomicU64,
+    /// Whether anything is playing or starting (`power`).
+    playing: tokio::sync::watch::Sender<bool>,
 }
 
 /// A film being started, from its first step to its last; see
@@ -291,6 +293,7 @@ impl Starting<'_> {
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
         self.supervisor.starts_busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.supervisor.tell_playing();
     }
 }
 
@@ -302,6 +305,7 @@ impl Supervisor {
             starts_begun: std::sync::atomic::AtomicU64::new(0),
             starts_busy: std::sync::atomic::AtomicU64::new(0),
             starts_called_off: std::sync::atomic::AtomicU64::new(0),
+            playing: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -309,7 +313,28 @@ impl Supervisor {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether something is playing: a film that is not paused, a channel, or
+    /// one of either being opened. Buffering, a seek and a channel without a
+    /// signal are all still playing; a player that closed or crashed is not,
+    /// since its film ends with it.
+    pub fn playing(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.playing.subscribe()
+    }
+
+    /// Said after every change to the film or to the starts. Read under the
+    /// film's lock, so two changes at once are said in the order they happened.
+    fn tell_playing(&self) {
+        let inner = self.lock();
+        let playing = self.starts_busy.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || inner.film.as_ref().is_some_and(|film| {
+                film.live.is_some() || film.seen.is_none_or(|(_, _, paused)| !paused)
+            });
+        self.playing.send_if_modified(|said| std::mem::replace(said, playing) != playing);
+    }
+
+    /// Every path that changes the film ends here.
     fn run(&self, effects: Vec<Effect>) {
+        self.tell_playing();
         for effect in effects {
             (self.effects)(effect);
         }
@@ -358,6 +383,7 @@ impl Supervisor {
         use std::sync::atomic::Ordering;
         let number = self.starts_begun.fetch_add(1, Ordering::SeqCst) + 1;
         self.starts_busy.fetch_add(1, Ordering::SeqCst);
+        self.tell_playing();
         self.starts_called_off.fetch_max(number - 1, Ordering::SeqCst);
         Starting { supervisor: self, number }
     }
@@ -1207,5 +1233,47 @@ mod tests {
         let second = split_json(&mut buffer);
         assert_eq!(second[0].pointer("/params/data/end"), Some(&Value::Bool(true)));
         assert!(buffer.is_empty());
+    }
+
+    /// What holds the panel on (`power`): a film and not its pause, a channel
+    /// whatever its signal, one being opened; and nothing once it has ended,
+    /// however it did.
+    #[test]
+    fn playing_is_a_film_that_is_not_paused_or_one_on_its_way() {
+        let supervisor = Supervisor::new(|_| {});
+        let playing = supervisor.playing();
+        let start = |content| Start { player: PlayerKind::Here, content, duration: None, position: 0 };
+        let film = || start(Content::Film { watch: None, session: None });
+        assert!(!*playing.borrow());
+        let starting = supervisor.begin_start();
+        assert!(*playing.borrow(), "being opened");
+        let first = supervisor.begin(film());
+        drop(starting);
+        assert!(*playing.borrow(), "not heard from yet");
+        let now = Instant::now();
+        supervisor.observe(first, 10.0, None, true, now);
+        assert!(!*playing.borrow());
+        supervisor.observe(first, 10.0, None, false, now);
+        assert!(*playing.borrow());
+        // Another begins: the first one's word is not about it.
+        let second = supervisor.begin(film());
+        supervisor.observe(first, 11.0, None, true, now);
+        assert!(supervisor.finish(first, Signal::Gone).is_none());
+        assert!(*playing.borrow());
+        for signal in [Signal::EndOfFile, Signal::Gone, Signal::Closed] {
+            let film = supervisor.begin(film());
+            assert!(*playing.borrow());
+            supervisor.finish(film, signal);
+            assert!(!*playing.borrow());
+        }
+        assert!(supervisor.finish(second, Signal::Gone).is_none());
+        let channel = supervisor.begin(start(Content::Live { service_id: 7 }));
+        supervisor.observe(channel, 1.0, None, true, now);
+        assert!(*playing.borrow(), "a channel is never paused");
+        supervisor.finish(channel, Signal::Gone);
+        assert!(!*playing.borrow());
+        // Called off before there was a film.
+        drop(supervisor.begin_start());
+        assert!(!*playing.borrow());
     }
 }

@@ -214,3 +214,8 @@ Düzeltme (2026-10-08, cihazda henüz ölçülmedi): `Adapter::claim` adres 15
 dönmesini hata saymaz; adaptör listede kalır, durum "mantıksal adres
 alınamadı" der, çekirdek sonraki hotplug'da yeniden claim eder ve açılış
 dizisi bekleme sırasında `Adapter::recover` ile iki kez yeniden ister.
+
+Kullanılmayan kutunun televizyonu beklemeye alması ve geri uyandırması
+[`power.md`](power.md) içindedir. Televizyonun kendi kumandasından gelen bir
+tuş, televizyonun bu kutuyu gösterdiği anlamına gelir: `active_source` `us`
+olur.

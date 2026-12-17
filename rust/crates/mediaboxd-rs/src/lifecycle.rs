@@ -123,6 +123,11 @@ impl SurfaceManager {
         })
     }
 
+    /// Whether the display is changing hands now.
+    pub fn changing(&self) -> bool {
+        self.transition.in_progress()
+    }
+
     pub async fn status(&self) -> SurfaceStatus {
         let (kodi_active, ui_active, ui_installed) = tokio::join!(
             unit_is_active(&self.kodi_unit),
