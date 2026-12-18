@@ -1,0 +1,75 @@
+import { QuietMotion } from "quiet/motion.slint";
+
+// A line that does not fit goes round once, as a ticker does -- off to the
+// left and in again from the right -- and stops where it began. At a
+// constant speed of a whole number of the panel's pixels a frame: 8 on a
+// panel at a film's pace (24, 25 or 30 frames a second), 4 at 60, about
+// 200 to 240 pixels a second either way. An easing would make some frames
+// step further than others, and at 24 a frame those steps are what is seen. One that fits, or one not asked to run, stands and elides. The
+// player's panel uses it for the row the remote is on.
+export component RunningText inherits Rectangle {
+    in property <string> text;
+    in property <color> ink;
+    in property <length> font-size;
+    in property <int> font-weight: 400;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    // Whether it may run: the row the remote is on, a question shown.
+    in property <bool> run;
+    in property <length> gap: font-size * 2.6;
+
+    clip: true;
+    property <bool> on: run && measure.preferred-width > self.width;
+    property <length> lap: measure.preferred-width + gap;
+    property <bool> going: false;
+    property <int> step: QuietMotion.panel-hz <= 30 ? 8 : 4;
+    // Back to its start at once, never run backwards.
+    changed on => { going = false; }
+    changed text => { going = false; }
+    Timer {
+        interval: 450ms;
+        running: root.on && !root.going;
+        triggered => { root.going = true; }
+    }
+
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        wrap: no-wrap;
+    }
+    if !root.on: Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.ink;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    // Two copies a lap apart: when the first has gone round the second
+    // stands where it began.
+    if root.on: Rectangle {
+        x: root.going ? -root.lap : 0px;
+        width: root.lap * 2;
+        height: 100%;
+        animate x {
+            duration: root.going ? (root.lap / 1phx) / (root.step * QuietMotion.panel-hz) * 1s : 0ms;
+            easing: linear;
+        }
+        for copy in 2: Text {
+            x: copy * root.lap;
+            width: measure.preferred-width;
+            height: 100%;
+            text: root.text;
+            color: root.ink;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+}

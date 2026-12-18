@@ -60,13 +60,16 @@ pub const DEFAULT_MAX_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// Fewer affordable windows than this and an HTTP source is not listened to.
 pub const MIN_AFFORDABLE_WINDOWS: i64 = 12;
 pub const WINDOW_SECONDS: f64 = 30.0;
-/// Candidates offered per language (and per metadata verdict).
+/// OpenSubtitles.com's candidates offered per language, whatever their
+/// metadata says; the free providers' are offered every one.
 pub const PER_LANGUAGE: usize = 3;
 /// How long the list waits for a provider's search.
 pub const PROVIDER_SEARCH_SECONDS: f64 = 20.0;
 /// mbidx-5: references kept as "no-range-support" because a redirect to
 /// the file's host dropped the range (http.rs) are not believed; read again.
-pub const REFERENCE_VERSION: &str = "mbidx-5";
+/// mbidx-6: an English track tagged with its region ("en-US") was not taken
+/// for English, and another language's was chosen before it; chosen again.
+pub const REFERENCE_VERSION: &str = "mbidx-6";
 /// Dialogue tracks tried as the reference, in `reference_order`.
 pub const REFERENCE_TRIES: usize = 3;
 /// Two tracks that "confirm" each other this far apart are not one timeline.
@@ -100,7 +103,9 @@ pub fn sync_version() -> String {
 /// Which dialogue track is asked first to be the timing reference.
 pub fn reference_order(reference: &Reference) -> (i64, i64, i64) {
     (
-        if reference.language.as_deref() == Some("en") {
+        // English by its primary subtag: a muxer's "en-US" or "en-GB" is
+        // as English as "en".
+        if reference.language.as_deref().and_then(|code| code.split('-').next()) == Some("en") {
             0
         } else {
             1
@@ -565,6 +570,9 @@ pub struct SubtitleService {
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     references: Mutex<Vec<(String, ReferenceInfo)>>,
     reference_lock: Mutex<()>,
+    /// One download from a metered provider at a time: two loads of the same
+    /// file never both spend a download, the second finds it kept.
+    metered_lock: Mutex<()>,
     /// One analysis at a time: the film is playing on the same cores.
     analysis: Slots,
     engine_children: Slots,
@@ -627,6 +635,7 @@ impl SubtitleService {
             workers: Mutex::new(Vec::new()),
             references: Mutex::new(Vec::new()),
             reference_lock: Mutex::new(()),
+            metered_lock: Mutex::new(()),
             analysis: Slots::new(1),
             engine_children: Slots::new(MAX_ENGINE_CHILDREN),
         })
@@ -968,22 +977,30 @@ impl SubtitleService {
             &refused,
         );
         let mut offered: Vec<Subtitle> = Vec::new();
-        let mut per_language: Vec<((Option<String>, bool), usize)> = Vec::new();
+        let mut per_language: Vec<((Option<String>, bool, bool), usize)> = Vec::new();
         let mut seen_urls: Vec<String> = Vec::new();
         for subtitle in ranked {
             if seen_urls.contains(&subtitle.url) {
                 continue;
             }
             seen_urls.push(subtitle.url.clone());
+            // OpenSubtitles.com's count apart: the free ones of a language
+            // never push the ones it found off the list, nor these them.
+            // OpenSubtitles.com's three a language at most, whatever their
+            // metadata says; the others' are not counted.
+            let metered = quota_provider(&subtitle);
             let slot = (
                 canonical(subtitle.language.as_deref()),
-                refused.contains(&candidate_id(&subtitle)),
+                !metered && refused.contains(&candidate_id(&subtitle)),
+                metered,
             );
             let count = per_language
                 .iter()
                 .find(|(s, _)| *s == slot)
                 .map_or(0, |(_, c)| *c);
-            if count >= PER_LANGUAGE {
+            // Only OpenSubtitles.com's are counted: a free one costs nothing
+            // to list, and one left off the list is one never tried.
+            if slot.2 && count >= PER_LANGUAGE {
                 continue;
             }
             match per_language.iter_mut().find(|(s, _)| *s == slot) {
@@ -1004,7 +1021,7 @@ impl SubtitleService {
             }
             context.candidates = candidates;
         }
-        let exhausted = self.opensubtitles().is_some_and(|p| p.exhausted());
+        let exhausted = self.opensubtitles().is_some_and(|p| p.spent());
         let sources = (hooks.sources)();
         let mut by_provider: Vec<(String, usize)> = Vec::new();
         for subtitle in &found {
@@ -1038,16 +1055,25 @@ impl SubtitleService {
                 if listed.is_empty() { "-" } else { &listed },
             ),
         );
+        let best = recommended(&found, context.filename.as_deref(), context.video_rate, &refused);
         let candidates: Vec<Value> = offered
             .iter()
             .enumerate()
             .map(|(index, subtitle)| {
                 let id = candidate_id(subtitle);
                 let verdict = metadata.iter().find(|(c, _)| *c == id).map(|(_, v)| v);
-                let unavailable = (exhausted
-                    && subtitle.provider.as_deref() == Some(opensubtitles::PROVIDER))
-                .then_some("quota-exhausted");
-                describe(subtitle, index, verdict, unavailable)
+                // Kept from an earlier night: loading it asks nothing of
+                // the quota, and it is not counted as if it did.
+                let kept = opensubtitles::file_id_of(subtitle).is_some_and(|file| {
+                    self.store
+                        .provider_file(opensubtitles::PROVIDER, &file.to_string())
+                        .and_then(|key| self.store.get(&key))
+                        .is_some()
+                });
+                let metered = quota_provider(subtitle) && !kept;
+                let unavailable = (exhausted && metered).then_some("quota-exhausted");
+                let choice = Choice { metered, recommended: best.contains(&id) };
+                describe(subtitle, index, verdict, unavailable, choice)
             })
             .collect();
         let video = locked(&shared).as_json();
@@ -1222,19 +1248,37 @@ impl SubtitleService {
         let Some(subtitle) = subtitle else {
             return Err(MediaError::not_found("no such subtitle candidate"));
         };
+        let file_id = opensubtitles::file_id_of(&subtitle);
         if let Some(already) = already.filter(|k| !k.is_empty())
             && let Some(document) = self.store.get(&already)
         {
-            return Ok(self.loaded(&already, &document, &subtitle));
+            let mut answer = self.loaded(&already, &document, &subtitle);
+            self.quota_into(&mut answer, file_id, false);
+            return Ok(answer);
         }
-        let file_id = opensubtitles::file_id_of(&subtitle);
+        // The viewer's yes to a download of the daily quota. Asked here, where
+        // the download is made, whatever the caller thought it cost: a file
+        // kept from an earlier night costs nothing and needs none.
+        let confirmed = body.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+        let _metered = file_id.map(|_| self.metered_lock.lock().unwrap_or_else(|e| e.into_inner()));
         let kept = file_id.and_then(|id| {
             self.store
                 .provider_file(opensubtitles::PROVIDER, &id.to_string())
         });
+        let mut downloaded = false;
         let document = match kept.and_then(|key| self.store.get(&key)) {
             Some(document) => (*document).clone(),
-            None => self.fetch(&subtitle, file_id)?,
+            None if file_id.is_some() && !confirmed => {
+                return Err(MediaError::new(
+                    "SUBTITLE_CONFIRMATION_REQUIRED",
+                    "this subtitle costs a download and the viewer has not said yes",
+                    409,
+                ));
+            }
+            None => {
+                downloaded = file_id.is_some();
+                self.fetch(&subtitle, file_id)?
+            }
         };
         let key = self.store.put(&document).map_err(|e| {
             log::error(
@@ -1267,7 +1311,23 @@ impl SubtitleService {
         if let Some(twin) = twin {
             answer["duplicateOf"] = json!(twin);
         }
+        self.quota_into(&mut answer, file_id, downloaded);
         Ok(answer)
+    }
+
+    /// What the quota is now, as the provider last said, on every answer
+    /// about one of its files: the control plane shows this, never a count of
+    /// its own.
+    fn quota_into(&self, answer: &mut Value, file_id: Option<i64>, downloaded: bool) {
+        if file_id.is_none() {
+            return;
+        }
+        answer["downloaded"] = json!(downloaded);
+        if let Some(provider) = self.opensubtitles() {
+            let status = provider.status();
+            answer["remainingDownloads"] = status.get("remainingDownloads").cloned().unwrap_or(Value::Null);
+            answer["quotaExhausted"] = json!(provider.spent());
+        }
     }
 
     /// The subtitle's text, fetched once, checked to be a subtitle.
@@ -2302,6 +2362,7 @@ pub fn describe(
     rank_index: usize,
     metadata: Option<&Verdict>,
     unavailable: Option<&str>,
+    choice: Choice,
 ) -> Value {
     let eligibility = metadata.map(|verdict| {
         let mut found = verdict.as_json();
@@ -2322,7 +2383,148 @@ pub fn describe(
         "details": subtitle.details.as_ref().map(|d| d.as_json()),
         "eligibility": eligibility,
         "unavailable": unavailable,
+        // A download of the daily quota: never fetched on the box's own
+        // account, only when the viewer says so. One already kept is not.
+        "metered": choice.metered,
+        // The provider's subtitle most likely to be this file's.
+        "recommended": choice.recommended,
     })
+}
+
+/// What `describe` says of a candidate beyond the subtitle itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Choice {
+    pub metered: bool,
+    pub recommended: bool,
+}
+
+/// Whether the provider that found it counts each download against a daily
+/// quota: OpenSubtitles.com.
+pub fn quota_provider(subtitle: &Subtitle) -> bool {
+    subtitle.provider.as_deref() == Some(opensubtitles::PROVIDER)
+}
+
+/// What a release was made from, as its name says: a disc's, a web's, a
+/// DVD's or a broadcast's timing are not each other's.
+/// Read from the name's words, never from inside one: a group called
+/// "REMUX" on a broadcast's release does not make it a disc's. A name that
+/// says two (a "BluRay ... WEB-DL" mix) says none.
+fn source_of(name: Option<&str>) -> Option<&'static str> {
+    let words = name_words(name?);
+    let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let mut found: Vec<&'static str> = Vec::new();
+    let mut note = |source: &'static str| {
+        if !found.contains(&source) {
+            found.push(source);
+        }
+    };
+    for word in &words {
+        match word.as_str() {
+            "bluray" | "bdrip" | "brrip" | "bdremux" | "bd" | "remux" => note("bluray"),
+            "webdl" | "webrip" | "web" => note("web"),
+            "dvdrip" | "dvd" | "dvdr" | "dvd5" | "dvd9" => note("dvd"),
+            "hdtv" | "tvrip" | "pdtv" | "dsr" => note("tv"),
+            _ => {}
+        }
+    }
+    if pair("blu", "ray") {
+        note("bluray");
+    }
+    (found.len() == 1).then(|| found[0])
+}
+
+/// The picture's height a release name gives, if it gives one.
+fn resolution_of(name: Option<&str>) -> Option<u32> {
+    let words = name_words(name?);
+    let height = |word: &str| match word {
+        "2160p" | "4k" | "uhd" => Some(2160),
+        "1080p" | "1080i" => Some(1080),
+        "720p" => Some(720),
+        "576p" => Some(576),
+        "480p" => Some(480),
+        _ => None,
+    };
+    words.iter().find_map(|word| height(word))
+}
+
+/// A release name's words, lower case, split at anything but a letter or a
+/// digit.
+fn name_words(name: &str) -> Vec<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// For each language, the OpenSubtitles.com subtitle most likely to be this
+/// file's, from its metadata alone -- nothing is downloaded to tell. The
+/// file's own hash first; then one file, not at a frame rate that is plainly
+/// another; then a release made from the same source (a disc against a
+/// disc), at the same height, sharing the most of the file name's words; the
+/// video's exact rate before the 23.976 a label calls 24 (which the timeline
+/// tells apart); a human translation; a trusted uploader; the most
+/// downloaded. One the metadata rules out
+/// (`refused`) is never recommended.
+pub fn recommended(
+    subtitles: &[Subtitle],
+    filename: Option<&str>,
+    video_rate: Option<f64>,
+    refused: &[String],
+) -> Vec<String> {
+    let th = Thresholds::default();
+    let file_tokens = tokens(filename);
+    let (file_source, file_height) = (source_of(filename), resolution_of(filename));
+    let differs = |ours: Option<&str>, theirs: Option<&str>| match (ours, theirs) {
+        (Some(a), Some(b)) if a == b => 0,
+        (Some(_), Some(_)) => 2,
+        _ => 1,
+    };
+    let score = |subtitle: &Subtitle| {
+        let details = subtitle.details.as_ref();
+        let name = details.and_then(|d| d.release.as_deref()).or(subtitle.label.as_deref());
+        let whole = details.is_some_and(|d| d.nb_cd.filter(|n| *n != 0).unwrap_or(1) == 1 && d.files <= 1);
+        // The video's rate; unknown, or the 23.976 a label calls 24 (which
+        // the timeline tells apart); another.
+        let rate = details.and_then(|d| d.fps).filter(|f| *f != 0.0);
+        let rate = match (eligibility::snap_rate(rate, &th), video_rate) {
+            (Some(rate), Some(video)) if rate == video => 0,
+            (Some(rate), Some(video)) if (rate.max(video) / rate.min(video) - 1.001).abs() < 0.0005 => 1,
+            (Some(_), Some(_)) => 2,
+            _ => 1,
+        };
+        let height = differs(
+            file_height.map(|h| h.to_string()).as_deref(),
+            resolution_of(name).map(|h| h.to_string()).as_deref(),
+        );
+        let label = tokens(name);
+        let overlap = file_tokens.iter().filter(|t| label.contains(t)).count() as i64;
+        (
+            !subtitle.hash_match,
+            !whole,
+            rate == 2,
+            differs(file_source, source_of(name)),
+            height,
+            -overlap,
+            rate,
+            details.is_some_and(|d| d.ai_translated || d.machine_translated),
+            !details.is_some_and(|d| d.from_trusted),
+            -details.and_then(|d| d.download_count).unwrap_or(0),
+        )
+    };
+    let mut best: Vec<(Option<String>, &Subtitle)> = Vec::new();
+    for subtitle in subtitles {
+        if !quota_provider(subtitle) || refused.contains(&candidate_id(subtitle)) {
+            continue;
+        }
+        let language = canonical(subtitle.language.as_deref());
+        match best.iter_mut().find(|(code, _)| *code == language) {
+            Some(entry) if score(subtitle) < score(entry.1) => entry.1 = subtitle,
+            Some(_) => {}
+            None => best.push((language, subtitle)),
+        }
+    }
+    best.into_iter().map(|(_, subtitle)| candidate_id(subtitle)).collect()
 }
 
 fn tokens(name: Option<&str>) -> Vec<String> {
@@ -2344,7 +2546,10 @@ fn tokens(name: Option<&str>) -> Vec<String> {
     found
 }
 
-/// Best candidates first, by evidence, never by which provider found them.
+/// Best candidates first, by evidence. Within a language the subtitles that
+/// cost a download of OpenSubtitles.com's daily quota come after the rest,
+/// its recommended one (`recommended`) first among them: the free ones are
+/// tried and timed on their own, those only when the viewer says so.
 /// `refused` holds the candidate ids the providers' metadata rules out.
 pub fn rank(
     subtitles: &[Subtitle],
@@ -2380,6 +2585,7 @@ pub fn rank(
         let same = eligibility::snap_rate(Some(fps), &th) == Some(video_rate);
         if whole && same { 0 } else { 1 }
     };
+    let best = recommended(subtitles, filename, video_rate, refused);
     let key = |index: usize| {
         let subtitle = &subtitles[index];
         let code = canonical(subtitle.language.as_deref());
@@ -2398,6 +2604,8 @@ pub fn rank(
             subtitle.source != SubtitleSource::Stream,
             language_rank,
             refused.contains(&candidate_id(subtitle)),
+            quota_provider(subtitle),
+            !best.contains(&candidate_id(subtitle)),
             !subtitle.hash_match,
             fits(subtitle),
             -overlap,

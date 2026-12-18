@@ -149,10 +149,17 @@ impl MediaClient {
     }
 
     /// One of them, fetched by the worker and kept on its loopback.
-    pub async fn subtitles_load(&self, session: &str, candidate: &str) -> Result<Value, MediaError> {
+    /// The direct providers' state, quota included, with no credential.
+    pub async fn subtitles_providers(&self) -> Result<Value, MediaError> {
+        self.get(&["media", "subtitles", "providers"], &[]).await
+    }
+
+    /// `confirmed` is the viewer's yes to a download of a provider's daily
+    /// quota; the worker downloads nothing metered without it.
+    pub async fn subtitles_load(&self, session: &str, candidate: &str, confirmed: bool) -> Result<Value, MediaError> {
         self.post(
             &["media", "subtitles", "load"],
-            json!({"sessionId": session, "candidate": candidate}),
+            json!({"sessionId": session, "candidate": candidate, "confirmed": confirmed}),
         )
         .await
     }

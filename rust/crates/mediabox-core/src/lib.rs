@@ -2202,6 +2202,17 @@ pub enum TransportAction {
     /// does not have until it has been loaded.
     SubtitleChoose {
         id: String,
+        /// The viewer said yes to this one: an OpenSubtitles.com subtitle,
+        /// kept or not, is only put on with this. Absent from older
+        /// clients, and then no.
+        #[serde(default)]
+        confirmed: bool,
+        /// And to a download of the provider's daily quota for it. Saying
+        /// yes to a kept one ("Kullan") is not this: if the kept file is gone
+        /// by then it is asked about again. Absent: what `confirmed` says,
+        /// as older clients meant it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download: Option<bool>,
     },
     /// Put the automatic timing back on the subtitle that is on, over any
     /// delay set by hand, or work it out if it has not been.

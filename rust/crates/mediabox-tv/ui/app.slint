@@ -16,6 +16,7 @@ import { QuietHome } from "quiet/home.slint";
 import { QuietSettings } from "quiet/settings.slint";
 import { QuietBar } from "quiet/controls.slint";
 import { QuietPowerSheet } from "quiet/power.slint";
+import { QuietQuestionSheet } from "quiet/question.slint";
 import { QuietDeviceToast } from "quiet/peripherals.slint";
 import { QuietMotion, QuietReach, QuietRig, QuietCam, QuietDeck, QuietDeckRig } from "quiet/motion.slint";
 import { QuietMotionLab } from "quiet/lab.slint";
@@ -556,6 +557,10 @@ export component MediaBoxWindow inherits Window {
     in property <string> sheet-title;
     in property <[SheetRow]> sheet-rows;
     in property <int> sheet-index;
+    // A question's lines beside its title, for the faces that set them
+    // apart (quiet/question.slint): what it is about, what it costs.
+    in property <string> sheet-detail;
+    in property <string> sheet-note;
 
     // Every key the television can send arrives here and is answered in Rust:
     // the focus model is deterministic and structural, and splitting it between
@@ -1163,7 +1168,16 @@ export component MediaBoxWindow inherits Window {
         // question under Quiet OS are their own scene (quiet/power.slint);
         // every other sheet, and every sheet on the classic face, is `Sheet`.
         property <bool> quiet-power: layout == "quiet" && (sheet-kind == "power" || sheet-kind == "power-confirm");
-        if sheet-open && !quiet-power: Sheet {
+        property <bool> quiet-question: layout == "quiet" && (sheet-kind == "subtitle-fetch" || sheet-kind == "subtitle-use");
+        if sheet-open && quiet-question: QuietQuestionSheet {
+            title: root.sheet-title;
+            detail: root.sheet-detail;
+            note: root.sheet-note;
+            rows: root.sheet-rows;
+            index: root.sheet-index;
+            mark: root.sheet-kind == "subtitle-fetch" ? "fetch" : "use";
+        }
+        if sheet-open && !quiet-power && !quiet-question: Sheet {
             title: root.sheet-title;
             kind: root.sheet-kind;
             rows: root.sheet-rows;

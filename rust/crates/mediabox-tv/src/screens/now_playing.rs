@@ -155,6 +155,17 @@ pub struct Track {
     pub id: i64,
     pub label: String,
     pub detail: String,
+    /// Where a subtitle came from, its group's heading in the panel:
+    /// "Orijinal", "OpenSubtitles v3", "OpenSubtitles.com".
+    pub group: String,
+    /// What its row says under that heading: the release, or the language
+    /// where it has none.
+    pub name: String,
+    /// The provider's pick for this film, marked with a star.
+    pub recommended: bool,
+    /// Why AutoSync found it does not fit this film; empty where it fits,
+    /// is not tried yet, or could not be told.
+    pub refusal: String,
     pub selected: bool,
     /// The control plane's id for a subtitle -- `emb:3`, `ext:…` -- which is
     /// what a choice is sent as. Empty for audio, and for a control plane
@@ -167,6 +178,20 @@ pub struct Track {
     pub fresh: bool,
     /// Canonical language code (`tr`, `en`), empty when the track has none.
     pub language: String,
+    /// Choosing it spends a download of a provider's daily quota: asked
+    /// first (`subtitle_fetch_question`).
+    pub metered: bool,
+    /// It cannot be had now (the provider's quota is used up): not offered
+    /// to be chosen.
+    pub unavailable: bool,
+    /// Put on only by choosing its own row (OpenSubtitles.com's): Ok on its
+    /// language alone does not choose it.
+    pub viewer_only: bool,
+    /// Downloaded on an earlier night and kept: marked in the panel.
+    pub kept: bool,
+    /// The automatic timing's state and offset, as the control plane said.
+    pub sync_state: String,
+    pub sync_offset: f64,
 }
 
 /// The languages "Tercih edilen altyazı dili" offers, in order, after
@@ -294,6 +319,28 @@ pub struct NowPlaying {
     /// That a fetched one is on untimed, because none could be timed, has
     /// been said.
     pub untimed_said: bool,
+    /// That the metered provider has a recommended subtitle in the
+    /// preferred language, for the menu, has been said.
+    pub offer_said: bool,
+    /// The preferred language those were said for: another one chosen
+    /// during the film has its own said again.
+    pub notice_language: Option<String>,
+    /// How many downloads the metered provider has left today, as the
+    /// control plane last said; None when it has not.
+    pub subtitle_remaining: Option<i64>,
+    /// The metered subtitle a "İndirilsin mi?" sheet is open over.
+    pub pending_fetch: Option<String>,
+    /// The metered subtitle said yes to and being downloaded, and since
+    /// when: its row is not chosen again until the control plane has it on
+    /// or the wait is over.
+    pub fetching: Option<(String, std::time::Instant)>,
+    /// A kept OpenSubtitles.com subtitle said yes to ("Kullan"), until the
+    /// control plane has it on -- or says it is kept no longer.
+    pub using: Option<(String, std::time::Instant)>,
+    /// The fetched subtitle put on whose notice has been said, and the one
+    /// waiting to be said (with since when) until its timing has settled.
+    pub chosen_said: Option<String>,
+    pub chosen_since: Option<(String, std::time::Instant)>,
     /// "Tercih edilen ses dili", as the control plane keeps it. None until
     /// it has said; it says English until one is chosen.
     pub audio_language: Option<String>,
@@ -494,12 +541,32 @@ impl NowPlaying {
         let Some(name) = self.languages().get(index).cloned() else {
             return Vec::new();
         };
-        self.tracks()
+        let mut tracks: Vec<usize> = self
+            .tracks()
             .iter()
             .enumerate()
             .filter(|(_, track)| track.label == name)
             .map(|(index, _)| index)
-            .collect()
+            .collect();
+        // Subtitles are drawn under the heading of where they came from, so
+        // the remote goes through them in the same order: each source's
+        // together, the sources as the control plane first names them.
+        if self.menu == Menu::Subtitles {
+            let tracks_all = self.tracks();
+            let mut order: Vec<&str> = Vec::new();
+            for index in &tracks {
+                let group = tracks_all[*index].group.as_str();
+                if !order.contains(&group) {
+                    order.push(group);
+                }
+            }
+            // Within a source, the ones shown not to fit last.
+            tracks.sort_by_key(|index| {
+                let track = &tracks_all[*index];
+                (order.iter().position(|group| *group == track.group), !track.refusal.is_empty())
+            });
+        }
+        tracks
     }
 
     /// Ok on one of the buttons that opens a panel.
@@ -561,6 +628,14 @@ impl NowPlaying {
         self.own_said = false;
         self.own_ready_said = false;
         self.untimed_said = false;
+        self.offer_said = false;
+        self.notice_language = None;
+        self.subtitle_remaining = None;
+        self.pending_fetch = None;
+        self.fetching = None;
+        self.using = None;
+        self.chosen_said = None;
+        self.chosen_since = None;
     }
 
     pub fn close_menu(&mut self) -> bool {
@@ -711,6 +786,24 @@ impl NowPlaying {
 
     /// How the subtitle that is on was timed, for the subtitle panel.
     pub fn subtitle_note(&self) -> String {
+        // The remote on a fetched one that is not on, whoever found it:
+        // what AutoSync has made of it, or that it will once downloaded --
+        // not the timing of the one that is on.
+        if self.menu_column == 1 {
+            let focused = self
+                .tracks_of_language()
+                .get(self.menu_track_focus)
+                .and_then(|index| self.subtitles.get(*index));
+            if let Some(track) = focused.filter(|track| !track.selected && track.key.starts_with("ext:")) {
+                return sync_state_said(
+                    &track.sync_state,
+                    track.sync_offset,
+                    track.metered,
+                    &track.refusal,
+                    self.subtitle_auto_sync != Some(false),
+                );
+            }
+        }
         let timing = self
             .subtitles
             .iter()
@@ -722,6 +815,37 @@ impl NowPlaying {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+
+    /// The question over a kept one of the metered provider's: it costs
+    /// nothing, and is still the viewer's to say yes to.
+    pub fn subtitle_use_question(&self, key: &str) -> String {
+        format!("Bu altyazı kullanılsın mı? · İndirme hakkı kullanılmaz · {}", self.sync_said(key))
+    }
+
+    /// The question over a metered subtitle's download, with what is left
+    /// of today's when the provider has said.
+    pub fn subtitle_fetch_question(&self, key: &str) -> String {
+        let cost = match self.subtitle_remaining {
+            Some(left) => format!("Bugün {left} indirme hakkı kaldı"),
+            None => "Günlük indirme hakkından biri kullanılır".into(),
+        };
+        format!("Altyazı indirilsin mi? · {cost} · {}", self.sync_said(key))
+    }
+
+    /// What AutoSync has made of a fetched subtitle, for the viewer to
+    /// choose by: one not downloaded yet is timed once it is.
+    fn sync_said(&self, key: &str) -> String {
+        let Some(track) = self.subtitles.iter().find(|track| track.key == key) else {
+            return String::new();
+        };
+        sync_state_said(
+            &track.sync_state,
+            track.sync_offset,
+            track.metered,
+            &track.refusal,
+            self.subtitle_auto_sync != Some(false),
+        )
     }
 
     /// Whether a subtitle is on at all: the line on screen is only asked for
@@ -1034,6 +1158,17 @@ impl NowPlaying {
             // A timing put on since the last answer is announced once.
             let before: Vec<(String, String)> =
                 self.subtitles.iter().map(|t| (t.key.clone(), t.note.clone())).collect();
+            // The open subtitle panel's focus, by what it is on and not by
+            // its row: a row that comes or goes above it does not move it.
+            let held = (self.menu == Menu::Subtitles).then(|| {
+                let language = self.language_index().and_then(|at| self.languages().get(at).cloned());
+                let track = (self.menu_column == 1)
+                    .then(|| self.tracks_of_language().get(self.menu_track_focus).copied())
+                    .flatten()
+                    .and_then(|at| self.subtitles.get(at))
+                    .map(|track| track.key.clone());
+                (language, track)
+            });
             self.subtitles = subtitles;
             for track in self.subtitles.iter_mut() {
                 track.fresh = track.selected
@@ -1041,13 +1176,67 @@ impl NowPlaying {
                     && !before.iter().any(|(key, note)| *key == track.key && *note == track.note);
             }
             self.take_subtitle_preferences(status);
+            if self.notice_language != self.subtitle_preference {
+                if self.notice_language.is_some() {
+                    self.own_said = false;
+                    self.own_ready_said = false;
+                    self.offer_said = false;
+                }
+                self.notice_language = self.subtitle_preference.clone();
+            }
             // The preferred language leads the panel when the film has it.
             if let Some(preferred) = self.subtitle_preference.clone() {
                 self.subtitles.sort_by_key(|track| track.language != preferred);
             }
+            if let Some((language, track)) = held {
+                let languages = self.languages();
+                if let Some(language) = language {
+                    match languages.iter().position(|name| *name == language) {
+                        Some(at) => self.menu_focus = at + 1,
+                        None => self.menu_focus = self.menu_focus.min(languages.len()),
+                    }
+                }
+                let rows = self.tracks_of_language();
+                if self.menu_column == 1 {
+                    let found = track.and_then(|key| rows.iter().position(|&at| self.subtitles[at].key == key));
+                    match found {
+                        Some(at) => self.menu_track_focus = at,
+                        // Gone: the nearest row there still is.
+                        None if !rows.is_empty() => self.menu_track_focus = self.menu_track_focus.min(rows.len() - 1),
+                        None => {
+                            self.menu_column = 0;
+                            self.menu_track_focus = 0;
+                        }
+                    }
+                }
+            }
+            // A download said yes to is over once the control plane has it
+            // on, or it no longer costs one; a wait past this, it failed.
+            if let Some((key, since)) = self.fetching.as_ref()
+                && (since.elapsed() >= FETCH_WAIT
+                    || self.subtitles.iter().any(|t| t.key == *key && (t.selected || !t.metered || t.unavailable)))
+            {
+                self.fetching = None;
+            }
             if let Some(fresh) = self.subtitles.iter().find(|t| t.fresh) {
                 self.pill = fresh.note.clone();
                 self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+            }
+            // A kept one said yes to that was gone by then: not put on, and
+            // said so -- choosing it again asks about the download.
+            if let Some((key, since)) = self.using.clone() {
+                let track = self.subtitles.iter().find(|t| t.key == key);
+                if track.is_some_and(|t| !t.selected && (t.metered || t.unavailable)) {
+                    self.using = None;
+                    self.pill = if track.is_some_and(|t| t.unavailable) {
+                        "Saklı altyazı bulunamadı · bugünkü indirme hakkı doldu".into()
+                    } else {
+                        "Saklı altyazı bulunamadı · seçerseniz indirme sorulur".into()
+                    };
+                    self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+                } else if since.elapsed() >= FETCH_WAIT || track.is_none_or(|t| t.selected) {
+                    self.using = None;
+                }
             }
             // Nothing fits although a language was asked for: said once, as
             // a timing put on is, and kept in the panel.
@@ -1061,7 +1250,12 @@ impl NowPlaying {
                 self.subtitle_providers = idle_providers(subtitle_status);
                 // The film's own track in the preferred language was put on
                 // by the automatic choice: said once, at the start.
+                // Each is said for the language preferred now: one still about
+                // the language before it waits, and is not spent.
+                let preferred = self.subtitle_preference.clone();
+                let now_preferred = |language: &str| preferred.as_deref() == Some(language);
                 if let Some(language) = subtitle_status.get("own").and_then(Value::as_str)
+                    && now_preferred(language)
                     && !self.own_said
                 {
                     self.own_said = true;
@@ -1077,15 +1271,110 @@ impl NowPlaying {
                 }
                 // Then, and only after that has had its moment, that fetched
                 // ones in the language fit and are ready in the menu.
-                let ready = subtitle_status.get("own_ready").and_then(Value::as_u64).unwrap_or(0);
+                // Then each provider that has one in the language, by name: a
+                // timed one fits, the rest are only found.
+                let providers: Vec<(String, bool)> = subtitle_status
+                    .get("own_providers")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|p| {
+                                let name = p.get("provider_name").and_then(Value::as_str)?.to_string();
+                                Some((name, p.get("ready").and_then(Value::as_bool).unwrap_or(false)))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Some(language) = subtitle_status.get("own").and_then(Value::as_str)
+                    && now_preferred(language)
                     && self.own_said
                     && !self.own_ready_said
-                    && ready > 0
+                    && !providers.is_empty()
                     && self.pill.is_empty()
                 {
                     self.own_ready_said = true;
-                    self.pill = format!("Uygun harici {} altyazı hazır", language_name(language));
+                    let language = language_name(language);
+                    let said: Vec<String> = providers
+                        .iter()
+                        .map(|(name, ready)| {
+                            if *ready {
+                                format!("{name}'da uygun {language} altyazı hazır")
+                            } else {
+                                format!("{name}'da {language} altyazı var")
+                            }
+                        })
+                        .collect();
+                    self.pill = said.join(" · ");
+                    self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
+                }
+                self.subtitle_remaining = subtitle_status.get("remaining").and_then(Value::as_i64);
+                // The fetched subtitle put on, said once: who found it, for
+                // the metered provider's whether it was downloaded for it or
+                // kept, and what its timing came to -- after the timing has
+                // settled, or a minute on.
+                // Each put-on its own: the same file chosen again is said
+                // again, a status read twice is not.
+                if let Some(chosen) = subtitle_status.get("chosen").filter(|c| !c.is_null())
+                    && let Some(id) = chosen.get("id").and_then(Value::as_str)
+                    && let mark = format!("{id}#{}", chosen.get("seq").and_then(Value::as_u64).unwrap_or(0))
+                    && self.chosen_said.as_deref() != Some(mark.as_str())
+                {
+                    let since = match &self.chosen_since {
+                        Some((key, since)) if *key == mark => *since,
+                        _ => {
+                            let now = std::time::Instant::now();
+                            self.chosen_since = Some((mark.clone(), now));
+                            now
+                        }
+                    };
+                    let track = self.subtitles.iter().find(|t| t.key == id);
+                    let state = track.map(|t| t.sync_state.as_str()).unwrap_or_default();
+                    let timing = self.subtitle_auto_sync != Some(false);
+                    let settled = !timing || matches!(state, "applied" | "ready" | "rejected" | "failed");
+                    if settled || since.elapsed() >= CHOSEN_WAIT {
+                        let provider = chosen.get("provider_name").and_then(Value::as_str).unwrap_or("Harici");
+                        let language = language_name(chosen.get("language").and_then(Value::as_str).unwrap_or_default());
+                        let mut said = match chosen.get("had").and_then(Value::as_str) {
+                            Some("downloaded") => {
+                                let mut said = format!("{provider} {language} altyazı indirildi");
+                                if let Some(left) = self.subtitle_remaining {
+                                    said.push_str(&format!(" · bugün {left} hak kaldı"));
+                                }
+                                said
+                            }
+                            Some("kept") => format!(
+                                "{provider} {language} altyazı seçildi · daha önce indirilmiş · indirme hakkı kullanılmadı"
+                            ),
+                            _ => format!("{provider} {language} altyazı seçildi"),
+                        };
+                        match (timing, state) {
+                            (false, _) => {}
+                            (true, "applied") => said.push_str(&format!(
+                                " · {} sn eşitlendi",
+                                signed_seconds(track.map_or(0.0, |t| t.sync_offset))
+                            )),
+                            (true, "ready") => said.push_str(" · eşitleme hazır"),
+                            (true, "rejected" | "failed") => said.push_str(" · eşitlenemedi"),
+                            (true, _) => said.push_str(" · eşitleniyor"),
+                        }
+                        self.chosen_said = Some(mark);
+                        self.chosen_since = None;
+                        self.pill = said;
+                        self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 3);
+                    }
+                }
+                // The metered provider's recommended one, not fetched: said
+                // once, after whatever came first has had its moment. It is
+                // fetched only from the menu, and only with a yes.
+                if let Some(offer) = subtitle_status.get("offer").filter(|offer| !offer.is_null())
+                    && offer.get("language").and_then(Value::as_str).is_some_and(now_preferred)
+                    && !self.offer_said
+                    && self.pill.is_empty()
+                {
+                    self.offer_said = true;
+                    let language = offer.get("language").and_then(Value::as_str).unwrap_or_default();
+                    let provider = offer.get("provider_name").and_then(Value::as_str).unwrap_or("Sağlayıcı");
+                    self.pill = format!("{provider}'da önerilen {} altyazı var", language_name(language));
                     self.pill_until = Some(std::time::Instant::now() + PILL_LINGER * 2);
                 }
             }
@@ -1506,12 +1795,15 @@ mod tests {
     #[test]
     fn a_refused_subtitle_says_it_cannot_be_timed_and_an_analysis_says_nothing() {
         let note = |sync: serde_json::Value| sync_note(Some(&sync));
-        // Why (another timebase, another cut) is not the television's to say.
-        for refusal in ["REJECT_TIMEBASE_MISMATCH", "REJECT_WRONG_RELEASE", "REJECT_PARTIAL", "INCONCLUSIVE"] {
-            assert_eq!(
-                note(serde_json::json!({"state": "rejected", "model": "rejected", "eligibility": refusal})),
-                "Otomatik eşitleme kullanılamıyor"
-            );
+        // Why it does not fit, in a few words; one AutoSync could not tell
+        // is no proof that it does not.
+        for (refusal, said) in [
+            ("REJECT_TIMEBASE_MISMATCH", "Filme uymuyor · kare hızı farklı"),
+            ("REJECT_WRONG_RELEASE", "Filme uymuyor · başka bir kurgunun altyazısı"),
+            ("REJECT_PARTIAL", "Filme uymuyor · filmin yalnız bir bölümünü kapsıyor"),
+            ("INCONCLUSIVE", "Otomatik eşitleme ölçemedi"),
+        ] {
+            assert_eq!(note(serde_json::json!({"state": "rejected", "model": "rejected", "eligibility": refusal})), said);
         }
         assert_eq!(note(serde_json::json!({"state": "analysing"})), "");
         // An older control plane's refusal, with no pre-filter answer.
@@ -1802,7 +2094,13 @@ mod tests {
 }
 
 /// How long the scaling mode is named under the picture.
-const PILL_LINGER: std::time::Duration = std::time::Duration::from_millis(1600);
+/// How long the notice of a fetched subtitle put on waits for its timing.
+pub const CHOSEN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a download said yes to keeps its row from being chosen again.
+pub const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub const PILL_LINGER: std::time::Duration = std::time::Duration::from_millis(1600);
 
 /// The player's own track list, as the two lists the panels draw.
 ///
@@ -1897,25 +2195,59 @@ fn read_subtitles(list: &[Value]) -> Vec<Track> {
                 .clone()
                 .or_else(|| title.clone())
                 .unwrap_or_else(|| "Bilinmeyen dil".into());
-            let mut detail = match title.filter(|_| language.is_some()) {
+            let mut detail = match title.clone().filter(|_| language.is_some()) {
                 Some(title) => format!("{origin} · {title}"),
                 None => origin.to_string(),
             };
-            if entry.get("forced").and_then(Value::as_bool).unwrap_or(false) {
+            let forced = entry.get("forced").and_then(Value::as_bool).unwrap_or(false);
+            if forced {
                 detail.push_str(" · Zorunlu");
             }
+            let group = if origin == "Orjinal" { "Orijinal".to_string() } else { origin.to_string() };
+            let mut name = title.clone().filter(|_| language.is_some()).unwrap_or_else(|| label.clone());
+            if forced {
+                name.push_str(" · Zorunlu");
+            }
+            let recommended = entry.get("recommended").and_then(Value::as_bool).unwrap_or(false);
+            let refusal = refusal_of(entry.get("sync"));
+            let metered = entry.get("metered").and_then(Value::as_bool).unwrap_or(false);
+            if entry.get("recommended").and_then(Value::as_bool).unwrap_or(false) {
+                detail.push_str(" · Önerilen");
+            }
+            let unavailable = entry.get("unavailable").and_then(Value::as_str).is_some();
             if entry.get("unavailable").and_then(Value::as_str) == Some("quota-exhausted") {
                 detail.push_str(" · İndirme kotası doldu");
+            } else if metered {
+                detail.push_str(" · İndirme hakkı kullanır");
             }
             Some(Track {
                 id,
                 label,
                 detail,
+                group,
+                name,
+                recommended,
+                refusal,
                 selected: entry.get("selected").and_then(Value::as_bool).unwrap_or(false),
                 key,
                 note: sync_note(entry.get("sync")),
                 fresh: false,
                 language: code,
+                metered,
+                unavailable,
+                viewer_only: entry.get("viewer_only").and_then(Value::as_bool).unwrap_or(false),
+                kept: entry.get("kept").and_then(Value::as_bool).unwrap_or(false),
+                sync_state: entry
+                    .get("sync")
+                    .and_then(|sync| sync.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                sync_offset: entry
+                    .get("sync")
+                    .and_then(|sync| sync.get("offset"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
             })
         })
         .collect()
@@ -1990,8 +2322,10 @@ fn sync_note(sync: Option<&Value>) -> String {
     let offset = sync.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
     let confidence = sync.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
     let judged = sync.get("eligibility").is_some_and(|value| !value.is_null());
+    let refusal = refusal_of(Some(sync));
     match state {
-        "rejected" if judged => "Otomatik eşitleme kullanılamıyor".into(),
+        "rejected" if !refusal.is_empty() => format!("Filme uymuyor · {refusal}"),
+        "rejected" if judged => "Otomatik eşitleme ölçemedi".into(),
         "applied" => format!(
             "Otomatik eşitleme · {} sn · %{}",
             signed_seconds(offset),
@@ -1999,6 +2333,48 @@ fn sync_note(sync: Option<&Value>) -> String {
         ),
         "ready" => "Otomatik eşitleme hazır · Tamam ile uygula".into(),
         _ => String::new(),
+    }
+}
+
+/// Why AutoSync found a subtitle does not fit this film, in a few words;
+/// empty for one that fits, one not tried, and one it could not tell
+/// (`INCONCLUSIVE`): that is no proof it does not fit.
+fn refusal_of(sync: Option<&Value>) -> String {
+    let Some(sync) = sync.filter(|value| !value.is_null()) else {
+        return String::new();
+    };
+    if sync.get("state").and_then(Value::as_str) != Some("rejected") {
+        return String::new();
+    }
+    let reason = sync.get("reason").and_then(Value::as_str).unwrap_or_default();
+    match sync.get("eligibility").and_then(Value::as_str).unwrap_or_default() {
+        "REJECT_PARTIAL" if reason.contains("multi-part") => "birden çok parçalı sürümün bir parçası".into(),
+        "REJECT_PARTIAL" => "filmin yalnız bir bölümünü kapsıyor".into(),
+        "REJECT_TIMEBASE_MISMATCH" => match sync.get("ratio").and_then(Value::as_str) {
+            Some(ratio) if !ratio.is_empty() => format!("kare hızı farklı · {ratio}"),
+            _ => "kare hızı farklı".into(),
+        },
+        "REJECT_WRONG_RELEASE" => "başka bir kurgunun altyazısı".into(),
+        "REJECT_DUPLICATE" => "başka bir altyazının kopyası".into(),
+        _ => String::new(),
+    }
+}
+
+/// AutoSync's state of a fetched subtitle in words: the same in its row and
+/// in the question before it is put on.
+fn sync_state_said(state: &str, offset: f64, metered: bool, refusal: &str, auto_sync: bool) -> String {
+    match state {
+        "rejected" if !refusal.is_empty() => format!("Filme uymuyor · {refusal}"),
+        "applied" => format!("Otomatik eşitleme uygulandı · {} sn", signed_seconds(offset)),
+        "ready" => format!("Otomatik eşitleme filme uyuyor · {} sn", signed_seconds(offset)),
+        "rejected" => "Otomatik eşitleme ölçemedi".into(),
+        "failed" => "Otomatik eşitleme yapılamadı".into(),
+        "analysing" => "Otomatik eşitleme sürüyor".into(),
+        "waiting" => "Otomatik eşitleme için veri bekleniyor".into(),
+        // Off in the settings: nothing will be timed, downloaded or not.
+        _ if !auto_sync => "Otomatik eşitleme kapalı".into(),
+        _ if metered => "İndirilince otomatik eşitlenir".into(),
+        _ => "Otomatik eşitleme yapılmadı".into(),
     }
 }
 

@@ -1,0 +1,167 @@
+import { SheetRow } from "../components.slint";
+import { PointerTarget, PointerShield } from "../pointer.slint";
+import { Quiet } from "core.slint";
+import { QuietMotion, QuietCurves } from "motion.slint";
+
+// A light question over a film under Quiet OS: whether to download a
+// subtitle that costs one of the day's downloads, or to put on one kept from
+// before. The device card's material (peripherals.slint): a glass pane with
+// a hairline and its top light, a disc with the mark at its left; the film
+// stays in sight behind, untouched. The question, the release it
+// is about (on two lines when one is not enough), what it costs and what
+// AutoSync makes of it; "Vazgeç" and the answer, the remote starting on
+// "Vazgeç". The same zone ("sheet") and indices as every sheet; Back closes
+// it. It rises a little and fades; at a film's pace it only fades.
+export component QuietQuestionSheet inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> note;
+    in property <[SheetRow]> rows;
+    in property <int> index;
+    // "fetch": an arrow down into the page; "use": a tick.
+    in property <string> mark;
+
+    property <float> u: Quiet.u;
+    property <float> on: 0;
+    animate on { duration: QuietMotion.t-enter; easing: QuietCurves.glide; }
+    init => { on = 1; }
+
+    width: 100%;
+    height: 100%;
+    // Nothing over the rest of the picture. The interface's plane is SDR,
+    // lifted into an HDR film's output by the display controller
+    // (docs/architecture.md); a shade over the whole screen is blended into
+    // every pixel of the film there and changes its colours. Only the card,
+    // as the player's own panels.
+    background: transparent;
+
+    PointerShield { }
+
+    card := Rectangle {
+        property <length> pad: 26px * root.u;
+        property <length> disc: 56px * root.u;
+        width: min(root.width * 0.5, 820px * root.u);
+        height: pad * 2 + 196px * root.u;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (QuietMotion.slow-panel ? 0px : (1 - root.on) * 20px * root.u);
+        opacity: root.on;
+        border-radius: 28px * root.u;
+        background: @linear-gradient(180deg, #171e25f2 0%, #10161cf2 100%);
+        border-width: 1px;
+        border-color: Quiet.hair;
+
+        // The pane's top light.
+        Rectangle {
+            x: parent.border-radius;
+            y: 0;
+            width: parent.width - parent.border-radius * 2;
+            height: 1px;
+            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff1c 50%, #ffffff00 100%);
+        }
+
+        Rectangle {
+            x: card.pad;
+            y: card.pad;
+            width: card.disc;
+            height: card.disc;
+            border-radius: self.width / 2;
+            background: Quiet.warm.with-alpha(0.08);
+            border-width: 1.5px * root.u;
+            border-color: Quiet.warm.with-alpha(0.22);
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 26px * root.u;
+                height: 26px * root.u;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.mark == "fetch"
+                    ? "M12 4v10 M7.5 9.8L12 14.3l4.5-4.5 M4.5 15.5v4h15v-4"
+                    : "M5 12.5l4.5 4.5L19 7.5";
+                fill: transparent;
+                stroke: Quiet.warm-hi;
+                stroke-width: 1.7px * root.u;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+
+        property <length> text-x: card.pad * 2 + card.disc - 6px * root.u;
+        property <length> text-w: card.width - text-x - card.pad;
+        Text {
+            x: card.text-x;
+            y: card.pad + 2px * root.u;
+            width: card.text-w;
+            height: 30px * root.u;
+            text: root.title;
+            color: Quiet.ink;
+            font-size: 22px * root.u;
+            font-weight: 560;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        // The release, as long as it is: on two lines where one is not
+        // enough.
+        Text {
+            x: card.text-x;
+            y: card.pad + 38px * root.u;
+            width: card.text-w;
+            height: 46px * root.u;
+            text: root.detail;
+            color: Quiet.muted;
+            font-size: Quiet.t-body;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+        Text {
+            x: card.text-x;
+            y: card.pad + 90px * root.u;
+            width: card.text-w;
+            height: 22px * root.u;
+            text: root.note;
+            color: Quiet.warm-dim;
+            font-size: Quiet.t-small;
+            font-weight: 500;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        HorizontalLayout {
+            x: card.width - card.pad - self.width;
+            y: card.height - card.pad - self.height;
+            width: self.preferred-width;
+            height: 50px * root.u;
+            spacing: 12px * root.u;
+            for row[i] in root.rows: answer := Rectangle {
+                property <bool> focused: i == root.index;
+                property <bool> yes: i == 1;
+                width: max(140px * root.u, caption.preferred-width + 52px * root.u);
+                border-radius: self.height / 2;
+                // Quiet OS's buttons: glass with a hairline, solid under the
+                // remote; the answer in the warm light.
+                background: focused ? (yes ? Quiet.warm : Quiet.warm-hi)
+                    : (yes ? Quiet.warm.with-alpha(0.10) : (hit.lit ? #ffffff14 : #ffffff0b));
+                border-width: focused ? 0px : 1px;
+                border-color: yes ? Quiet.warm.with-alpha(0.28) : #d0dce21c;
+                animate background { duration: QuietMotion.t-wash; easing: QuietCurves.ease; }
+                caption := Text {
+                    width: 100%;
+                    height: 100%;
+                    text: row.label;
+                    color: answer.focused ? #15191d : (answer.yes ? Quiet.warm : #e2e5e7);
+                    font-size: 17px * root.u;
+                    font-weight: 560;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                hit := PointerTarget {
+                    radius: answer.border-radius;
+                    zone: "sheet";
+                    index: i;
+                    veil: false;
+                }
+            }
+        }
+    }
+}

@@ -79,15 +79,102 @@ OpenSubtitles v3"). A subtitle the stream carried has no provider and reads
 "Kaynakla gelen"; "Harici" is left only for an addon with no name. No addon
 is named in code: its name is read from its manifest.
 
-Ranking is by evidence, never by provider: the stream's own first; then the
-viewer's languages in order; within a language, anything the providers'
-metadata already rules out last; a hash match (the addon's `m: "h"`, or
+Ranking is by evidence, with one exception for what costs: the stream's own
+first; then the viewer's languages in order; within a language, anything the
+providers' metadata already rules out last; then the free ones before
+OpenSubtitles.com's, whose every download counts against a daily quota, and
+among those its recommended one first (below); a hash match (the addon's `m: "h"`, or
 OpenSubtitles.com's own `moviehash_match`); metadata that fits the video
 (OpenSubtitles.com's `fps` equal to the video's, one file); a release name
 sharing words with the file name; a trusted uploader and a human translation;
-then each provider's own order, the providers taking turns. Three per language
-are offered, and ones the metadata ruled out are counted apart, so they never
-push a possible one off the list.
+then each provider's own order, the providers taking turns. The free
+providers' are offered every one: a subtitle left off the list is one never
+tried. OpenSubtitles.com's are offered three a language, whatever their
+metadata says.
+
+**Recommended.** Of OpenSubtitles.com's candidates in a language, the worker
+names the one most likely to be this file's from its metadata alone, nothing
+downloaded: the file's own hash; one file; not at a frame rate that is
+plainly another; a release made from the same source as the file's name
+says (a disc against a disc, web, DVD, broadcast; read from its words, and
+none when it says two); the same picture height; the most of the file
+name's words; the video's exact rate before the 23.976 a label calls 24 (as
+the timeline tells those apart); a human translation; a trusted uploader;
+the most downloaded. One
+the metadata rules out is never recommended. Each candidate carries
+`metered` (its download counts against the quota: OpenSubtitles.com's, not
+already kept from an earlier night) and `recommended`.
+
+**A metered subtitle is fetched only with the viewer's yes, and an
+OpenSubtitles.com one is put on only by the viewer.** The automatic choice
+and its next candidates pass over every OpenSubtitles.com candidate, one
+kept from an earlier night included (it costs no download, but it is the
+viewer's to choose); the survey passes over every `metered` one and may
+check a kept one, which costs nothing.
+The status's `offer` names the recommended one in the preferred language,
+fetched or kept, while the film's own track is on or nothing is; the television
+says once "OpenSubtitles.com'da önerilen Türkçe altyazı var". The menu
+groups the subtitles under where they came from (Orijinal, Kaynakla gelen,
+each provider), names only the release, marks the recommended one with a
+star, and gives the day's downloads once, on OpenSubtitles.com's heading.
+Choosing a metered one asks "Altyazı indirilsin mi? · Bugün N indirme hakkı
+kaldı" (`remaining` in the status, from the provider), "Vazgeç" first; only
+"İndir" sends `subtitle_choose` with `confirmed: true, download: true`. A
+kept one asks too: "Bu altyazı kullanılsın mı? · İndirme hakkı
+kullanılmaz", "Vazgeç" first; "Kullan" sends `confirmed: true, download:
+false`, so a kept file gone meanwhile is asked about again, never
+downloaded on that yes. The control plane refuses any OpenSubtitles.com
+subtitle without `confirmed`, from any client, and never by its mpv track
+number. Both questions say what AutoSync made of it, or that it will time it
+once downloaded, or that it is off. Ok on a language whose rows are all of
+this kind moves to its rows instead; Ok on the one already on does nothing.
+Kept ones carry a tray-and-arrow mark (`kept`); with incompatible ones shown,
+one shown not to fit is faint, carries a struck ring and sits last in its
+group, its reason beside it when the remote is on it. The panel stays open
+after a choice; Back or Esc closes it, and a list that changes while it is
+open keeps the remote on the same subtitle. Its middle column is the
+widest, and the row the remote is on, when its name does not fit, goes round
+once at a constant speed (whole panel pixels a frame) and stops where it
+began. A fetched subtitle put on is
+said once (`chosen`): the provider, for OpenSubtitles.com "indirildi · bugün
+N hak kaldı" or "daha önce indirilmiş · indirme hakkı kullanılmadı", and
+what its timing came to, once it has settled (at most a minute on). Without it
+the control plane changes nothing. The yes is carried to the worker
+(`confirmed` in `load`), and the worker asks for it where the download is
+made: a metered file not kept answers `SUBTITLE_CONFIRMATION_REQUIRED` (409)
+without one, whoever asked. One download from the provider at a time, the
+kept file looked for again under the lock, so two loads of the same file
+spend one. The load answers `downloaded`, `remainingDownloads` and
+`quotaExhausted` as the provider has them; the control plane shows those,
+and with none left marks every metered candidate `quota-exhausted`, which the
+television does not offer to choose. A load begun before a newer choice (the
+viewer's, or a change of the preferred language) is kept but not put on.
+Every decision on the film's subtitle (the viewer's choice, a change of the
+preferred language, the automatic choice once the providers have answered)
+has a number (`turn`) carried through all it leads to -- the next candidate,
+the fall-back, the estimate -- and none of it is put on once a newer one was
+made; an automatic one's timing job carries it too, so an old refusal does
+not move on to another candidate after a newer decision. Each change of the
+subtitle on (its turn checked, mpv told, what is on written) is made whole
+before the next. A preferred language the providers were not asked for is
+asked for again, and that answer decides; the searches of a film run one
+at a time and are written in the order asked (the worker keeps one list of
+candidates a session), and the languages answered for are the last list's. A search that fails
+leaves the list as it was and is not asked again by the automatic choice;
+the viewer choosing the language again asks again. The television says each
+of these for the language preferred now, and again for a language chosen
+during the film.
+A kept OpenSubtitles.com session reads the day's quota as a login does. A failed download that was said
+yes to reads the quota again from the provider; an account already at zero
+(spent elsewhere) is taken as used up from the login, until its reset time
+or, with none said, for an hour, and the metered candidates are
+`quota-exhausted` from the start. A candidate the survey could not load is
+`failed`, and holds up nothing said of the others. Beside the
+film's own track the status lists each provider that has one in the
+language at no cost (`own_providers`: name, and whether AutoSync found it to
+fit; with AutoSync on, once the survey has answered for all), said once by
+name; an offer waiting for a yes is never also said as "nothing fits". While
+a download said yes to is under way its row is not asked about again.
 
 ## OpenSubtitles.com (`media/subtitles/opensubtitles.py`)
 
@@ -489,8 +576,9 @@ constants; a wider sample should set them.
   altyazıları göster" on, the viewer's pick stays on whatever the answer --
   a subtitle shown not to fit included: it stays on, and AutoSync is not put
   on it. Off, a pick AutoSync refuses comes off the screen (subtitles off). An automatic choice that is refused is
-  replaced by the next candidate of its language (at most three; one the
-  metadata already refused, or whose provider's quota is used up, is passed
+  replaced by the next candidate of its language (every one of it; only tries
+  timed against the film's sound are counted, three at most; one the
+  metadata already refused, a metered one, or one whose provider's quota is used up, is passed
   over without a download; a candidate that is the same file as one tried is
   skipped as REJECT_DUPLICATE).
 * **When every automatic candidate is refused, none of them is left on**
@@ -503,8 +591,8 @@ constants; a wider sample should set them.
   language is checked**, not only the first that fits: once the automatic
   choice has settled (or the film's own track was put on), the rest of the
   language's candidates are loaded and analysed one at a time, and none of
-  them is put on. The menu then says of each whether it fits. Each one costs
-  a download, which on OpenSubtitles.com counts against the quota.
+  them is put on. The menu then says of each whether it fits. A metered one
+  (OpenSubtitles.com's) is not among them: it waits for the viewer.
 * **"AutoSync uyumsuz altyazıları göster"** is the third row of the Ayarlar
   panel, "Açık" or "Kapalı" (default "Kapalı"), kept as
   `show_incompatible_subtitles` in the same file (absent in older files, and

@@ -1584,11 +1584,13 @@ impl TwoProviders {
         reply.json
     }
 
+    /// The viewer's yes given: a download of the day's quota is asked
+    /// about first, and these are what happens after it.
     fn load(&self, session: &str, candidate: &Value) -> Reply {
         self.h.call(
             "POST",
             "/media/subtitles/load",
-            Some(json!({"sessionId": session, "candidate": candidate["id"]})),
+            Some(json!({"sessionId": session, "candidate": candidate["id"], "confirmed": true})),
         )
     }
 }
@@ -1612,15 +1614,15 @@ fn both_providers_share_one_list_and_keep_their_names() {
         [
             json!([
                 "tr",
-                "opensubtitles_com",
-                "OpenSubtitles.com",
-                "provider_external"
-            ]),
-            json!([
-                "tr",
                 "opensubtitles_v3",
                 "OpenSubtitles v3",
                 "addon_external"
+            ]),
+            json!([
+                "tr",
+                "opensubtitles_com",
+                "OpenSubtitles.com",
+                "provider_external"
             ]),
         ]
     );
@@ -1714,9 +1716,11 @@ fn the_evidence_orders_them_not_the_provider() {
     t.v3();
     t.api.searches(vec![vec![hashed(802)]]);
     let second = t.prepare(&"r".repeat(32));
+    // Even hash-matched, the one that costs a download comes after the free
+    // one of its language: OpenSubtitles v3 is the one tried first.
     assert_eq!(
         providers(&second),
-        [json!("opensubtitles_com"), json!("opensubtitles_v3")]
+        [json!("opensubtitles_v3"), json!("opensubtitles_com")]
     );
 }
 

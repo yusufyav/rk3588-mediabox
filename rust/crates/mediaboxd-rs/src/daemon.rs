@@ -465,12 +465,14 @@ impl AppState {
             Request::MediaTransportHere { action } => {
                 use mediabox_core::TransportAction;
                 let moved = match action {
-                    TransportAction::SubtitleChoose { ref id } => self.subtitles.choose(id).await,
+                    TransportAction::SubtitleChoose { ref id, confirmed, download } => {
+                        self.subtitles.choose(id, confirmed, download.unwrap_or(confirmed)).await
+                    }
                     TransportAction::SubtitleAutoSync => self.subtitles.auto_sync().await,
                     TransportAction::Subtitle { id } => {
-                        let moved = self.player.transport(action).await;
-                        self.subtitles.chose_track(id).await;
-                        moved
+                        // mpv's own answer, not only that it answered.
+                        let pick = self.player.select_subtitle((id >= 0).then_some(id));
+                        self.subtitles.choose_track(id, pick).await
                     }
                     TransportAction::SubtitleDelay { .. } => {
                         self.subtitles.delay_moved();

@@ -30,6 +30,12 @@ use crate::pointer::{Aim, Zone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// Fetch the metered subtitle the "İndirilsin mi?" sheet was opened over
+    /// (`NowPlaying::pending_fetch`): the viewer said yes to the download.
+    FetchSubtitle,
+    /// Put on the kept one of the metered provider's the "kullanılsın mı?"
+    /// sheet was opened over (`NowPlaying::pending_fetch`).
+    UseSubtitle,
     /// Opens the diagnostics screen.
     OpenDiagnostics,
     /// Opens the Wi-Fi screen, and the Bluetooth one. Both are their own route

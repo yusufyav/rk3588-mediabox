@@ -291,6 +291,9 @@ struct App {
     /// The first row of each column of the film's panel that is drawn, as
     /// last painted: a pointer names a row by its place in what is drawn.
     np_menu_window: (usize, usize),
+    /// The subtitle column's rows drawn, each its place among the tracks of
+    /// the language or none for a heading; empty where there are none.
+    np_track_rows: Vec<Option<usize>>,
     /// The first option of the catalogue settings' open list that is drawn,
     /// as last painted: a pointer names an option by its place in it.
     ms_picker_window: usize,
@@ -942,6 +945,9 @@ impl App {
 
     fn close_sheet(&mut self) {
         self.sheet = None;
+        // A download asked about and not said yes to is forgotten with the
+        // question.
+        self.now.pending_fetch = None;
         self.paint();
     }
 
@@ -969,7 +975,11 @@ impl App {
                     self.paint();
                 }
                 Press::Do(action) => {
+                    // The subtitle the question was over, before closing it
+                    // forgets which.
+                    let pending = self.now.pending_fetch.take();
                     self.close_sheet();
+                    self.now.pending_fetch = pending;
                     self.run(action);
                 }
                 // Where it starts is answered; which player is next.
@@ -1873,6 +1883,13 @@ impl App {
                 let (first, track_first) = self.np_menu_window;
                 self.now.point_menu(match zone {
                     Zone::PlayerMenu => MenuTarget::Row(first + index),
+                    // A heading is no row to take.
+                    Zone::PlayerTracks if !self.np_track_rows.is_empty() => {
+                        match self.np_track_rows.get(track_first + index).copied().flatten() {
+                            Some(at) => MenuTarget::Track(at),
+                            None => return pointer::Aim::Refused,
+                        }
+                    }
                     Zone::PlayerTracks => MenuTarget::Track(track_first + index),
                     _ => MenuTarget::Delay,
                 })
@@ -6339,6 +6356,9 @@ impl App {
     /// English track it is means by pressing it; a row on the right takes that
     /// exact one.
     fn choose_in_menu(&mut self) {
+        fn track_is_on(tracks: &[screens::now_playing::Track], key: &str) -> bool {
+            tracks.iter().any(|track| track.key == key && track.selected)
+        }
         use screens::now_playing::{Menu, SPEEDS};
         let focus = self.now.menu_focus;
         match self.now.menu {
@@ -6367,6 +6387,20 @@ impl App {
                     let of_language = self.now.tracks_of_language();
                     let wanted = if self.now.menu_column == 1 {
                         of_language.get(self.now.menu_track_focus).copied()
+                    } else if subtitles {
+                        // Ok on a language takes its first that the viewer
+                        // need not choose by name; with only those, the
+                        // focus goes to its rows, to choose one there.
+                        let free = of_language.iter().copied().find(|&at| {
+                            self.now.subtitles.get(at).is_some_and(|track| !track.viewer_only)
+                        });
+                        if free.is_none() && !of_language.is_empty() {
+                            self.now.menu_column = 1;
+                            self.now.menu_track_focus = 0;
+                            self.paint();
+                            return;
+                        }
+                        free
                     } else {
                         of_language.first().copied()
                     };
@@ -6378,8 +6412,53 @@ impl App {
                     } else {
                         &mut self.now.audio
                     };
-                    let Some((id, key)) = tracks.get(index).map(|track| (track.id, track.key.clone())) else {
+                    let Some((id, key, metered, unavailable, viewer_only)) = tracks
+                        .get(index)
+                        .map(|track| (track.id, track.key.clone(), track.metered, track.unavailable, track.viewer_only))
+                    else {
                         return;
+                    };
+                    // Being downloaded: said, not asked again.
+                    let fetching = self.now.fetching.as_ref().is_some_and(|(k, since)| {
+                        *k == key && since.elapsed() < screens::now_playing::FETCH_WAIT
+                    });
+                    if subtitles && fetching && !unavailable {
+                        self.now.pill = "Altyazı indiriliyor…".into();
+                        self.now.pill_until = Some(std::time::Instant::now() + screens::now_playing::PILL_LINGER);
+                        self.paint();
+                        return;
+                    }
+                    // One that cannot be had is not chosen: what is on stays.
+                    if subtitles && unavailable {
+                        self.now.pill = "Bugünkü indirme hakkı doldu".into();
+                        self.now.pill_until = Some(std::time::Instant::now() + screens::now_playing::PILL_LINGER);
+                        self.paint();
+                        return;
+                    }
+                    // One that costs a download of the day's quota is asked
+                    // about first; nothing changes until the yes.
+                    if subtitles && metered && !key.is_empty() {
+                        let question = self.now.subtitle_fetch_question(&key);
+                        self.now.pending_fetch = Some(key);
+                        self.open_sheet(Sheet::confirm(Action::FetchSubtitle, &question));
+                        return;
+                    }
+                    // A kept one of the metered provider's costs nothing, and
+                    // is still asked about: it is put on only with a yes.
+                    if subtitles && viewer_only && !key.is_empty() {
+                        // Already on: nothing to ask, nothing sent.
+                        if track_is_on(&self.now.subtitles, &key) {
+                            return;
+                        }
+                        let question = self.now.subtitle_use_question(&key);
+                        self.now.pending_fetch = Some(key);
+                        self.open_sheet(Sheet::confirm(Action::UseSubtitle, &question));
+                        return;
+                    }
+                    let tracks = if subtitles {
+                        &mut self.now.subtitles
+                    } else {
+                        &mut self.now.audio
                     };
                     for (at, track) in tracks.iter_mut().enumerate() {
                         track.selected = at == index;
@@ -6425,6 +6504,12 @@ impl App {
                 return;
             }
             Menu::None => return,
+        }
+        // Ok chooses; the subtitle panel stays open on what was chosen, and
+        // Back or Esc is what closes it.
+        if self.now.menu == screens::now_playing::Menu::Subtitles {
+            self.paint();
+            return;
         }
         self.now.close_menu();
         self.open_controls();
@@ -9027,6 +9112,31 @@ impl App {
                 self.say("Televizyona kapatma komutu gönderiliyor…".into());
                 spawn_kodi(KodiCommand::StandbyTelevision);
             }
+            Action::FetchSubtitle => {
+                if let Some(key) = self.now.pending_fetch.take() {
+                    // What is on stays marked until the control plane says
+                    // the download is on; a second Ok on the row meanwhile
+                    // does not ask again.
+                    self.now.fetching = Some((key.clone(), std::time::Instant::now()));
+                    self.now.pill = "Altyazı indiriliyor…".into();
+                    self.now.pill_until = Some(std::time::Instant::now() + screens::now_playing::PILL_LINGER);
+                    // The panel stays open, as for any subtitle chosen: Back
+                    // or Esc closes it.
+                    self.paint();
+                    spawn_here(HereCommand::SubtitleFetch(key));
+                }
+            }
+            Action::UseSubtitle => {
+                if let Some(key) = self.now.pending_fetch.take() {
+                    // What is on stays marked until the control plane says
+                    // this one is on, as for a download.
+                    self.paint();
+                    // With the viewer's yes to this kept one, and not to a
+                    // download: gone meanwhile, it is asked about again.
+                    self.now.using = Some((key.clone(), std::time::Instant::now()));
+                    spawn_here(HereCommand::SubtitleUse(key));
+                }
+            }
             Action::RestartPlayer => {
                 self.say("Oynatıcı yeniden başlatılıyor…".into());
                 spawn_kodi(KodiCommand::RestartPlayer);
@@ -10439,8 +10549,35 @@ impl App {
                     Sheet::Confirm { action: Action::Shutdown, .. } => "power",
                     _ => "",
                 };
-                window.set_sheet_kind(if power.is_empty() { "confirm" } else { "power-confirm" }.into());
                 window.set_sheet_index(i32::from(*yes));
+                // A download is not a loss: said as what it does, not in red.
+                let fetch = matches!(sheet, Sheet::Confirm { action: Action::FetchSubtitle, .. });
+                let use_kept = matches!(sheet, Sheet::Confirm { action: Action::UseSubtitle, .. });
+                // Under Quiet OS a subtitle's question is its own scene
+                // (quiet/question.slint): the question, then the release it
+                // is about, then what it costs, each on its line.
+                let quiet = self.layout == layout::Layout::Quiet;
+                let kind = match (power.is_empty(), fetch, use_kept, quiet) {
+                    (false, ..) => "power-confirm",
+                    (true, true, _, true) => "subtitle-fetch",
+                    (true, _, true, true) => "subtitle-use",
+                    _ => "confirm",
+                };
+                window.set_sheet_kind(kind.into());
+                if kind.starts_with("subtitle-") {
+                    let question = sheet.title();
+                    let (title, note) = question.split_once(" · ").unwrap_or((question.as_str(), ""));
+                    window.set_sheet_title(title.into());
+                    window.set_sheet_note(note.into());
+                    let detail = self
+                        .now
+                        .pending_fetch
+                        .as_ref()
+                        .and_then(|key| self.now.subtitles.iter().find(|track| track.key == *key))
+                        .map(|track| format!("{} · {}", track.group, track.name))
+                        .unwrap_or_default();
+                    window.set_sheet_detail(detail.into());
+                }
                 set_sheet_rows(window, vec![
                     SheetRow {
                         label: "Vazgeç".into(),
@@ -10449,9 +10586,9 @@ impl App {
                         mark: "".into(),
                     },
                     SheetRow {
-                        label: "Evet".into(),
+                        label: if fetch { "İndir" } else if use_kept { "Kullan" } else { "Evet" }.into(),
                         hint: "".into(),
-                        tone: "bad".into(),
+                        tone: if fetch || use_kept { "" } else { "bad" }.into(),
                         mark: power.into(),
                     },
                 ]);
@@ -10811,6 +10948,7 @@ impl App {
         // Four English audio tracks are one row saying "English" and four rows
         // beside it, not four rows all saying the same word.
         let settings_groups = if now.menu == Menu::Settings { self.player_groups() } else { Vec::new() };
+        let mut track_rows: Vec<Option<usize>> = Vec::new();
         let tracks_all: Vec<MenuRow> = if now.menu == Menu::Settings {
             settings_groups
                 .get(now.menu_focus)
@@ -10820,10 +10958,58 @@ impl App {
                             label: row.label.clone().into(),
                             detail: row.detail.clone().into(),
                             active: row.active,
+                            kept: false,
+                            header: false,
+                            star: false,
+                            bad: false,
                         })
                         .collect()
                 })
                 .unwrap_or_default()
+        } else if now.menu == Menu::Subtitles {
+            // Under the heading of where they came from, each row only what
+            // tells it from the others: the release, a star on the
+            // provider's pick, the tray on one kept from before.
+            let mut rows = Vec::new();
+            let mut map = Vec::new();
+            let tracks = now.tracks();
+            let order = now.tracks_of_language();
+            for (at, index) in order.iter().enumerate() {
+                let track = &tracks[*index];
+                if at == 0 || tracks[order[at - 1]].group != track.group {
+                    let metered = order
+                        .iter()
+                        .map(|i| &tracks[*i])
+                        .any(|t| t.group == track.group && (t.metered || t.viewer_only));
+                    let heading = match (metered, now.subtitle_remaining) {
+                        (true, Some(0)) => format!("{} · bugünkü hak doldu", track.group),
+                        (true, Some(left)) => format!("{} · {left} indirme hakkı", track.group),
+                        _ => track.group.clone(),
+                    };
+                    rows.push(MenuRow {
+                        label: heading.into(),
+                        detail: "".into(),
+                        active: false,
+                        kept: false,
+                        header: true,
+                        star: false,
+                        bad: false,
+                    });
+                    map.push(None);
+                }
+                rows.push(MenuRow {
+                    label: track.name.clone().into(),
+                    detail: "".into(),
+                    active: track.selected,
+                    kept: track.kept,
+                    header: false,
+                    star: track.recommended,
+                    bad: !track.refusal.is_empty(),
+                });
+                map.push(Some(at));
+            }
+            track_rows = map;
+            rows
         } else {
             now.tracks_of_language()
                 .into_iter()
@@ -10832,15 +11018,25 @@ impl App {
                     label: track.detail.clone().into(),
                     detail: "".into(),
                     active: track.selected,
+                    kept: track.kept,
+                    header: false,
+                    star: false,
+                    bad: false,
                 })
                 .collect()
+        };
+        // Where the remote is among the rows drawn: headings are not stops.
+        let track_focus = if track_rows.is_empty() {
+            now.menu_track_focus
+        } else {
+            track_rows.iter().position(|row| *row == Some(now.menu_track_focus)).unwrap_or(0)
         };
         // Long columns scroll: only what fits is drawn, and the focus is
         // given relative to it.
         let pinned = self.pointer.shown();
         let track_first = self.windows.first(
             pointer::Zone::PlayerTracks,
-            screens::now_playing::menu_window(tracks_all.len(), now.menu_track_focus),
+            screens::now_playing::menu_window(tracks_all.len(), track_focus),
             tracks_all.len(),
             screens::now_playing::MENU_VISIBLE,
             pinned,
@@ -10859,6 +11055,10 @@ impl App {
                     label: lead.into(),
                     detail: "".into(),
                     active: !tracks.iter().any(|track| track.selected),
+                    kept: false,
+                    header: false,
+                    star: false,
+                    bad: false,
                 });
             }
             rows.extend(names.iter().map(|name| {
@@ -10868,6 +11068,10 @@ impl App {
                     active: tracks
                         .iter()
                         .any(|track| track.selected && track.label == *name),
+                    kept: false,
+                    header: false,
+                    star: false,
+                    bad: false,
                 }
             }));
             rows
@@ -10900,6 +11104,10 @@ impl App {
                         .into(),
                         detail: "".into(),
                         active: (value - now.speed).abs() < 0.01,
+                        kept: false,
+                        header: false,
+                        star: false,
+                        bad: false,
                     })
                     .collect(),
                 None,
@@ -10914,6 +11122,10 @@ impl App {
                         label: group.label().into(),
                         detail: "".into(),
                         active: false,
+                        kept: false,
+                        header: false,
+                        star: false,
+                        bad: false,
                     })
                     .collect(),
                 None,
@@ -10927,6 +11139,10 @@ impl App {
                         label: (*label).into(),
                         detail: "".into(),
                         active: index == 0,
+                        kept: false,
+                        header: false,
+                        star: false,
+                        bad: false,
                     })
                     .collect(),
                 None,
@@ -10943,9 +11159,16 @@ impl App {
         window.set_np_menu_above(first > 0);
         window.set_np_menu_below(first + screens::now_playing::MENU_VISIBLE < rows.len());
         let rows: Vec<MenuRow> = rows.into_iter().skip(first).take(screens::now_playing::MENU_VISIBLE).collect();
-        window.set_np_menu_tracks(slint::ModelRc::new(slint::VecModel::from(tracks_shown)));
-        window.set_np_menu_track_focus(now.menu_track_focus as i32 - track_first as i32);
-        window.set_np_menu(name.into());
+        // In the model it has: a new one makes every row again, and the
+        // name the remote is on would start its round over at each status.
+        if !refresh(&window.get_np_menu_tracks(), &tracks_shown) {
+            window.set_np_menu_tracks(slint::ModelRc::new(slint::VecModel::from(tracks_shown)));
+        }
+        window.set_np_menu_track_focus(track_focus as i32 - track_first as i32);
+        self.np_track_rows = track_rows;
+        // A question over the panel stands alone: the panel is back, where
+        // it was, once it is answered.
+        window.set_np_menu(if self.sheet.is_some() { "" } else { name }.into());
         window.set_np_menu_title(
             match now.menu {
                 Menu::Subtitles => "Altyazılar",
@@ -10957,7 +11180,9 @@ impl App {
             }
             .into(),
         );
-        window.set_np_menu_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        if !refresh(&window.get_np_menu_rows(), &rows) {
+            window.set_np_menu_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        }
         window.set_np_menu_focus(now.menu_focus as i32 - first as i32);
         window.set_np_menu_column(now.menu_column as i32);
         let (side_label, side_value) = side.unwrap_or_default();
@@ -11930,6 +12155,7 @@ impl App {
             windows: pointer::Windows::default(),
             views: pointer::Views::default(),
             np_menu_window: (0, 0),
+            np_track_rows: Vec::new(),
             ms_picker_window: 0,
             handed_over: false,
             shelves: Vec::new(),
@@ -12343,6 +12569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(window) = app.window.upgrade() {
                     let (_, _, hz) = platform::active_mode();
                     window.global::<QuietMotion>().set_slow_panel(hz > 0 && hz <= 30);
+                    window.global::<QuietMotion>().set_panel_hz(if hz > 0 { hz as i32 } else { 60 });
                 }
             });
         },
@@ -13575,6 +13802,11 @@ enum HereCommand {
     SeekTo(u64),
     Subtitle(i64),
     SubtitleChoose(String),
+    /// An OpenSubtitles.com subtitle, with the viewer's yes to its download.
+    SubtitleFetch(String),
+    /// A kept OpenSubtitles.com subtitle, with the viewer's yes to it and not
+    /// to a download.
+    SubtitleUse(String),
     SubtitleAutoSync,
     Audio(i64),
     SubtitleDelay(f64),
@@ -13907,6 +14139,16 @@ fn spawn_here(command: HereCommand) {
             HereCommand::SubtitleChoose(id) => {
                 client
                     .transport_here(serde_json::json!({"subtitle_choose": {"id": id}}))
+                    .await
+            }
+            HereCommand::SubtitleFetch(id) => {
+                client
+                    .transport_here(serde_json::json!({"subtitle_choose": {"id": id, "confirmed": true, "download": true}}))
+                    .await
+            }
+            HereCommand::SubtitleUse(id) => {
+                client
+                    .transport_here(serde_json::json!({"subtitle_choose": {"id": id, "confirmed": true, "download": false}}))
                     .await
             }
             HereCommand::SubtitleAutoSync => {

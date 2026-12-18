@@ -41,6 +41,14 @@
 //!
 //! With "Otomatik eşitleme" on, every fetched subtitle in the preferred
 //! language is checked, not only the first that fits (`survey`).
+//!
+//! And one about what costs: a subtitle whose download counts against a
+//! provider's daily quota (`metered`: OpenSubtitles.com's, not kept from an
+//! earlier night) is never fetched on the box's own account -- not by the
+//! automatic choice, not by the survey. The worker names the one of them
+//! most likely to be this file's (`recommended`); the panel says it is
+//! there, and it is fetched only when the viewer chooses it and says yes to
+//! the download (`choose` with `confirmed`).
 
 use crate::media::MediaClient;
 use crate::player::PlayerManager;
@@ -172,9 +180,24 @@ pub struct Candidate {
     pub metadata: Option<(Eligibility, Option<String>)>,
     /// Why it cannot be had now ("quota-exhausted"), if it cannot.
     pub unavailable: Option<String>,
+    /// Loading it spends a download of a provider's daily quota.
+    pub metered: bool,
+    /// The provider's subtitle most likely to be this file's, by its
+    /// metadata alone.
+    pub recommended: bool,
 }
 
+/// The provider whose every download counts against a daily quota.
+const METERED_PROVIDER: &str = "opensubtitles_com";
+
 impl Candidate {
+    /// Put on only by the viewer: what the metered provider found, kept from
+    /// an earlier night or not. The automatic choice never takes it; it is
+    /// offered (`offer`) and chosen from the menu.
+    fn needs_viewer(&self) -> bool {
+        self.metered || self.provider.as_deref() == Some(METERED_PROVIDER)
+    }
+
     fn from_worker(value: &Value) -> Option<Self> {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
         let metadata = value.get("eligibility").and_then(|verdict| {
@@ -195,6 +218,13 @@ impl Candidate {
             provider_name: text("providerName"),
             metadata: metadata.filter(|(result, _)| *result != Eligibility::AcceptTimelineCompatible),
             unavailable: text("unavailable"),
+            // A worker that does not say is taken at its provider: what
+            // OpenSubtitles.com finds costs a download unless said otherwise.
+            metered: value
+                .get("metered")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| text("provider").as_deref() == Some(METERED_PROVIDER)),
+            recommended: value.get("recommended").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 
@@ -264,6 +294,9 @@ struct Loaded {
     key: String,
     url: String,
     mpv: i64,
+    /// An OpenSubtitles.com file: put on only with the viewer's yes. Kept
+    /// with the track, as a later search may no longer list its candidate.
+    viewer: bool,
     /// When its last line ends, in seconds, as the worker read it.
     last: Option<f64>,
 }
@@ -301,6 +334,27 @@ struct Film {
     /// (name, state): `not-configured`, `quota-exhausted`, `suspended`,
     /// `failed`. Ones that answered are not listed.
     providers: Vec<(String, String)>,
+    /// How many downloads the metered provider has left today, as it last
+    /// said; None when it has not said.
+    remaining: Option<i64>,
+    /// The languages the providers were asked for, and what they were asked
+    /// about, so a preferred language outside them is asked again.
+    searched: Vec<String>,
+    /// Languages a search failed for, not asked again by the automatic
+    /// choice; a language the viewer chooses is asked again.
+    unanswered: Vec<String>,
+    asked: Option<(Option<mediabox_core::WatchRef>, Option<u64>)>,
+    /// The fetched subtitle put on last: how many have been (each put-on its
+    /// own, for the interface to say once), and for the metered provider's
+    /// whether that put-on downloaded it (`downloaded`) or found it kept
+    /// (`kept`) -- of that choice, not of an earlier one of the same file.
+    chosen_seq: u64,
+    chosen_had: Option<String>,
+    /// Counts what decided the subtitle: the viewer's every choice and a
+    /// change of the preferred language each move it on. A load or a choice
+    /// begun at an older count is not put on when it ends: a newer decision
+    /// was made meanwhile.
+    turn: u64,
 }
 
 /// What the automatic choice comes to.
@@ -331,6 +385,19 @@ pub struct Subtitles {
     /// `Film::loaded`: nothing is stopped between the two, which would leave
     /// a track in the player that is nobody's.
     adding: tokio::sync::Mutex<()>,
+    /// One change of the subtitle on at a time: its turn checked, mpv told,
+    /// and what is on written, with nothing of another choice between.
+    selecting: tokio::sync::Mutex<()>,
+    /// The viewer's subtitle requests, one at a time in the order they
+    /// came (tokio's mutex is first come, first served): each is checked,
+    /// put to mpv and written before the next is looked at, so the later
+    /// of two is the one that stands, and a refused or failed one leaves
+    /// the next to find the decision as it was.
+    viewer: tokio::sync::Mutex<()>,
+    /// One search of the providers at a time, for the worker keeps one list
+    /// of candidates per session: the answers are written in the order the
+    /// searches were asked.
+    searching: tokio::sync::Mutex<()>,
 }
 
 /// What a film has still to be told of the settings (`Subtitles::catch_up`).
@@ -383,6 +450,9 @@ impl Subtitles {
             turns: tokio::sync::watch::Sender::new(0),
             telling: tokio::sync::Mutex::default(),
             adding: tokio::sync::Mutex::default(),
+            selecting: tokio::sync::Mutex::default(),
+            viewer: tokio::sync::Mutex::default(),
+            searching: tokio::sync::Mutex::default(),
         })
     }
 
@@ -451,14 +521,23 @@ impl Subtitles {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        let searching = self.searching.lock().await;
         let preferences = self.preferences();
-        if let Some(watch) = watch.as_ref() {
+        // Asked again for a language another search has answered for since:
+        // that answer is the one decided on.
+        let answered = preferences.language.as_ref().is_some_and(|language| {
+            self.with_film(number, |film| film.searched.contains(language)).unwrap_or(false)
+        });
+        if let Some(watch) = watch.as_ref().filter(|_| !answered) {
             let mut languages: Vec<String> = preferences.language.iter().cloned().collect();
             for fallback in ["tr", "en"] {
                 if !languages.iter().any(|code| code == fallback) {
                     languages.push(fallback.into());
                 }
             }
+            self.with_film(number, |film| {
+                film.asked = Some((Some(watch.clone()), duration));
+            });
             let body = json!({
                 "sessionId": session,
                 "type": watch.kind,
@@ -494,23 +573,58 @@ impl Subtitles {
                         }
                         film.candidates = candidates;
                         film.providers = providers;
+                        film.remaining = remaining_downloads(&answer);
+                        // What the list now answers for.
+                        film.searched = languages.clone();
+                        film.unanswered.clear();
                     });
                 }
-                Err(error) => eprintln!("mediaboxd-rs: film {number}: no external subtitles: {error}"),
+                Err(error) => {
+                    eprintln!("mediaboxd-rs: film {number}: no external subtitles: {error}");
+                    // Not answered: the list stays what it answered for; the
+                    // automatic choice does not ask again for these.
+                    self.with_film(number, |film| film.unanswered = languages.clone());
+                }
             }
         }
 
-        let (manual, candidates) = match self.with_film(number, |film| (film.manual, usable(film))) {
-            Some(found) => found,
-            None => return,
+        drop(searching);
+        // Chosen by the viewer while the providers were asked: that stands.
+        // A preferred language changed meanwhile was put on with what was
+        // known then; this decision, with the candidates found, is newer.
+        let Some(Some(turn)) = self.with_film(number, |film| {
+            (!film.manual).then(|| {
+                film.turn += 1;
+                film.turn
+            })
+        }) else {
+            return;
         };
-        if manual {
+        // The search took its time: what is wanted, and what the file
+        // carries, as they are now. A language chosen meanwhile that the
+        // providers were not asked for is asked for now, and decided then.
+        let preferences = self.preferences();
+        if watch.is_some()
+            && let Some(language) = preferences.language.clone()
+            && self
+                .with_film(number, |film| !film.searched.contains(&language) && !film.unanswered.contains(&language))
+                .unwrap_or(false)
+        {
+            let this = Arc::clone(&self);
+            spawn_settle(this, number, session, watch, duration);
             return;
         }
+        let fresh = self.player.tracks().await;
+        if !fresh.is_empty() {
+            tracks = fresh;
+        }
+        let Some(candidates) = self.with_film(number, |film| (film.turn == turn).then(|| usable(film))).flatten() else {
+            return;
+        };
         let choice = auto_choice(&preferences, &tracks, &candidates);
         // An external choice surveys the rest once it has settled.
         let external = matches!(choice, Choice::External(_));
-        self.apply(number, choice).await;
+        self.apply(number, choice, turn).await;
         if !external {
             spawn_survey(Arc::clone(&self), number);
         }
@@ -520,101 +634,218 @@ impl Subtitles {
     /// "Otomatik eşitleme" on, have it checked and timed. One that cannot be
     /// had (the provider's quota, the network) is passed over for the next
     /// of its language, as a refused one is.
-    async fn try_external(self: &Arc<Self>, number: u64, id: String) {
+    async fn try_external(self: &Arc<Self>, number: u64, id: String, turn: u64) {
         let mut id = id;
         loop {
+            if !self.current(number, turn) {
+                return;
+            }
+            // Never the automatic choice's, whoever passed it here.
+            if self
+                .with_film(number, |film| film.candidates.iter().any(|c| c.id == id && c.needs_viewer()))
+                .unwrap_or(true)
+            {
+                eprintln!("mediaboxd-rs: film {number}: subtitle {id} is the viewer's to choose; not put on automatically");
+                self.fall_back(number, turn).await;
+                return;
+            }
             self.with_film(number, |film| film.tried.push(id.clone()));
-            if self.put_on(number, &id).await {
+            if self.put_on(number, &id, false, turn).await {
                 if self.preferences().auto_sync() {
-                    spawn_timing(Arc::clone(self), number, id, true);
+                    spawn_timing(Arc::clone(self), number, id, Some(turn));
                 }
                 return;
             }
             let next = self
                 .with_film(number, |film| {
-                    if film.manual {
+                    if film.manual || film.turn != turn {
                         return None;
                     }
                     next_candidate(&film.candidates, &film.tried, &film.timing, &id)
                 })
                 .flatten();
+            if self.with_film(number, |film| film.turn != turn).unwrap_or(true) {
+                return;
+            }
             match next {
                 Some(next) => id = next,
                 None => {
-                    self.fall_back(number).await;
+                    self.fall_back(number, turn).await;
                     return;
                 }
             }
         }
     }
 
-    /// Load (if need be) and select one external candidate.
-    async fn put_on(&self, number: u64, id: &str) -> bool {
-        let Some(loaded) = self.load(number, id).await else {
+    /// Whether `turn` is still what decides the film's subtitle: nothing
+    /// was chosen, nor the preferred language changed, since.
+    fn current(&self, number: u64, turn: u64) -> bool {
+        self.with_film(number, |film| film.turn == turn).unwrap_or(false)
+    }
+
+    /// Load (if need be) and select one external candidate. `confirmed`
+    /// carries the viewer's yes to a download of the daily quota. `turn` is
+    /// the decision it belongs to: not put on when something newer was
+    /// decided while it was being had.
+    async fn put_on(&self, number: u64, id: &str, confirmed: bool, turn: u64) -> bool {
+        let Some((loaded, downloaded)) = self.load(number, id, confirmed).await else {
             return false;
         };
+        let _selecting = self.selecting.lock().await;
+        if self.with_film(number, |film| film.turn != turn).unwrap_or(true) {
+            eprintln!("mediaboxd-rs: film {number}: subtitle {id} loaded after another choice; kept, not put on");
+            return false;
+        }
         let applied = self.with_film(number, |film| film.timing.get(id).cloned()).flatten();
-        self.player.select_subtitle(Some(loaded.mpv)).await;
-        let delay = applied.filter(|timing| timing.state == "applied").map_or(0.0, |timing| timing.offset);
-        self.player.subtitle_timing(delay, 1.0).await;
+        // mpv did not take it (the track gone): nothing is said to be on.
+        if !self.player.select_subtitle(Some(loaded.mpv)).await {
+            eprintln!("mediaboxd-rs: film {number}: mpv did not put subtitle {id} on");
+            return false;
+        }
+        // A delay AutoSync worked out before (in the background, for a kept
+        // one) is put on with it, as one worked out after would be.
+        let ready = applied.as_ref().is_some_and(|timing| timing.state == "ready") && self.preferences().auto_sync();
+        let delay = applied
+            .as_ref()
+            .filter(|timing| timing.state == "applied" || ready)
+            .map_or(0.0, |timing| timing.offset);
+        let timed = self.player.subtitle_timing(delay, 1.0).await;
+        // "applied" says the delay is on: only when mpv took it.
+        if let Some(timing) = applied.filter(|timing| timing.state == "applied" || ready) {
+            let state = if timed { "applied" } else { "ready" };
+            if timing.state != state {
+                self.set_timing(number, id, Timing { state: state.into(), ..timing });
+            }
+        }
+        // A newer decision made while mpv was told: that one's selection is
+        // what stands, and it writes its own.
         self.with_film(number, |film| {
+            if film.turn != turn {
+                return false;
+            }
             film.selected = Some(id.to_owned());
             film.manual_delay = false;
             film.nothing_for = None;
             film.own_for = None;
             film.untimed = None;
-        });
-        true
+            film.chosen_seq += 1;
+            let metered = film
+                .candidates
+                .iter()
+                .any(|c| c.id == id && c.provider.as_deref() == Some(METERED_PROVIDER));
+            film.chosen_had = metered.then(|| if downloaded { "downloaded" } else { "kept" }.to_string());
+            true
+        })
+        .unwrap_or(false)
     }
 
-    async fn load(&self, number: u64, id: &str) -> Option<Loaded> {
+    /// The subtitle in mpv, and whether this call downloaded it.
+    async fn load(&self, number: u64, id: &str, confirmed: bool) -> Option<(Loaded, bool)> {
         if let Some(loaded) = self.with_film(number, |film| film.loaded.get(id).cloned()).flatten() {
-            return Some(loaded);
+            return Some((loaded, false));
         }
         let (session, candidate) = self.with_film(number, |film| {
             (film.session.clone(), film.candidates.iter().find(|c| c.id == id).cloned())
         })?;
         let candidate = candidate?;
-        let answer = match self.media.subtitles_load(&session, id).await {
+        let answer = match self.media.subtitles_load(&session, id, confirmed).await {
             Ok(answer) => answer,
             Err(error) => {
                 eprintln!("mediaboxd-rs: film {number}: subtitle {id} not loaded: {error}");
-                // The provider's quota is used up: said beside it, not retried.
-                if error.to_string().contains("SUBTITLE_QUOTA_EXHAUSTED") {
-                    self.with_film(number, |film| {
+                let error = error.to_string();
+                self.with_film(number, |film| {
+                    // The provider's quota is used up: said beside every one
+                    // still to be downloaded, not retried.
+                    if error.contains("SUBTITLE_QUOTA_EXHAUSTED") {
+                        film.remaining = Some(0);
+                        quota_spent(film);
                         if let Some(candidate) = film.candidates.iter_mut().find(|c| c.id == id) {
                             candidate.unavailable = Some("quota-exhausted".into());
                         }
-                    });
+                    }
+                    // What was kept is no longer: it costs a download again.
+                    if error.contains("SUBTITLE_CONFIRMATION_REQUIRED")
+                        && let Some(candidate) = film.candidates.iter_mut().find(|c| c.id == id)
+                    {
+                        candidate.metered = true;
+                        // And with the day's used up, it cannot be had at all.
+                        if film.remaining == Some(0) {
+                            candidate.unavailable = Some("quota-exhausted".into());
+                        }
+                    }
+                });
+                // A download may have been spent before the file failed (its
+                // link, its text): the quota as the provider has it now.
+                if confirmed && candidate.provider.as_deref() == Some(METERED_PROVIDER) {
+                    if let Ok(providers) = self.media.subtitles_providers().await {
+                        let left = remaining_downloads(&providers);
+                        self.with_film(number, |film| {
+                            if left.is_some() {
+                                film.remaining = left;
+                            }
+                            if left == Some(0) {
+                                quota_spent(film);
+                            }
+                        });
+                    }
                 }
                 return None;
             }
         };
+        // The quota as the provider says it is now, whatever became of the
+        // file: a download spent is spent even if mpv will not take it.
+        self.with_film(number, |film| {
+            if let Some(left) = answer.get("remainingDownloads").and_then(Value::as_i64) {
+                film.remaining = Some(left);
+            }
+            if let Some(candidate) = film.candidates.iter_mut().find(|c| c.id == id)
+                && answer.get("downloaded").is_some()
+            {
+                // Kept by the worker now: the next load asks nothing of it.
+                candidate.metered = false;
+            }
+            if answer.get("quotaExhausted").and_then(Value::as_bool) == Some(true) || film.remaining == Some(0) {
+                quota_spent(film);
+            }
+        });
         let url = answer.get("url").and_then(Value::as_str)?.to_owned();
         let key = answer.get("key").and_then(Value::as_str)?.to_owned();
+        let downloaded = answer.get("downloaded").and_then(Value::as_bool).unwrap_or(false);
         let title = title_for(&candidate);
         let _whole = self.adding.lock().await;
         // Waited for while the next film began: this is not a file of its.
         if self.player.film() != number {
             return None;
         }
+        // Added meanwhile by another load of the same subtitle (the survey,
+        // the viewer): that one track, not a second.
+        if let Some(loaded) = self.with_film(number, |film| film.loaded.get(id).cloned()).flatten() {
+            return Some((loaded, downloaded));
+        }
         let mpv = self
             .player
             .sub_add(&url, &title, candidate.language.as_deref())
             .await?;
         let last = answer.get("lastCue").and_then(Value::as_f64);
-        let loaded = Loaded { key, url, mpv, last };
+        let loaded = Loaded { key, url, mpv, last, viewer: candidate.needs_viewer() };
         self.with_film(number, |film| {
             film.loaded.insert(id.to_owned(), loaded.clone());
+            // Could not be had once; had now, it can be timed.
+            if film.timing.get(id).is_some_and(|t| t.state == "failed") {
+                film.timing.remove(id);
+            }
         })?;
-        Some(loaded)
+        Some((loaded, downloaded))
     }
 
     // ---------------------------------------------------------- the timing
 
     /// Ask the worker where this subtitle's lines go, and put the answer into
     /// effect if it is still the one on and its delay is still nobody's.
-    async fn time(self: Arc<Self>, number: u64, id: String, automatic: bool) {
+    /// `automatic` is the turn of the automatic decision that put it on, or
+    /// None for one the viewer chose or one only checked: a refused one
+    /// moves on to the next candidate only while that decision stands.
+    async fn time(self: Arc<Self>, number: u64, id: String, automatic: Option<u64>) {
         let Some(key) = self
             .with_film(number, |film| film.loaded.get(&id).map(|l| l.key.clone()))
             .flatten()
@@ -624,7 +855,7 @@ impl Subtitles {
         let Some(session) = self.with_film(number, |film| film.session.clone()) else {
             return;
         };
-        if automatic {
+        if automatic.is_some() {
             // The same file as one already tried, under another addon's id:
             // it was answered once and the answer would be the same.
             let twin = self
@@ -685,7 +916,10 @@ impl Subtitles {
                 }
                 match self.media.subtitles_job(&job_id).await {
                     Ok(next) => job = next,
-                    Err(_) => return,
+                    Err(_) => {
+                        self.set_timing(number, &id, Timing { state: "failed".into(), scale: 1.0, ..Timing::default() });
+                        return;
+                    }
                 }
             }
             match job.get("state").and_then(Value::as_str) {
@@ -712,7 +946,7 @@ impl Subtitles {
         });
     }
 
-    async fn settled(self: &Arc<Self>, number: u64, id: &str, job: &Value, automatic: bool) {
+    async fn settled(self: &Arc<Self>, number: u64, id: &str, job: &Value, automatic: Option<u64>) {
         // Only ever a delay: the worker answers nothing else for a subtitle
         // it accepted, and nothing at all for one it did not.
         let delay = job
@@ -723,39 +957,53 @@ impl Subtitles {
         let Some(delay) = delay else {
             self.set_timing(number, id, timing_from(job, "rejected"));
             self.move_on(number, id, automatic).await;
-            self.withdraw(number, id).await;
+            self.withdraw(number, Some(id)).await;
             return;
         };
         let timing = Timing { offset: delay, scale: 1.0, ..timing_from(job, "applied") };
+        // Put on with the subtitle's changes held: one put on meanwhile is not
+        // given this one's delay.
+        let _selecting = self.selecting.lock().await;
         let (on, by_hand, requested) = self
             .with_film(number, |film| (film.selected.as_deref() == Some(id), film.manual_delay, film.requested))
             .unwrap_or((false, true, false));
         // Turned off while it was being worked out: kept, and put on only
         // when asked for.
         let allowed = self.preferences().auto_sync() || requested;
-        if on && !by_hand && allowed {
-            self.player.subtitle_timing(timing.offset, 1.0).await;
-        }
-        let state = if on && !by_hand && allowed { "applied" } else { "ready" };
+        // "applied" only when mpv took the delay; otherwise it is still ready.
+        let applied = on && !by_hand && allowed && self.player.subtitle_timing(timing.offset, 1.0).await;
+        let state = if applied { "applied" } else { "ready" };
         self.set_timing(number, id, Timing { state: state.into(), ..timing });
-        if automatic {
+        if automatic.is_some() {
             spawn_survey(Arc::clone(self), number);
         }
     }
 
     /// With "AutoSync uyumsuz altyazıları göster" off, a subtitle AutoSync
     /// refused is not left on the screen, whoever put it on.
-    async fn withdraw(&self, number: u64, id: &str) {
+    /// `id`, or whatever is on when None -- read with the subtitle's changes
+    /// held, so one put on meanwhile is the one looked at.
+    async fn withdraw(&self, number: u64, id: Option<&str>) {
         if self.preferences().show_incompatible() {
             return;
         }
+        // Looked at again with the subtitle's changes held: one chosen
+        // meanwhile is not taken off for this one.
+        let _selecting = self.selecting.lock().await;
         let on = self
-            .with_film(number, |film| film.selected.as_deref() == Some(id) && incompatible(film.timing.get(id)))
-            .unwrap_or(false);
-        if on {
+            .with_film(number, |film| {
+                let selected = film.selected.clone()?;
+                let off = id.is_none_or(|id| id == selected) && incompatible(film.timing.get(&selected));
+                off.then_some(selected)
+            })
+            .flatten();
+        if let Some(id) = on {
             eprintln!("mediaboxd-rs: film {number}: subtitle {id} is incompatible, taken off");
-            self.player.select_subtitle(None).await;
-            self.with_film(number, |film| film.selected = Some("off".into()));
+            if self.player.select_subtitle(None).await {
+                self.with_film(number, |film| film.selected = Some("off".into()));
+            } else {
+                eprintln!("mediaboxd-rs: film {number}: mpv did not take the refused subtitle off");
+            }
         }
     }
 
@@ -781,6 +1029,7 @@ impl Subtitles {
                     .find(|c| {
                         c.language.as_deref() == Some(language.as_str())
                             && c.unavailable.is_none()
+                            && !c.metered
                             && !film.timing.contains_key(&c.id)
                             && !film.tried.contains(&c.id)
                             && !skipped.contains(&c.id)
@@ -793,9 +1042,12 @@ impl Subtitles {
                 Some((true, Some(_))) => tokio::time::sleep(POLL).await,
                 Some((false, Some(id))) => {
                     eprintln!("mediaboxd-rs: film {number}: checking subtitle {id} as well");
-                    if self.load(number, &id).await.is_some() {
-                        Arc::clone(&self).time(number, id, false).await;
+                    if self.load(number, &id, false).await.is_some() {
+                        Arc::clone(&self).time(number, id, None).await;
                     } else {
+                        // Answered, if not as hoped: it holds up nothing said
+                        // of the others.
+                        self.set_timing(number, &id, Timing { state: "failed".into(), scale: 1.0, ..Timing::default() });
                         skipped.push(id);
                     }
                 }
@@ -806,12 +1058,14 @@ impl Subtitles {
     /// A timing nobody could find, or a subtitle that does not fit this film:
     /// an automatic choice moves on to the next of its language; one the
     /// viewer made stays exactly as it is, untimed.
-    async fn move_on(self: &Arc<Self>, number: u64, id: &str, automatic: bool) {
-        if !automatic {
+    async fn move_on(self: &Arc<Self>, number: u64, id: &str, automatic: Option<u64>) {
+        let Some(turn) = automatic else {
             return;
-        }
+        };
+        // Only while the decision that put it on stands: a newer one (the
+        // viewer's, or another language) is not undone by an old answer.
         let Some(Some(next)) = self.with_film(number, |film| {
-            if film.manual || film.selected.as_deref() != Some(id) {
+            if film.manual || film.turn != turn || film.selected.as_deref() != Some(id) {
                 return None;
             }
             Some(next_candidate(&film.candidates, &film.tried, &film.timing, id))
@@ -821,9 +1075,9 @@ impl Subtitles {
         match next {
             Some(next) => {
                 eprintln!("mediaboxd-rs: film {number}: subtitle {id} does not fit, trying {next}");
-                self.try_external(number, next).await;
+                self.try_external(number, next, turn).await;
             }
-            None => self.fall_back(number).await,
+            None => self.fall_back(number, turn).await,
         }
     }
 
@@ -833,7 +1087,7 @@ impl Subtitles {
     /// could put at an estimate enough of its windows agree on, timed at it,
     /// else -- only with "AutoSync uyumsuz altyazıları göster" on -- one
     /// whose fit could not be told (untimed, as it came), else nothing.
-    async fn fall_back(self: &Arc<Self>, number: u64) {
+    async fn fall_back(self: &Arc<Self>, number: u64, turn: u64) {
         // The automatic choice is over: the rest of the language is checked.
         spawn_survey(Arc::clone(self), number);
         let show = self.preferences().show_incompatible();
@@ -851,7 +1105,7 @@ impl Subtitles {
                 .collect();
             let undecided: Vec<(String, Option<f64>)> =
                 open.iter().filter(|_| show).map(|id| ((*id).clone(), last(id))).collect();
-            (film.manual, estimated, undecided)
+            (film.manual || film.turn != turn, estimated, undecided)
         }) else {
             return;
         };
@@ -870,13 +1124,16 @@ impl Subtitles {
             None
         };
         let tracks = self.player.tracks().await;
+        if !self.current(number, turn) {
+            return;
+        }
         let preferences = self.preferences();
         let own = fallback_choice(&preferences, &tracks);
         if !matches!(own, Choice::Embedded(_))
             && preferences.auto_sync()
             && let Some(id) = undecided_to_show(&estimated, duration)
         {
-            self.time_at_estimate(number, &id).await;
+            self.time_at_estimate(number, &id, turn).await;
             return;
         }
         let choice = match (own, undecided_to_show(&undecided, duration)) {
@@ -884,17 +1141,21 @@ impl Subtitles {
             (_, Some(undecided)) => {
                 eprintln!("mediaboxd-rs: film {number}: no subtitle could be timed; showing {undecided} untimed");
                 let on = self.with_film(number, |film| film.selected.as_deref() == Some(undecided.as_str()));
-                if on != Some(true) {
-                    self.put_on(number, &undecided).await;
+                if on != Some(true) && !self.put_on(number, &undecided, false, turn).await {
+                    return;
                 }
-                self.with_film(number, |film| film.untimed = Some(undecided));
+                self.with_film(number, |film| {
+                    if film.turn == turn {
+                        film.untimed = Some(undecided);
+                    }
+                });
                 return;
             }
             (choice, None) => choice,
         };
         eprintln!("mediaboxd-rs: film {number}: no fetched subtitle fits; {choice:?}");
         if !self.with_film(number, |film| film.manual).unwrap_or(true) {
-            self.apply_own(number, choice).await;
+            self.apply_own(number, choice, turn).await;
         }
     }
 
@@ -907,11 +1168,16 @@ impl Subtitles {
     /// it; untimed it ran behind the speech, at -18.12 s it was with it. The
     /// engine's verdict is not changed: this is the control plane's use of
     /// the estimate it gave, after everything it could confirm was tried.
-    async fn time_at_estimate(&self, number: u64, id: &str) {
+    async fn time_at_estimate(&self, number: u64, id: &str, turn: u64) {
         let Some(Some((offset, inliers, on))) = self.with_film(number, |film| {
+            if film.turn != turn {
+                return None;
+            }
             let on = film.selected.as_deref() == Some(id);
             let timing = film.timing.get_mut(id)?;
-            timing.state = "applied".into();
+            // Put on below; "applied" once mpv has the delay (`put_on` puts
+            // a ready one on with it). Until then, or if it does not, ready.
+            timing.state = "ready".into();
             Some((timing.offset, timing.inliers, on))
         }) else {
             return;
@@ -920,46 +1186,150 @@ impl Subtitles {
             "mediaboxd-rs: film {number}: nothing could be timed with confidence; subtitle {id} at the engine's estimate, {offset:+.2} s ({inliers} windows agree)"
         );
         if on {
-            self.player.subtitle_timing(offset, 1.0).await;
-            self.with_film(number, |film| film.manual_delay = false);
+            // Still this one, still this decision, with the subtitle's
+            // changes held.
+            let _selecting = self.selecting.lock().await;
+            if self
+                .with_film(number, |film| film.turn == turn && film.selected.as_deref() == Some(id))
+                .unwrap_or(false)
+            {
+                if self.player.subtitle_timing(offset, 1.0).await {
+                    self.with_film(number, |film| {
+                        film.manual_delay = false;
+                        if let Some(timing) = film.timing.get_mut(id) {
+                            timing.state = "applied".into();
+                        }
+                    });
+                }
+            }
         } else {
-            self.put_on(number, id).await;
+            self.put_on(number, id, false, turn).await;
         }
     }
 
     // ------------------------------------------------------- the viewer
 
-    /// The viewer chose `id` from the menu.
-    pub async fn choose(self: &Arc<Self>, id: &str) -> bool {
+    /// The viewer chose `id` from the menu. A metered one is only fetched
+    /// when the viewer said yes to the download (`confirmed`); without it
+    /// nothing changes.
+    /// `confirmed`: the viewer's yes to this one; `download`: and to a
+    /// download of the day's quota for it.
+    pub async fn choose(self: &Arc<Self>, id: &str, confirmed: bool, download: bool) -> bool {
+        // The film it was asked for: one waiting while the next film began
+        // is not that film's.
         let number = self.player.film();
-        if self
-            .with_film(number, |film| {
-                film.manual = true;
-                film.manual_delay = false;
-                film.nothing_for = None;
-            })
-            .is_none()
-        {
-            // A film nobody began (the web interface's): still the viewer's.
-            *self.film.lock().unwrap() = Some(Film { number, manual: true, ..Film::default() });
+        let _viewer = self.viewer.lock().await;
+        if self.player.film() != number {
+            eprintln!("mediaboxd-rs: film {number}: ended while subtitle {id} waited; not chosen");
+            return false;
         }
+        // The decision this request is made against: one the film makes by
+        // itself while it is checked below (a search settling) wins, and
+        // this one changes nothing.
+        let asked_at = self.with_film(number, |film| film.turn);
+        let (unasked, unavailable) = self
+            .with_film(number, |film| {
+                let candidate = film.candidates.iter().find(|c| c.id == id);
+                (
+                    // OpenSubtitles.com's, kept or not: the viewer says yes
+                    // to each, whoever asks (the television, the web, ctl).
+                    candidate.is_some_and(|c| c.needs_viewer()),
+                    candidate.is_some_and(|c| c.unavailable.is_some()),
+                )
+            })
+            .unwrap_or((false, false));
+        // Nothing changes for what cannot be had, nor for a download the
+        // viewer has not said yes to.
+        if unavailable {
+            eprintln!("mediaboxd-rs: film {number}: subtitle {id} cannot be had now");
+            return false;
+        }
+        if unasked && !confirmed {
+            eprintln!("mediaboxd-rs: film {number}: subtitle {id} needs the viewer's yes and was not confirmed");
+            return false;
+        }
+        // An OpenSubtitles.com file already in mpv is not the film's own:
+        // chosen by its own id, with the viewer's yes. Refused before
+        // anything of the film's decision is touched, as is an `emb:` that
+        // names no track.
+        if let Some(number_part) = id.strip_prefix("emb:") {
+            let Ok(track) = number_part.parse::<i64>() else {
+                eprintln!("mediaboxd-rs: film {number}: {id} names no track");
+                return false;
+            };
+            if self.track_needs_viewer(track).await {
+                eprintln!("mediaboxd-rs: film {number}: track {track} needs the viewer's yes; not chosen as {id}");
+                return false;
+            }
+        }
+        // A fetched one that is not in the list, or that the menu leaves out
+        // (refused, incompatible hidden): refused, the film's decision
+        // untouched.
+        if id != "off" && !id.starts_with("emb:") {
+            let known = self
+                .with_film(number, |film| film.candidates.iter().any(|c| c.id == id))
+                .unwrap_or(false);
+            let hidden = !self.preferences().show_incompatible()
+                && self.with_film(number, |film| incompatible(film.timing.get(id))).unwrap_or(false);
+            if !known || hidden {
+                return false;
+            }
+        }
+        let turn = match self.with_film(number, |film| {
+            if Some(film.turn) != asked_at {
+                return None;
+            }
+            film.manual = true;
+            film.manual_delay = false;
+            film.nothing_for = None;
+            film.turn += 1;
+            Some(film.turn)
+        }) {
+            Some(Some(turn)) => turn,
+            Some(None) => {
+                eprintln!("mediaboxd-rs: film {number}: a newer subtitle decision came first; {id} not chosen");
+                return false;
+            }
+            None => {
+                // A film nobody began (the web interface's): still the
+                // viewer's -- only while it is still the one playing, and
+                // never over the record of the film playing now (one begun
+                // while this was checked); an ended film's record goes.
+                let mut film = self.film.lock().unwrap();
+                let playing = self.player.film();
+                let current = film.as_ref().is_some_and(|f| f.number == playing);
+                if current || asked_at.is_some() || playing != number {
+                    eprintln!("mediaboxd-rs: film {number}: no longer the film playing; {id} not chosen");
+                    return false;
+                }
+                *film = Some(Film { number, manual: true, ..Film::default() });
+                0
+            }
+        };
         if id == "off" {
+            let _selecting = self.selecting.lock().await;
+            if !self.current(number, turn) {
+                return false;
+            }
             let done = self.player.select_subtitle(None).await;
-            self.with_film(number, |film| film.selected = Some("off".into()));
+            if done {
+                self.with_film(number, |film| film.selected = Some("off".into()));
+            }
             return done;
         }
         if let Some(track) = id.strip_prefix("emb:").and_then(|n| n.parse::<i64>().ok()) {
+            let _selecting = self.selecting.lock().await;
+            if !self.current(number, turn) {
+                return false;
+            }
             let done = self.player.select_subtitle(Some(track)).await;
-            self.player.subtitle_timing(0.0, 1.0).await;
-            self.with_film(number, |film| film.selected = Some(id.to_owned()));
+            if done {
+                self.player.subtitle_timing(0.0, 1.0).await;
+                self.with_film(number, |film| film.selected = Some(id.to_owned()));
+            }
             return done;
         }
-        let known = self
-            .with_film(number, |film| film.candidates.iter().any(|c| c.id == id))
-            .unwrap_or(false);
-        let hidden = !self.preferences().show_incompatible()
-            && self.with_film(number, |film| incompatible(film.timing.get(id))).unwrap_or(false);
-        if !known || hidden || !self.put_on(number, id).await {
+        if !self.put_on(number, id, download, turn).await {
             return false;
         }
         // The viewer's pick is final: it stays on whatever the answer is.
@@ -970,17 +1340,84 @@ impl Subtitles {
             .with_film(number, |film| !film.timing.contains_key(id))
             .unwrap_or(false);
         if untimed && self.preferences().auto_sync() {
-            spawn_timing(Arc::clone(self), number, id.to_owned(), false);
+            spawn_timing(Arc::clone(self), number, id.to_owned(), None);
         }
         true
     }
 
-    /// The viewer picked a track by the player's number (the older request).
-    pub async fn chose_track(&self, track: i64) {
+    /// The viewer picked a track by the player's number (the older request):
+    /// `pick` tells mpv, with the subtitle's changes held, and what is on is
+    /// written only when it did.
+    /// Whether mpv's track is an OpenSubtitles.com subtitle already in it
+    /// (kept, or checked in the background): chosen only through
+    /// `choose`, with the viewer's yes, never by its track number.
+    ///
+    /// A file of the worker's that mpv has and this module has no record of
+    /// (added, then the track list could not be read, or not yet recorded)
+    /// is taken to be one: nothing it is known to be says otherwise.
+    pub async fn track_needs_viewer(&self, track: i64) -> bool {
         let number = self.player.film();
+        let known = self
+            .with_film(number, |film| {
+                film.loaded.values().find(|loaded| loaded.mpv == track).map(|loaded| loaded.viewer)
+            })
+            .flatten();
+        if let Some(viewer) = known {
+            return viewer;
+        }
+        // Allowed only when mpv's list, read now, has it as a subtitle that is
+        // not the worker's: a list that cannot be read, or a number not in
+        // it, is refused.
+        let tracks = self.player.tracks().await;
+        let free = tracks.iter().any(|t| {
+            t.get("id").and_then(Value::as_i64) == Some(track)
+                && t.get("type").and_then(Value::as_str) == Some("sub")
+                && !t.get("external-filename").and_then(Value::as_str).is_some_and(is_worker_file)
+        });
+        !free
+    }
+
+    pub async fn choose_track<F>(&self, track: i64, pick: F) -> bool
+    where
+        F: std::future::Future<Output = bool>,
+    {
+        // As `choose`: checked against the decision it was asked at, and an
+        // OpenSubtitles.com file never by its number.
+        let number = self.player.film();
+        let _viewer = self.viewer.lock().await;
+        if self.player.film() != number {
+            eprintln!("mediaboxd-rs: film {number}: ended while track {track} waited; not chosen");
+            return false;
+        }
+        let asked_at = self.with_film(number, |film| film.turn);
+        if track >= 0 && self.track_needs_viewer(track).await {
+            eprintln!("mediaboxd-rs: subtitle track {track} needs the viewer's yes; not chosen by number");
+            return false;
+        }
+        let _selecting = self.selecting.lock().await;
+        if self.player.film() != number || self.with_film(number, |film| film.turn) != asked_at {
+            eprintln!("mediaboxd-rs: film {number}: a newer subtitle decision came first; track {track} not chosen");
+            return false;
+        }
+        let moved = pick.await;
+        // Written only once mpv has it, and only while the decision it was
+        // asked at still stands: a failed choice touches nothing, and a
+        // newer decision made meanwhile is left as it is.
+        if moved {
+            self.chose_track(number, asked_at, track);
+        }
+        moved
+    }
+
+    /// What `choose_track` writes, in one go, while its decision stands.
+    fn chose_track(&self, number: u64, asked_at: Option<u64>, track: i64) {
         self.with_film(number, |film| {
+            if Some(film.turn) != asked_at {
+                return;
+            }
             film.manual = true;
             film.manual_delay = false;
+            film.turn += 1;
             let found = film.loaded.iter().find(|(_, l)| l.mpv == track).map(|(id, _)| id.clone());
             film.selected = Some(if track < 0 {
                 "off".into()
@@ -1067,8 +1504,8 @@ impl Subtitles {
         if language {
             self.put_preferred_on(number).await;
         }
-        if incompatible && let Some(Some(id)) = self.with_film(number, |film| film.selected.clone()) {
-            self.withdraw(number, &id).await;
+        if incompatible {
+            self.withdraw(number, None).await;
         }
     }
 
@@ -1079,54 +1516,93 @@ impl Subtitles {
         if self.player.film() != number {
             return;
         }
-        let Some(Some(candidates)) = self.with_film(number, |film| {
+        let Some(Some((candidates, turn))) = self.with_film(number, |film| {
             (!film.manual).then(|| {
                 film.tried.clear();
-                usable(film)
+                film.turn += 1;
+                (usable(film), film.turn)
             })
         }) else {
             return;
         };
+        // A language the providers were not asked for: asked now, and the
+        // answer decides (`settle`).
+        let preferences = self.preferences();
+        let again = self
+            .with_film(number, |film| {
+                let language = preferences.language.as_ref()?;
+                // Chosen by the viewer: asked again even if it failed once.
+                film.unanswered.clear();
+                if film.searched.contains(language) {
+                    return None;
+                }
+                let (watch, duration) = film.asked.clone()?;
+                Some((film.session.clone(), watch, duration))
+            })
+            .flatten();
+        if let Some((session, watch, duration)) = again {
+            let this = Arc::clone(self);
+            spawn_settle(this, number, session, watch, duration);
+            return;
+        }
         let tracks = self.player.tracks().await;
-        let choice = auto_choice(&self.preferences(), &tracks, &candidates);
+        if !self.current(number, turn) {
+            return;
+        }
+        let choice = auto_choice(&preferences, &tracks, &candidates);
         let external = matches!(choice, Choice::External(_));
-        self.apply(number, choice).await;
+        self.apply(number, choice, turn).await;
         if !external {
             spawn_survey(Arc::clone(self), number);
         }
     }
 
-    async fn apply(self: &Arc<Self>, number: u64, choice: Choice) {
+    async fn apply(self: &Arc<Self>, number: u64, choice: Choice, turn: u64) {
         match choice {
-            Choice::External(id) => self.try_external(number, id).await,
-            other => self.apply_own(number, other).await,
+            Choice::External(id) => self.try_external(number, id, turn).await,
+            other => self.apply_own(number, other, turn).await,
         }
     }
 
-    /// `apply` for everything but a fetched subtitle.
-    async fn apply_own(&self, number: u64, choice: Choice) {
+    /// `apply` for everything but a fetched subtitle, for the decision
+    /// `turn`: nothing, when a newer one was made.
+    async fn apply_own(&self, number: u64, choice: Choice, turn: u64) {
+        let _selecting = self.selecting.lock().await;
+        if !self.current(number, turn) {
+            return;
+        }
         match choice {
             Choice::Leave | Choice::External(_) => {}
             Choice::Off => {
-                self.player.select_subtitle(None).await;
+                if !self.player.select_subtitle(None).await {
+                    eprintln!("mediaboxd-rs: film {number}: mpv did not turn the subtitle off");
+                    return;
+                }
                 // Off although a language was asked for: said, not silent.
                 let preferences = self.preferences();
                 let wanted = preferences.language.filter(|_| preferences.enabled == Some(true));
                 self.with_film(number, |film| {
-                    film.selected = Some("off".into());
-                    film.nothing_for = wanted;
-                    film.own_for = None;
+                    if film.turn == turn {
+                        film.selected = Some("off".into());
+                        film.nothing_for = wanted;
+                        film.own_for = None;
+                    }
                 });
             }
             Choice::Embedded(id) => {
-                self.player.select_subtitle(Some(id)).await;
+                if !self.player.select_subtitle(Some(id)).await {
+                    eprintln!("mediaboxd-rs: film {number}: mpv did not put track {id} on");
+                    return;
+                }
                 self.player.subtitle_timing(0.0, 1.0).await;
                 // Only ever the preferred language's own track (`auto_choice`).
                 let language = self.preferences().language;
                 self.with_film(number, |film| {
-                    film.selected = Some(format!("emb:{id}"));
-                    film.nothing_for = None;
-                    film.own_for = language;
+                    if film.turn == turn {
+                        film.selected = Some(format!("emb:{id}"));
+                        film.nothing_for = None;
+                        film.own_for = language;
+                    }
                 });
             }
         }
@@ -1145,10 +1621,10 @@ impl Subtitles {
         let waiting = self
             .with_film(number, |film| {
                 let selected = film.selected.clone().filter(|id| id.starts_with("ext:"))?;
-                (!film.timing.contains_key(&selected)).then(|| (selected, !film.manual))
+                (!film.timing.contains_key(&selected)).then(|| (selected, (!film.manual).then_some(film.turn)))
             })
             .flatten();
-        let chained = matches!(waiting, Some((_, true)));
+        let chained = matches!(waiting, Some((_, Some(_))));
         if let Some((id, automatic)) = waiting {
             spawn_timing(Arc::clone(self), number, id, automatic);
         }
@@ -1208,13 +1684,19 @@ impl Subtitles {
             // Shown not to fit: stays on as the viewer's choice, untimed.
             Some(timing) if known_bad(Some(&timing)) => false,
             Some(timing) if timing.state == "applied" || timing.state == "ready" => {
-                self.player.subtitle_timing(timing.offset, 1.0).await;
+                let _selecting = self.selecting.lock().await;
+                if self.with_film(number, |film| film.selected.as_deref() != Some(selected.as_str())).unwrap_or(true) {
+                    return false;
+                }
+                if !self.player.subtitle_timing(timing.offset, 1.0).await {
+                    return false;
+                }
                 self.set_timing(number, &selected, Timing { state: "applied".into(), ..timing });
                 true
             }
             Some(timing) if timing.state == "analysing" || timing.state == "waiting" => true,
             _ => {
-                spawn_timing(Arc::clone(self), number, selected, false);
+                spawn_timing(Arc::clone(self), number, selected, None);
                 true
             }
         }
@@ -1248,14 +1730,43 @@ impl Subtitles {
         let number = self.player.film();
         let film = self.film.lock().unwrap();
         let Some(film) = film.as_ref().filter(|film| film.number == number) else {
-            return json!({"outcome": null, "language": null, "own": null, "own_ready": 0, "untimed": null, "providers": []});
+            return json!({"outcome": null, "language": null, "own": null, "own_ready": 0, "own_providers": [], "chosen": null, "untimed": null, "offer": null, "remaining": null, "providers": []});
         };
         let providers: Vec<Value> = film
             .providers
             .iter()
             .map(|(name, state)| json!({"name": name, "state": state}))
             .collect();
-        let outcome = film.nothing_for.as_deref().and_then(|language| {
+        // The metered provider's recommended subtitle in the preferred
+        // language, not fetched: said once, for the viewer to choose from
+        // the menu -- while the film's own is on, or nothing is, not while a
+        // fetched one is being tried or is on.
+        let preferences = self.preferences();
+        let wanted = preferences.language.as_deref().filter(|_| preferences.enabled == Some(true));
+        let settled = match film.selected.as_deref() {
+            Some(selected) if selected == "off" || selected.starts_with("emb:") => true,
+            Some(_) => false,
+            None => film.nothing_for.is_some(),
+        };
+        let offer = wanted
+            .filter(|_| !film.manual && settled)
+            .and_then(|language| {
+                film.candidates.iter().find(|c| {
+                    c.recommended
+                        && c.needs_viewer()
+                        && c.unavailable.is_none()
+                        // Shown by AutoSync not to fit: not offered; nor one
+                        // the menu leaves out (refused, incompatible hidden).
+                        && !known_bad(film.timing.get(&c.id))
+                        && (preferences.show_incompatible() || !incompatible(film.timing.get(&c.id)))
+                        && c.language.as_deref() == Some(language)
+                        && film.selected.as_deref() != Some(c.id.as_str())
+                })
+            })
+            .map(|c| json!({"id": c.id, "language": c.language, "provider_name": c.provider_name, "title": c.label}));
+        // Waiting for the viewer's yes is not "nothing fits": said as the
+        // offer, not as both.
+        let outcome = film.nothing_for.as_deref().filter(|_| offer.is_none()).and_then(|language| {
             let of_language: Vec<&Candidate> =
                 film.candidates.iter().filter(|c| c.language.as_deref() == Some(language)).collect();
             let fits = of_language.iter().any(|c| {
@@ -1285,6 +1796,39 @@ impl Subtitles {
                 .filter(|c| film.timing.get(&c.id).is_some_and(|t| t.state == "ready"))
                 .count()
         });
+        // Beside the film's own: each provider that has one in the language
+        // its metadata does not rule out and that costs nothing to have
+        // (the metered one's is the `offer`), and whether AutoSync found it
+        // to fit. With "Otomatik eşitleme" on, said once the survey has
+        // answered for all of them, so a fit is not said as only found.
+        let own_providers: Vec<Value> = own.map_or_else(Vec::new, |language| {
+            let free: Vec<&Candidate> = film
+                .candidates
+                .iter()
+                .filter(|c| c.language.as_deref() == Some(language))
+                .filter(|c| c.provider_name.is_some() && !c.needs_viewer() && c.unavailable.is_none())
+                .filter(|c| !known_bad(film.timing.get(&c.id)))
+                .collect();
+            let pending = preferences.auto_sync()
+                && free.iter().any(|c| {
+                    film.timing
+                        .get(&c.id)
+                        .map_or(!film.tried.contains(&c.id), |t| t.state == "analysing" || t.state == "waiting")
+                });
+            if pending {
+                return Vec::new();
+            }
+            let mut by: Vec<(String, bool)> = Vec::new();
+            for c in free {
+                let name = c.provider_name.clone().unwrap_or_default();
+                let ready = film.timing.get(&c.id).is_some_and(|t| t.state == "ready");
+                match by.iter_mut().find(|(n, _)| *n == name) {
+                    Some(entry) => entry.1 |= ready,
+                    None => by.push((name, ready)),
+                }
+            }
+            by.into_iter().map(|(name, ready)| json!({"provider_name": name, "ready": ready})).collect()
+        });
         // A fetched subtitle on, untimed, because nothing could be timed:
         // its language, for the interface to say once.
         let untimed = film
@@ -1293,12 +1837,34 @@ impl Subtitles {
             .filter(|id| !film.manual && film.selected.as_deref() == Some(*id))
             .and_then(|id| film.candidates.iter().find(|c| c.id == id))
             .and_then(|c| c.language.as_deref());
+        // The fetched subtitle on now: who found it, and for the metered
+        // provider's whether it was downloaded for it or kept -- for the
+        // interface to say once what was put on.
+        let chosen = film
+            .selected
+            .as_deref()
+            .filter(|id| id.starts_with("ext:"))
+            .and_then(|id| film.candidates.iter().find(|c| c.id == id))
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "provider_name": c.provider_name,
+                    "language": c.language,
+                    "had": film.chosen_had,
+                    "seq": film.chosen_seq,
+                    "manual": film.manual,
+                })
+            });
         json!({
+            "chosen": chosen,
             "outcome": outcome.map(|(what, _)| what),
             "language": outcome.map(|(_, language)| language),
             "own": own,
             "own_ready": own_ready,
+            "own_providers": own_providers,
             "untimed": untimed,
+            "offer": offer,
+            "remaining": film.remaining,
             "providers": providers,
         })
     }
@@ -1331,7 +1897,20 @@ pub fn plain_caption(ass: &str) -> String {
 /// `Subtitles::time` on the runtime. Boxed, because a rejected automatic
 /// choice moves on to the next candidate from inside it, which starts this
 /// again: without the box the future would contain itself.
-fn spawn_timing(this: Arc<Subtitles>, number: u64, id: String, automatic: bool) {
+/// `settle` again, from inside it: boxed for the reason `spawn_timing` is.
+fn spawn_settle(
+    this: Arc<Subtitles>,
+    number: u64,
+    session: String,
+    watch: Option<mediabox_core::WatchRef>,
+    duration: Option<u64>,
+) {
+    let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(async move { this.settle(number, session, watch, duration).await });
+    tokio::spawn(future);
+}
+
+fn spawn_timing(this: Arc<Subtitles>, number: u64, id: String, automatic: Option<u64>) {
     let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move { this.time(number, id, automatic).await });
     tokio::spawn(future);
@@ -1414,11 +1993,19 @@ fn next_candidate(
     current: &str,
 ) -> Option<String> {
     let language = candidates.iter().find(|c| c.id == current)?.language.clone();
+    // Only a try the film's sound answered is counted: one against its own
+    // subtitle track, refused before any comparison, or not had at all is a
+    // few seconds and nothing heard, and every one of the language is tried.
+    let heard = tried
+        .iter()
+        .filter(|id| timing.get(*id).and_then(|t| t.reference.as_deref()) == Some("audio"))
+        .count();
+    let left = ATTEMPTS.saturating_sub(heard);
     candidates
         .iter()
         .filter(|c| c.language == language && !tried.contains(&c.id))
-        .filter(|c| c.unavailable.is_none() && !known_bad(timing.get(&c.id)))
-        .take(ATTEMPTS.saturating_sub(tried.len()))
+        .filter(|c| c.unavailable.is_none() && !c.needs_viewer() && !known_bad(timing.get(&c.id)))
+        .take(left)
         .map(|c| c.id.clone())
         .next()
 }
@@ -1494,9 +2081,27 @@ const UNDECIDED_RUN_PAST: f64 = 1.01;
 fn usable(film: &Film) -> Vec<Candidate> {
     film.candidates
         .iter()
-        .filter(|c| c.unavailable.is_none() && !known_bad(film.timing.get(&c.id)))
+        .filter(|c| c.unavailable.is_none() && !c.needs_viewer() && !known_bad(film.timing.get(&c.id)))
         .cloned()
         .collect()
+}
+
+/// The metered provider has nothing left today: every one of its candidates
+/// still to be downloaded says so, and none is offered.
+fn quota_spent(film: &mut Film) {
+    for candidate in film.candidates.iter_mut().filter(|c| c.metered) {
+        candidate.unavailable = Some("quota-exhausted".into());
+    }
+}
+
+/// What the metered provider says it has left today, from a `prepare`
+/// answer's `providers`.
+fn remaining_downloads(answer: &Value) -> Option<i64> {
+    answer
+        .get("providers")?
+        .as_object()?
+        .values()
+        .find_map(|provider| provider.get("remainingDownloads").and_then(Value::as_i64))
 }
 
 /// What is left when no fetched subtitle fits: the film's own track in the
@@ -1561,6 +2166,12 @@ fn title_for(candidate: &Candidate) -> String {
     }
 }
 
+/// Whether mpv's external file is one the media worker serves: a fetched
+/// subtitle, added by this module.
+fn is_worker_file(url: &str) -> bool {
+    url.contains("/media/subtitles/file/")
+}
+
 fn unify(
     tracks: &[Value],
     film: Option<(&Vec<Candidate>, &HashMap<String, Loaded>, &HashMap<String, Timing>)>,
@@ -1575,8 +2186,12 @@ fn unify(
             continue;
         }
         let Some(mpv) = track.get("id").and_then(Value::as_i64) else { continue };
-        // A track this module added is listed as its candidate, below.
-        if by_mpv.contains_key(&mpv) {
+        // A track this module added is listed as its candidate, below; one
+        // of the worker's files it has no record of is not listed at all --
+        // never as a local file anyone may put on.
+        if by_mpv.contains_key(&mpv)
+            || track.get("external-filename").and_then(Value::as_str).is_some_and(is_worker_file)
+        {
             continue;
         }
         let external = track.get("external").and_then(Value::as_bool).unwrap_or(false);
@@ -1621,6 +2236,12 @@ fn unify(
             "provider": candidate.provider,
             "provider_name": candidate.provider_name,
             "unavailable": candidate.unavailable,
+            "metered": candidate.metered,
+            "recommended": candidate.recommended,
+            // Put on only by the viewer choosing this row by name.
+            "viewer_only": candidate.needs_viewer(),
+            // Downloaded on an earlier night and kept: costs nothing now.
+            "kept": candidate.provider.as_deref() == Some(METERED_PROVIDER) && !candidate.metered,
             "sync": timing.get(&candidate.id).map(Timing::as_json).unwrap_or(Value::Null),
         }));
     }
@@ -1689,6 +2310,8 @@ mod tests {
             provider_name: None,
             metadata: None,
             unavailable: None,
+            metered: false,
+            recommended: false,
         }
     }
 
@@ -1795,7 +2418,13 @@ mod tests {
         let none = HashMap::new();
         assert_eq!(next_candidate(&candidates, &["ext:1".into()], &none, "ext:1"), Some("ext:2".into()));
         let tried: Vec<String> = ["ext:1", "ext:2", "ext:3"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(next_candidate(&candidates, &tried, &none, "ext:3"), None);
+        // Against the film's own track, or refused before any comparison,
+        // a try is not counted: every one of the language is tried.
+        assert_eq!(next_candidate(&candidates, &tried, &none, "ext:3"), Some("ext:4".into()));
+        // Three timed against the film's sound are the end of it.
+        let heard = Timing { state: "rejected".into(), scale: 1.0, reference: Some("audio".into()), ..Timing::default() };
+        let by_ear: HashMap<String, Timing> = tried.iter().map(|id| (id.clone(), heard.clone())).collect();
+        assert_eq!(next_candidate(&candidates, &tried, &by_ear, "ext:3"), None);
         // One its metadata already refused, or one that cannot be had, is
         // passed over without being downloaded.
         let mut timing = HashMap::new();
@@ -1884,7 +2513,7 @@ mod tests {
         let mut loaded = HashMap::new();
         loaded.insert(
             "ext:a".to_string(),
-            Loaded { key: "k".into(), url: "http://127.0.0.1:8790/media/subtitles/file/k.srt".into(), mpv: 3, last: None },
+            Loaded { key: "k".into(), url: "http://127.0.0.1:8790/media/subtitles/file/k.srt".into(), mpv: 3, last: None, viewer: false },
         );
         let mut added = track(3, "tur", true);
         added["selected"] = json!(true);
@@ -2143,8 +2772,10 @@ mod flows {
                         json!({"result": "REJECT_TIMEBASE_MISMATCH", "reason": "metadata-fps", "stage": "metadata"})
                     });
                     json!({"video": {"identity": "osh:1:2"}, "candidates": [
-                        {"id": "ext:tr1", "source": "provider_external", "language": "tr", "label": "WEB-DL",
-                         "provider": "opensubtitles_com", "providerName": "OpenSubtitles.com", "eligibility": refused},
+                        // These flows are the automatic choice's: a free
+                        // provider's. OpenSubtitles.com's is never taken by it.
+                        {"id": "ext:tr1", "source": "addon_external", "language": "tr", "label": "WEB-DL",
+                         "provider": "opensubtitles_v3", "providerName": "OpenSubtitles v3", "eligibility": refused},
                         {"id": "ext:tr2", "source": "addon_external", "language": "tr",
                          "provider": "opensubtitles_v3", "providerName": "OpenSubtitles v3"},
                         {"id": "ext:en1", "source": "stream_external", "language": "en"},
@@ -2301,8 +2932,8 @@ mod flows {
         assert_eq!(ids, ["emb:1", "emb:2", "ext:tr1", "ext:tr2", "ext:en1"]);
         let on = &list[2];
         assert_eq!(on["selected"], true);
-        assert_eq!(on["source"], "provider_external");
-        assert_eq!(on["provider_name"], "OpenSubtitles.com");
+        assert_eq!(on["source"], "addon_external");
+        assert_eq!(on["provider_name"], "OpenSubtitles v3");
         assert_eq!(list[3]["provider_name"], "OpenSubtitles v3");
         assert!(list[4]["provider_name"].is_null(), "the stream's own is nobody's");
         assert_eq!(on["sync"]["state"], "applied");
@@ -2318,7 +2949,7 @@ mod flows {
         rig.subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
         let mpv = Arc::clone(&rig.mpv);
         until("the automatic choice is on", || mpv.lock().unwrap().sid == Some(3)).await;
-        assert!(rig.subtitles.choose("emb:1").await);
+        assert!(rig.subtitles.choose("emb:1", false, false).await);
         tokio::time::sleep(Duration::from_millis(3500)).await;
         let mpv = rig.mpv.lock().unwrap();
         assert_eq!(mpv.sid, Some(1), "the viewer's track stays on");
@@ -2439,7 +3070,7 @@ mod flows {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(rig.mpv.lock().unwrap().sid, None);
         // The viewer picks one anyway: their choice, and nothing more to say.
-        assert!(rig.subtitles.choose("ext:tr1").await);
+        assert!(rig.subtitles.choose("ext:tr1", false, false).await);
         assert_eq!(rig.subtitles.status()["outcome"], Value::Null);
     }
 
@@ -2480,7 +3111,7 @@ mod flows {
         let list = rig.subtitles.unified(&rig.subtitles.player.tracks().await);
         assert!(entry(&list, "ext:tr1").is_none() && entry(&list, "ext:tr2").is_none(), "{list:?}");
         // Picked anyway (an old menu), it is not put on.
-        assert!(!rig.subtitles.choose("ext:tr1").await);
+        assert!(!rig.subtitles.choose("ext:tr1", false, false).await);
         assert_eq!(rig.mpv.lock().unwrap().sid, None);
     }
 
@@ -2580,7 +3211,7 @@ mod flows {
         rig.subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
         let seen = Arc::clone(&rig.seen);
         until("the automatic choice is answered", || syncs(&seen) >= 2).await;
-        assert!(rig.subtitles.choose("ext:en1").await);
+        assert!(rig.subtitles.choose("ext:en1", false, false).await);
         {
             let mpv = rig.mpv.lock().unwrap();
             assert_eq!(language_of(&mpv, mpv.sid).as_deref(), Some("en"));
@@ -2632,7 +3263,7 @@ mod flows {
         let mpv = Arc::clone(&rig.mpv);
         until("the automatic choice is timed", || (mpv.lock().unwrap().delay - 1.82).abs() < 1e-9).await;
         let before = syncs(&rig.seen);
-        assert!(rig.subtitles.choose("ext:tr1").await);
+        assert!(rig.subtitles.choose("ext:tr1", false, false).await);
         // Downloaded now, because it was asked for; put on; never timed.
         assert!(rig.seen.lock().unwrap().iter().any(|l| l.contains("\"candidate\":\"ext:tr1\"")));
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2791,7 +3422,7 @@ mod flows {
         let another = subtitles.adding.lock().await;
         let late = tokio::spawn({
             let subtitles = Arc::clone(&subtitles);
-            async move { subtitles.load(0, "ext:tr1").await }
+            async move { subtitles.load(0, "ext:tr1", false).await }
         });
         until("the worker has given it", || {
             rig.seen.lock().unwrap().iter().any(|l| l.starts_with("POST /media/subtitles/load"))
@@ -2878,10 +3509,10 @@ mod flows {
         tokio::time::sleep(Duration::from_millis(300)).await;
         // Nobody chose before: nothing was put on.
         assert_eq!(rig.mpv.lock().unwrap().sid, None);
-        assert!(rig.subtitles.choose("ext:en1").await);
+        assert!(rig.subtitles.choose("ext:en1", false, false).await);
         let on = rig.mpv.lock().unwrap().sid;
         assert!(on.is_some());
-        assert!(rig.subtitles.choose("off").await);
+        assert!(rig.subtitles.choose("off", false, false).await);
         assert_eq!(rig.mpv.lock().unwrap().sid, None);
         assert_eq!(rig.subtitles.preferences().enabled, None);
         let text = rig.subtitles.text().await;
@@ -2905,7 +3536,7 @@ mod flows {
         let seen = Arc::clone(&rig.seen);
         until("both fetched Turkish ones are analysed", || syncs(&seen) == 2).await;
         assert_eq!(rig.mpv.lock().unwrap().sid, Some(9));
-        assert!(rig.subtitles.choose("ext:tr2").await);
+        assert!(rig.subtitles.choose("ext:tr2", false, false).await);
         let chosen = rig.mpv.lock().unwrap().sid;
         assert!(chosen.is_some() && chosen != Some(9));
         let subtitles = Arc::clone(&rig.subtitles);
@@ -2939,7 +3570,7 @@ mod flows {
         rig.subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
         let mpv = Arc::clone(&rig.mpv);
         until("the Turkish subtitle is on", || mpv.lock().unwrap().sid == Some(3)).await;
-        assert!(rig.subtitles.choose("ext:tr2").await);
+        assert!(rig.subtitles.choose("ext:tr2", false, false).await);
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(syncs(&rig.seen), 0);
         assert_eq!(rig.mpv.lock().unwrap().delay, 0.0);

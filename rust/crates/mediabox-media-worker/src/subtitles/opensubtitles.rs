@@ -618,6 +618,20 @@ impl OpenSubtitlesCom {
         now < self.locked().exhausted_until
     }
 
+    /// Nothing can be downloaded before the quota resets: used up by a
+    /// download here, or said to be at zero by the account (spent from
+    /// another device) until its reset time passes.
+    pub fn spent(&self) -> bool {
+        if self.exhausted() {
+            return true;
+        }
+        let now = (self.clock)();
+        let state = self.locked();
+        let zero = state.quota.get("remainingDownloads").and_then(Value::as_f64).is_some_and(|left| left <= 0.0);
+        let reset = state.quota.get("resetTimeUtc").and_then(utc_seconds);
+        zero && reset.is_some_and(|reset| now < reset)
+    }
+
     // ------------------------------------------------------------- search
 
     /// Candidates for the video, most exact identity first. Nothing is
@@ -840,7 +854,13 @@ impl OpenSubtitlesCom {
             }
         }
         if self.restore(now) {
-            return self.locked().token.clone();
+            let token = self.locked().token.clone();
+            // The kept session carries no quota: what is left today is read
+            // as after a login.
+            if let Some(token) = token.as_deref() {
+                self.read_account_quota(token, now);
+            }
+            return token;
         }
         self.log_in(now)
     }
@@ -916,7 +936,13 @@ impl OpenSubtitlesCom {
             }
         }
         self.keep_session();
-        // What is left of today's downloads is not in the login's answer.
+        self.read_account_quota(token, now);
+        Some(token.to_string())
+    }
+
+    /// What is left of today's downloads, which is not in the login's
+    /// answer nor in a kept session.
+    fn read_account_quota(&self, token: &str, now: f64) {
         if let Ok(info) = self.call(
             &Ask::new("GET", "/infos/user", None, None, &[200]),
             Bearer::Given(token.to_string()),
@@ -926,7 +952,21 @@ impl OpenSubtitlesCom {
         {
             read_user(&mut self.locked(), data);
         }
-        Some(token.to_string())
+        // Spent already, from another device: nothing is offered until it
+        // resets, or -- with no time said -- until it is tried again in an
+        // hour, as a used-up download leaves it.
+        {
+            let mut state = self.locked();
+            let zero = state.quota.get("remainingDownloads").and_then(Value::as_f64).is_some_and(|left| left <= 0.0);
+            if zero && now >= state.exhausted_until {
+                let reset = state.quota.get("resetTimeUtc").and_then(utc_seconds);
+                state.exhausted_until = match reset {
+                    Some(reset) if reset > now => reset,
+                    _ => now + 3600.0,
+                };
+                state.state = "quota-exhausted";
+            }
+        }
     }
 
     fn account_key(&self) -> String {
