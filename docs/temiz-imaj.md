@@ -53,7 +53,8 @@ Plus  : Rockchip DDR init → BL31 → Armbian U-Boot → boot.scr → armbianEn
         kök: NVMe /dev/nvme0n1p1 (ext4)
         DTB: rockchip/rk3588-orangepi-5-plus.dtb — **stok**
              + kullanıcı overlay'i: orangepi5-plus-screenbridge-hdmirx
-        extraargs: cma=512M
+        extraargs: cma=256M  (2026-12-19 ölçümü, golden eMMC 6.1.115 ve
+                   temiz Armbian 26.11.3 6.1.172; 2026-09-16'da 512M idi)
         HDMI TX: iki verici (hdmi0 @ fde80000, hdmi1 @ fdea0000) + DP (dp0)
                  → üç konektör, iki CEC, DP'de CEC yok
         ALSA: rockchipdp0 · rockchiphdmi0 · rockchiphdmi1 · rockchiphdmiin ·
