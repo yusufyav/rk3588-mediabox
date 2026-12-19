@@ -43,6 +43,20 @@ export component Account inherits Rectangle {
     in property <string> notice;
     in property <string> submit-label;
     in property <bool> submit-ready;
+    // Which account: Stremio's, or OpenSubtitles.com's account or key. The
+    // key is one field on its own (`single`), the second one.
+    in property <bool> stremio: true;
+    // OpenSubtitles.com's form: its key above the account, drawn as typed
+    // and never again once it is kept (`key-placeholder` then says so).
+    in property <bool> has-key;
+    in property <string> key-text;
+    in property <string> key-before;
+    in property <string> key-after;
+    in property <string> key-placeholder;
+    in property <string> heading: "Stremio hesabı";
+    in property <string> first-label: "E-posta";
+    in property <string> first-placeholder: "ornek@eposta.com";
+    in property <string> second-label: "Parola";
 
     // Ten columns; the grid's own width, so the column under it matches.
     property <length> keys-w: Metrics.key-w * 10 + Metrics.key-gap * 9;
@@ -67,18 +81,18 @@ export component Account inherits Rectangle {
         alignment: start;
 
         if Theme.quiet: Overline {
-            text: "AYARLAR  /  HESAP";
+            text: "AYARLAR  /  HESAPLAR";
             color: Quiet.warm;
         }
         Text {
-            text: "Stremio hesabı";
+            text: root.heading;
             color: Theme.text;
             font-size: Metrics.title-screen * 0.62;
             font-weight: Theme.quiet ? 560 : 760;
             letter-spacing: Theme.quiet ? -Metrics.title-screen * 0.62 * 0.045 : 0px;
         }
 
-        Text {
+        if root.stremio: Text {
             width: 100%;
             text: signed-in
                 ? "Bu cihaz " + account-email + " hesabının " + addons + " eklentisini kullanıyor."
@@ -89,9 +103,85 @@ export component Account inherits Rectangle {
             wrap: word-wrap;
         }
 
+        // ------------------------------------------------- OpenSubtitles.com: API anahtarı
+        if root.has-key: Text {
+            text: "API anahtarı";
+            color: focus-at == "key" ? Theme.text : Theme.dim;
+            font-size: Metrics.text-label;
+            font-weight: Theme.w-strong;
+        }
+
+        if root.has-key: Rectangle {
+            property <bool> focused: focus-at == "key";
+            property <bool> active: editing == "key";
+            height: field-h;
+            PointerTarget { zone: "account-form"; index: 4; }
+            border-radius: Theme.quiet ? self.height / 2 : Theme.radius * 0.7;
+            background: focused ? Theme.focus-fill : #ffffff0d;
+            border-width: focused || active ? 2px : 1px;
+            border-color: focused ? Theme.focus-ring : (active ? #ffffff40 : Theme.line);
+
+            animate background { duration: Theme.t-key; easing: Theme.ease; }
+
+            if key-text == "": Text {
+                x: Metrics.root-font * (Theme.quiet ? 1.1 : 0.7);
+                width: parent.width - Metrics.root-font * 2.0;
+                height: 100%;
+                text: root.key-placeholder;
+                color: focused ? #0a0c1099 : Theme.dim;
+                font-size: Metrics.root-font * 1.0;
+                font-weight: Theme.w-strong;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+
+            // The text, with the caret standing between its two halves, so it
+            // can sit in the middle of a word rather than only at the end.
+            if key-text != "": HorizontalLayout {
+                x: Metrics.root-font * (Theme.quiet ? 1.1 : 0.7);
+                width: parent.width - Metrics.root-font * 1.4;
+                height: 100%;
+                alignment: start;
+                spacing: 0px;
+
+                Text {
+                    text: key-before;
+                    color: focused ? #0a0c10 : Theme.text;
+                    font-size: Metrics.root-font * 1.0;
+                    font-weight: Theme.w-strong;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+                // The caret: a thin bar the height of a letter, not of the
+                // box. The outer rectangle is only the slot it stands in and
+                // must stay transparent — given a background of its own it
+                // draws floor to ceiling, which is a rule, not a caret.
+                Rectangle {
+                    width: active ? 2px : 0px;
+                    background: transparent;
+                    Rectangle {
+                        y: (parent.height - Metrics.root-font * 1.15) / 2;
+                        width: 100%;
+                        height: Metrics.root-font * 1.15;
+                        border-radius: 1px;
+                        background: focused ? #0a0c10 : Theme.accent;
+                    }
+                }
+                Text {
+                    text: key-after;
+                    color: focused ? #0a0c10 : Theme.text;
+                    font-size: Metrics.root-font * 1.0;
+                    font-weight: Theme.w-strong;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                }
+            }
+        }
+
         // ------------------------------------------------------------ e-posta
         Text {
-            text: "E-posta";
+            text: root.first-label;
             color: focus-at == "email" ? Theme.text : Theme.dim;
             font-size: Metrics.text-label;
             font-weight: Theme.w-strong;
@@ -113,7 +203,7 @@ export component Account inherits Rectangle {
                 x: Metrics.root-font * (Theme.quiet ? 1.1 : 0.7);
                 width: parent.width - Metrics.root-font * 2.0;
                 height: 100%;
-                text: "ornek@eposta.com";
+                text: root.first-placeholder;
                 color: focused ? #0a0c1099 : Theme.dim;
                 font-size: Metrics.root-font * 1.0;
                 font-weight: Theme.w-strong;
@@ -167,7 +257,7 @@ export component Account inherits Rectangle {
 
         // ------------------------------------------------------------- parola
         Text {
-            text: "Parola";
+            text: root.second-label;
             color: focus-at == "password" ? Theme.text : Theme.dim;
             font-size: Metrics.text-label;
             font-weight: Theme.w-strong;

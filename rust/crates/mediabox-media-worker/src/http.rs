@@ -197,8 +197,24 @@ impl Access {
     }
 }
 
+/// Headers whose value is a credential: never in a `{:?}`.
+pub fn secret_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "api-key" | "x-api-key" | "cookie" | "set-cookie"
+    )
+}
+
+/// Headers as `{:?}` may show them: a credential's value replaced.
+pub fn masked_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), if secret_header(name) { "…" } else { value.as_str() }))
+        .collect()
+}
+
 /// One request's options; [`Request::default`] is a GET for JSON.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Request {
     pub method: &'static str,
     pub body: Option<Vec<u8>>,
@@ -214,6 +230,24 @@ pub struct Request {
     /// list: if no answer has begun after `HEDGE_AFTER`, it is asked again
     /// on a new connection and the first answer is taken (`request`).
     pub hedge: bool,
+}
+
+/// Never the body (a login carries a password in it) nor a credential's
+/// header: only their shape.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .field("headers", &masked_headers(&self.headers))
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("max_bytes", &self.max_bytes)
+            .field("allow_redirects", &self.allow_redirects)
+            .field("truncate", &self.truncate)
+            .field("access", &self.access)
+            .field("hedge", &self.hedge)
+            .finish()
+    }
 }
 
 impl Default for Request {

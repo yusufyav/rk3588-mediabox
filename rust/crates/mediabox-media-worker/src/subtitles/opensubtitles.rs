@@ -82,6 +82,16 @@ pub fn provider_unavailable(reason: &str) -> MediaError {
     .with_details(json!({"provider": PROVIDER}))
 }
 
+/// What OpenSubtitles.com said of credentials set from the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Good,
+    KeyRefused,
+    AccountRefused,
+    RateLimited,
+    Unreachable,
+}
+
 // ------------------------------------------------------------ credentials
 
 /// The application's key and, optionally, an account. Never printed.
@@ -372,12 +382,24 @@ pub fn api_language(code: &str) -> String {
 // --------------------------------------------------------------- transport
 
 /// One request as the provider makes it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Call {
     pub method: &'static str,
     pub url: String,
     pub body: Option<Vec<u8>>,
     pub headers: Vec<(String, String)>,
+}
+
+/// The key, the token and a login's body are never in a `{:?}`.
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .field("headers", &crate::http::masked_headers(&self.headers))
+            .finish()
+    }
 }
 
 /// How a request is sent: over the narrow role, or a test's stand-in API.
@@ -454,6 +476,8 @@ struct State {
     quiet_until: f64,
     login_after: f64,
     login_refused: bool,
+    /// The last login was turned away with 429 (not refused, not lost).
+    login_limited: bool,
     state: &'static str,
     /// allowedDownloads, remainingDownloads, vip, resetTimeUtc, level.
     quota: Map<String, Value>,
@@ -516,7 +540,18 @@ pub struct OpenSubtitlesCom {
     sleep: Sleep,
     session_file: Option<PathBuf>,
     state: Mutex<State>,
-    login: Mutex<()>,
+    /// One login at a time across every provider the settings build:
+    /// shared with the ones made from this one.
+    login: Arc<Mutex<()>>,
+    /// When the last `POST /login` of any of them went out, taken just
+    /// before one is sent: the documented limit is one a second.
+    login_sent: Arc<Mutex<f64>>,
+    /// The session file: written, removed and given up under this one lock,
+    /// shared with them too.
+    files: Arc<Mutex<()>>,
+    /// Put out of use by the settings: it starts no request and touches the
+    /// session file no more.
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl OpenSubtitlesCom {
@@ -556,12 +591,16 @@ impl OpenSubtitlesCom {
                 quiet_until: 0.0,
                 login_after: 0.0,
                 login_refused: false,
+                login_limited: false,
                 state,
                 quota,
                 exhausted_until: 0.0,
                 counts: [("search", 0), ("download", 0), ("login", 0)],
             }),
-            login: Mutex::new(()),
+            login: Arc::new(Mutex::new(())),
+            login_sent: Arc::new(Mutex::new(f64::NEG_INFINITY)),
+            files: Arc::new(Mutex::new(())),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -574,6 +613,61 @@ impl OpenSubtitlesCom {
             system_clock(),
             system_sleep(),
         )
+    }
+
+    /// The same provider -- its transport, clock and sleep -- with other
+    /// credentials: what a change from the settings is checked with, and
+    /// then put in place of this one. The User-Agent stays this one's.
+    pub fn with_credentials(&self, mut credentials: Credentials, state_dir: Option<&Path>) -> Self {
+        credentials.user_agent = self.credentials.user_agent.clone();
+        let mut next = Self::new(credentials, state_dir, self.transport.clone(), self.clock.clone(), self.sleep.clone());
+        next.login = self.login.clone();
+        next.login_sent = self.login_sent.clone();
+        next.files = self.files.clone();
+        next
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The session another provider with the same account signed in to --
+    /// the one the settings checked -- taken over and kept, so the check's
+    /// login is the one used and the session file is written only once the
+    /// settings are.
+    pub fn adopt(&self, checked: &Self) {
+        if self.credentials.username != checked.credentials.username || !self.credentials.account() {
+            return;
+        }
+        {
+            let from = checked.locked();
+            let mut state = self.locked();
+            state.token = from.token.clone();
+            state.host = from.host.clone();
+            state.expires = from.expires;
+            state.quota = from.quota.clone();
+            state.exhausted_until = from.exhausted_until;
+            if from.state != "ready" {
+                state.state = from.state;
+            }
+        }
+        if self.locked().token.is_some() {
+            self.keep_session();
+        }
+    }
+
+    /// Put out of use by the settings: whatever it is still doing, it no
+    /// longer writes the session file.
+    pub fn retire(&self) {
+        // Under the file lock: a write that already checked finishes before
+        // the one replacing it starts.
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The kept session, gone: its account was taken away.
+    pub fn forget_session(&self) {
+        self.forget_token();
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, State> {
@@ -630,6 +724,45 @@ impl OpenSubtitlesCom {
         let zero = state.quota.get("remainingDownloads").and_then(Value::as_f64).is_some_and(|left| left <= 0.0);
         let reset = state.quota.get("resetTimeUtc").and_then(utc_seconds);
         zero && reset.is_some_and(|reset| now < reset)
+    }
+
+    /// Whether OpenSubtitles.com takes the key, and the account if there is
+    /// one, asked now for the settings: `GET /infos/formats` for the key
+    /// (free, counts no download), then the provider's own login -- one
+    /// `POST /login` whose token is kept and after which today's quota is
+    /// read (`GET /infos/user`), so the settings show what is left at once
+    /// and the first search does not log in a second time.
+    pub fn verify(&self) -> Verdict {
+        if !self.credentials.configured() {
+            return Verdict::KeyRefused;
+        }
+        let key = self.call(
+            &Ask::new("GET", "/infos/formats", None, None, &[200, 401, 403, 429]),
+            Bearer::Anonymous,
+            false,
+        );
+        match key {
+            Err(_) => return Verdict::Unreachable,
+            Ok(answer) if answer.status == 429 => return Verdict::RateLimited,
+            Ok(answer) if answer.status == 401 || answer.status == 403 => return Verdict::KeyRefused,
+            Ok(_) => {}
+        }
+        if !self.credentials.account() {
+            return Verdict::Good;
+        }
+        let _login = self.login.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (self.clock)();
+        if self.log_in(now).is_some() {
+            return Verdict::Good;
+        }
+        let state = self.locked();
+        if state.login_refused {
+            Verdict::AccountRefused
+        } else if state.login_limited {
+            Verdict::RateLimited
+        } else {
+            Verdict::Unreachable
+        }
     }
 
     // ------------------------------------------------------------- search
@@ -834,10 +967,20 @@ impl OpenSubtitlesCom {
 
     // -------------------------------------------------------------- login
 
+    /// The account's session now -- the kept one if it is still good, else
+    /// a login -- and today's quota read with it, so the settings show what
+    /// is left before the first search. Nothing without an account.
+    pub fn sign_in(&self) {
+        let _ = self.bearer();
+    }
+
     /// A user token when there is an account and it lets us in; `None` is
     /// the application's own (anonymous) quota.
     fn bearer(&self) -> Option<String> {
         if !self.credentials.account() {
+            return None;
+        }
+        if self.is_retired() {
             return None;
         }
         let _login = self.login.lock().unwrap_or_else(|e| e.into_inner());
@@ -865,8 +1008,14 @@ impl OpenSubtitlesCom {
         self.log_in(now)
     }
 
+    /// Called with `login` held. The one-a-second limit is kept in `send`,
+    /// right before the request goes out.
     fn log_in(&self, now: f64) -> Option<String> {
-        self.locked().count("login");
+        {
+            let mut state = self.locked();
+            state.count("login");
+            state.login_limited = false;
+        }
         let body = json!({
             "username": self.credentials.username,
             "password": self.credentials.password,
@@ -901,7 +1050,9 @@ impl OpenSubtitlesCom {
             return None;
         }
         if answer.status == 429 {
-            self.locked().login_after = now + LOGIN_BACKOFF;
+            let mut state = self.locked();
+            state.login_after = now + LOGIN_BACKOFF;
+            state.login_limited = true;
             return None;
         }
         let payload = match answer_json(&answer) {
@@ -1022,6 +1173,10 @@ impl OpenSubtitlesCom {
         let Some(path) = &self.session_file else {
             return;
         };
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_retired() {
+            return;
+        }
         let payload = {
             let state = self.locked();
             json!({
@@ -1063,6 +1218,10 @@ impl OpenSubtitlesCom {
             state.token = None;
             state.expires = 0.0;
         }
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_retired() {
+            return;
+        }
         if let Some(path) = &self.session_file {
             let _ = std::fs::remove_file(path);
         }
@@ -1083,6 +1242,9 @@ impl OpenSubtitlesCom {
             body,
             expected,
         } = *ask;
+        if self.is_retired() {
+            return Err(provider_unavailable("off"));
+        }
         {
             let now = (self.clock)();
             if now < self.locked().quiet_until {
@@ -1163,6 +1325,8 @@ impl OpenSubtitlesCom {
         data: Option<Vec<u8>>,
         headers: Vec<(String, String)>,
     ) -> Result<HttpResponse, MediaError> {
+        // A login stays one across its redirects, whatever path they name.
+        let logging_in = method == "POST" && url.split('?').next().is_some_and(|path| path.ends_with("/login"));
         for _ in 0..=MAX_REDIRECTS {
             let wait = {
                 let now = (self.clock)();
@@ -1174,12 +1338,31 @@ impl OpenSubtitlesCom {
             if wait > 0.0 {
                 (self.sleep)(wait);
             }
+            if self.is_retired() {
+                return Err(provider_unavailable("off"));
+            }
             let call = Call {
                 method,
                 url: url.clone(),
                 body: data.clone(),
                 headers: headers.clone(),
             };
+            // A login, one a second across every provider, counted from
+            // when it really goes out -- after every other wait.
+            let _sent = logging_in.then(|| {
+                let mut last = self.login_sent.lock().unwrap_or_else(|e| e.into_inner());
+                let wait = 1.0 - ((self.clock)() - *last);
+                if wait > 0.0 {
+                    (self.sleep)(wait);
+                }
+                *last = (self.clock)();
+                last
+            });
+            // Once more after the wait: put out of use meanwhile, it sends
+            // nothing.
+            if self.is_retired() {
+                return Err(provider_unavailable("off"));
+            }
             let answer = match (self.transport)(&call) {
                 Ok(answer) => answer,
                 Err(_) => {

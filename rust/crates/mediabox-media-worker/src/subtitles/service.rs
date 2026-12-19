@@ -28,7 +28,8 @@ use super::audio::{self, ListenConfig, ListenError, has_centre};
 use super::eligibility::{self, Eligibility, Reference, Thresholds, Verdict};
 use super::formats::{Document, SubtitleFormatError, parse};
 use super::mkv::{self, ContainerIndex, IndexUnavailable};
-use super::opensubtitles::{self, OpenSubtitlesCom};
+use super::accounts;
+use super::opensubtitles::{self, Credentials, OpenSubtitlesCom};
 use super::pyfloat as pf;
 use super::runner::{Engine, Facts};
 use super::store::{DEFAULT_CEILING_BYTES, SubtitleStore};
@@ -561,6 +562,12 @@ pub struct SubtitleService {
     policy: SourcePolicy,
     hooks: RwLock<Hooks>,
     opensubtitles: RwLock<Option<Arc<OpenSubtitlesCom>>>,
+    /// OpenSubtitles.com as the settings keep it, and its file; changes one
+    /// at a time.
+    accounts: Mutex<accounts::Saved>,
+    account_store: accounts::Store,
+    account_dir: Option<std::path::PathBuf>,
+    accounts_lock: Mutex<()>,
     contexts: Mutex<Vec<(String, Context)>>,
     stopping: AtomicBool,
     /// Places taken by sessions being made, not yet registered. Changed only
@@ -616,6 +623,40 @@ impl SubtitleService {
             ..ListenConfig::default()
         };
         let hooks = default_hooks(&config, stremio, alive, &listen_config);
+        // What the settings kept wins over the environment file; with
+        // nothing kept, the environment's values are where they start.
+        let account_store = accounts::Store::new(root);
+        let mut opensubtitles = config.opensubtitles;
+        let saved = match account_store.load() {
+            Ok(Some(saved)) => saved,
+            Ok(None) => opensubtitles
+                .as_ref()
+                .map(|provider| accounts::Saved::from_credentials(&provider.credentials))
+                .unwrap_or_default(),
+            // Kept once and unreadable now: off, never the environment's
+            // account again, until the settings write it whole.
+            Err(error) => {
+                crate::log::warning(
+                    "media.subtitles.opensubtitles",
+                    &format!("OpenSubtitles.com settings unreadable ({:?}); the provider is off", error.kind()),
+                );
+                accounts::Saved { enabled: false, ..accounts::Saved::default() }
+            }
+        };
+        // Built from the settings either way: the environment's key with no
+        // account is not a provider that is on.
+        if let Some(provider) = &opensubtitles {
+            opensubtitles = Some(Arc::new(provider.with_credentials(saved.credentials(), root)));
+        }
+        // The quota the settings show, read once the worker is up rather
+        // than at the first search; off the start's own path.
+        if let Some(provider) = opensubtitles.clone()
+            && provider.credentials.account()
+        {
+            let _ = std::thread::Builder::new()
+                .name("opensubtitles-sign-in".into())
+                .spawn(move || provider.sign_in());
+        }
         Ok(Self {
             store,
             base_url: config.base_url.trim_end_matches('/').to_string(),
@@ -627,7 +668,11 @@ impl SubtitleService {
             max_bytes: config.max_bytes,
             policy: config.policy,
             hooks: RwLock::new(hooks),
-            opensubtitles: RwLock::new(config.opensubtitles),
+            opensubtitles: RwLock::new(opensubtitles),
+            accounts: Mutex::new(saved),
+            account_store,
+            account_dir: root.map(Path::to_path_buf),
+            accounts_lock: Mutex::new(()),
             contexts: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
             reserved: Mutex::new(0),
@@ -1086,6 +1131,137 @@ impl SubtitleService {
     }
 
     /// The direct providers' state, for diagnostics: no credential in it.
+    // ---------------------------------------------- OpenSubtitles.com setup
+
+    /// OpenSubtitles.com as set up: whether a key is kept, the accounts by
+    /// name, the one in use, whether it takes part, and the provider's own
+    /// state. Never a key or a password.
+    pub fn opensubtitles_settings(&self) -> Value {
+        let mut answer = locked(&self.accounts).as_json();
+        answer["provider"] = self
+            .opensubtitles()
+            .map(|provider| provider.status())
+            .unwrap_or(Value::Null);
+        answer
+    }
+
+    /// Checked with OpenSubtitles.com as it will be used, then kept, then put
+    /// in place of the provider; refused as the provider answered, with the
+    /// settings and the provider as they were.
+    ///
+    /// `change` answers what to check: the credentials the settings will
+    /// use (a key and an account), or nothing for a change that turns it off
+    /// or takes the account away, which asks OpenSubtitles.com nothing.
+    /// The check is made by a provider with no session file; only once the
+    /// settings are kept does the one used take its login over and write it.
+    fn change_opensubtitles(
+        &self,
+        change: impl FnOnce(&mut accounts::Saved) -> Result<Option<Credentials>, MediaError>,
+    ) -> Result<Value, MediaError> {
+        let _one = locked(&self.accounts_lock);
+        let mut next = locked(&self.accounts).clone();
+        let check = change(&mut next)?;
+        let current = self.opensubtitles();
+        let build = |credentials: Credentials, dir: Option<&Path>| match &current {
+            Some(provider) => provider.with_credentials(credentials, dir),
+            None => OpenSubtitlesCom::networked(credentials, dir),
+        };
+        let checked = match check {
+            Some(credentials) => {
+                let candidate = build(credentials, None);
+                if let Some(error) = accounts::verdict_error(candidate.verify()) {
+                    return Err(error);
+                }
+                Some(candidate)
+            }
+            None => None,
+        };
+        self.account_store
+            .save(&next)
+            .map_err(|error| MediaError::new("OPENSUBTITLES_NOT_KEPT", format!("the settings could not be kept: {error}"), 500))?;
+        // The one before first: from here it starts nothing and writes no
+        // session file, so the one used is the only writer.
+        if let Some(old) = &current {
+            old.retire();
+        }
+        let used = build(next.credentials(), self.account_dir.as_deref());
+        match &checked {
+            Some(candidate) => used.adopt(candidate),
+            // No account any more: its kept session goes with it.
+            None if next.account().is_none() => used.forget_session(),
+            None => {}
+        }
+        self.set_opensubtitles(Some(Arc::new(used)));
+        *locked(&self.accounts) = next;
+        crate::log::info("media.subtitles.opensubtitles", "OpenSubtitles.com settings changed");
+        Ok(self.opensubtitles_settings())
+    }
+
+    /// The settings' one form: the key (empty: the one kept), the username
+    /// and the password -- all needed. Checked together as they will be
+    /// used, then kept; the account replaces the one before and is used.
+    pub fn opensubtitles_setup(&self, key: &str, username: &str, password: &str) -> Result<Value, MediaError> {
+        let (key, username) = (key.trim().to_string(), username.trim().to_string());
+        let password = password.to_string();
+        if username.is_empty() || password.is_empty() {
+            return Err(MediaError::invalid_request("username and password are required"));
+        }
+        self.change_opensubtitles(|saved| {
+            if !key.is_empty() {
+                saved.api_key = Some(key.clone());
+            }
+            if saved.key().is_none() {
+                return Err(MediaError::new("OPENSUBTITLES_NO_KEY", "an API key is needed first", 409));
+            }
+            saved.enabled = true;
+            saved.accounts = vec![accounts::Account {
+                username: username.clone(),
+                password: password.clone(),
+                state: "ok".into(),
+            }];
+            saved.active = Some(username.clone());
+            Ok(Some(saved.credentials()))
+        })
+    }
+
+    /// The account taken away: the provider is off until another is saved.
+    pub fn opensubtitles_remove_account(&self, username: &str) -> Result<Value, MediaError> {
+        self.change_opensubtitles(|saved| {
+            if !saved.accounts.iter().any(|account| account.username == username) {
+                return Err(MediaError::not_found("no such OpenSubtitles.com account"));
+            }
+            saved.accounts.retain(|account| account.username != username);
+            if saved.active.as_deref() == Some(username) {
+                saved.active = None;
+            }
+            Ok(None)
+        })
+    }
+
+    /// On or off. On needs the key and the account kept, and is checked as
+    /// a save is; off asks nothing and keeps the account.
+    pub fn opensubtitles_use(&self, enabled: bool, active: Option<&str>) -> Result<Value, MediaError> {
+        self.change_opensubtitles(|saved| {
+            if let Some(name) = active {
+                if !saved.accounts.iter().any(|account| account.username == name) {
+                    return Err(MediaError::not_found("no such OpenSubtitles.com account"));
+                }
+                saved.active = Some(name.to_string());
+            }
+            saved.enabled = enabled;
+            if !enabled {
+                return Ok(None);
+            }
+            if saved.key().is_none() {
+                return Err(MediaError::new("OPENSUBTITLES_NO_KEY", "an API key is needed first", 409));
+            }
+            if saved.account().is_none() {
+                return Err(MediaError::new("OPENSUBTITLES_NO_ACCOUNT", "an account is needed first", 409));
+            }
+            Ok(Some(saved.credentials()))
+        })
+    }
+
     pub fn providers(&self) -> Value {
         match self.opensubtitles() {
             None => json!({}),
@@ -1351,12 +1527,22 @@ impl SubtitleService {
             };
             // The one call the quota counts, made for this one subtitle.
             let link = provider.download(file_id)?;
+            // Turned off or replaced while the link was being asked for:
+            // it is not followed.
+            if provider.is_retired() {
+                return Err(MediaError::not_found("that subtitle's provider is off"));
+            }
             // The link is fetched on the public path with nothing of the
             // provider's attached; it is a temporary credential of sorts and
             // never repeated in an error.
-            validate_source_url(&link, &self.policy)
-                .and_then(&get)
-                .map_err(|_| MediaError::upstream("the subtitle file could not be fetched"))?
+            let url = validate_source_url(&link, &self.policy)
+                .map_err(|_| MediaError::upstream("the subtitle file could not be fetched"))?;
+            // And again after the check, which may wait on a name lookup:
+            // turned off meanwhile, nothing is fetched.
+            if provider.is_retired() {
+                return Err(MediaError::not_found("that subtitle's provider is off"));
+            }
+            get(url).map_err(|_| MediaError::upstream("the subtitle file could not be fetched"))?
         } else {
             let url = validate_source_url(&subtitle.url, &self.policy)?;
             get(url)?

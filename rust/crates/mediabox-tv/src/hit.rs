@@ -3488,12 +3488,12 @@ fn a_sign_out_that_is_not_kept_is_said_in_the_settings() {
     let (ui, _scratch) = driven();
     app(|app| {
         app.stack.push(crate::route::Route::Settings);
-        app.account_answered(Ok(serde_json::json!({})), false);
+        app.account_answered(Ok(serde_json::json!({})), false, None);
     });
     assert_eq!(ui.get_notice(), "");
     assert!(crate::not_saved(&serde_json::json!({"authenticated": false, "sessionSaved": false})));
     assert!(!crate::not_saved(&serde_json::json!({"authenticated": true})));
-    app(|app| app.account_answered(Ok(serde_json::json!({})), true));
+    app(|app| app.account_answered(Ok(serde_json::json!({})), true, None));
     assert!(ui.get_notice().contains("kaydedilemedi"), "{}", ui.get_notice());
 }
 

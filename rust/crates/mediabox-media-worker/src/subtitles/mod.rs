@@ -2,6 +2,7 @@
 //! process, OpenSubtitles.com, and the service the routes call
 //! (`media/subtitles/`).
 
+pub mod accounts;
 pub mod audio;
 pub mod child;
 pub mod codepages;

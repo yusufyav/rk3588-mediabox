@@ -384,6 +384,9 @@ struct App {
     opening_committed: Option<Instant>,
     opening_at: Option<Instant>,
     account: screens::account::Account,
+    /// The OpenSubtitles.com account "Hesabı kaldır" was asked about: the
+    /// one taken away on yes, and only if it is still the one in use.
+    opensubtitles_removing: Option<String>,
     wifi: screens::wireless::Wifi,
     bt: screens::wireless::Bluetooth,
     diagnostics: screens::diagnostics::Diagnostics,
@@ -1847,6 +1850,7 @@ impl App {
                     (_, 1) => AccountTarget::Field(Field::Password),
                     (_, 2) => AccountTarget::Show,
                     (_, 3) => AccountTarget::Submit,
+                    (_, 4) => AccountTarget::Field(Field::Key),
                     _ => return pointer::Aim::Refused,
                 };
                 self.account.point(target)
@@ -6653,7 +6657,20 @@ impl App {
                 let Some(action) = row.action else {
                     return;
                 };
-                if action.confirms() {
+                if action == Action::OpenSubtitlesRemove {
+                    // Asked by name, and that name kept for the yes.
+                    let name = self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.pointer("/media/opensubtitles/active"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(name) = name {
+                        let question = format!("OpenSubtitles.com hesabı {name} kaldırılsın mı?");
+                        self.opensubtitles_removing = Some(name);
+                        self.open_sheet(Sheet::confirm(action, &question));
+                    }
+                } else if action.confirms() {
                     self.open_sheet(Sheet::confirm(action, action.question()));
                 } else {
                     self.run(action);
@@ -6903,6 +6920,7 @@ impl App {
         let audio = self.audio_status();
         let output = self.output_status();
         let session = screens::account::Session::from_status(self.status.as_ref());
+        let opensubtitles = self.status.as_ref().and_then(|s| s.pointer("/media/opensubtitles")).cloned();
         let plan = state::plan_catalogues(&self.board);
         let picks = spotlight::picks(&plan, &self.ui_prefs.spotlight);
         f(&screens::media_settings::Context {
@@ -6917,6 +6935,7 @@ impl App {
             audio_language: self.now.audio_language.as_deref(),
             subtitle_auto_sync: self.now.subtitle_auto_sync,
             subtitle_show_incompatible: self.now.subtitle_show_incompatible,
+            opensubtitles: opensubtitles.as_ref(),
             session: &session,
             kodi: self.kodi_installed(),
         })
@@ -7002,6 +7021,23 @@ impl App {
                 // whether anything was ever chosen reads as "Kapalı" too.
                 if language.is_none() || language != self.now.subtitle_preference {
                     self.set_subtitle_preference(language);
+                }
+            }
+            Control::SubtitleProviders => {
+                // Off or on; the account is the one kept under Hesaplar, and
+                // stays kept while it is off.
+                let account = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.pointer("/media/opensubtitles/active"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if index <= 1 {
+                    spawn_opensubtitles(
+                        mediabox_core::Request::OpenSubtitlesUse { enabled: index == 1, account },
+                        if index == 1 { "OpenSubtitles.com açıldı" } else { "OpenSubtitles.com kapatıldı" },
+                        None,
+                    );
                 }
             }
             Control::AudioLanguage => {
@@ -8120,11 +8156,58 @@ impl App {
     /// The one place the password leaves the screen. It is moved out here and
     /// wiped as soon as the answer lands, either way — see `account_answered`.
     fn sign_in(&mut self) {
+        use screens::account::Kind;
         let email = self.account.email().trim().to_string();
         let password = self.account.password().to_string();
-        self.account.begin("Bağlanıyor…");
+        let ticket = self.account.begin("Bağlanıyor…");
         self.paint();
-        spawn_media_login(email, password);
+        match self.account.kind {
+            Kind::Stremio => spawn_media_login(email, password, ticket),
+            // OpenSubtitles.com checks the key and the account together
+            // before the box keeps either.
+            Kind::OpenSubtitles => {
+                let api_key = self.account.key().trim().to_string();
+                // Out of the form and off the screen now, not when the
+                // answer comes: the request is the only copy left.
+                self.account.forget_password();
+                self.paint();
+                let done = if email.is_empty() { "API anahtarı kaydedildi" } else { "OpenSubtitles.com hesabı kaydedildi" };
+                spawn_opensubtitles(
+                    mediabox_core::Request::OpenSubtitlesSetup {
+                        api_key: api_key.into(),
+                        username: email,
+                        password: password.into(),
+                    },
+                    done,
+                    Some(ticket),
+                );
+            }
+        }
+    }
+
+    /// OpenSubtitles.com's settings answered: the status read again, and
+    /// what was asked said -- on the form if it came from the form, else
+    /// as a notice.
+    fn opensubtitles_answered(&mut self, said: String, kept: bool, ticket: Option<u64>, status: Option<Value>) {
+        if let Some(status) = status {
+            self.status = Some(status);
+        }
+        // Only the form that asked, still waiting: not one opened since,
+        // nor Stremio's.
+        let form = self.route() == Route::Account
+            && self.account.kind == screens::account::Kind::OpenSubtitles
+            && self.account.awaits(ticket);
+        if form {
+            self.account.opensubtitles_answered(&said, kept);
+            if kept {
+                self.back();
+            }
+        }
+        if !form || kept {
+            self.say(said);
+        }
+        self.recompose_settings();
+        self.paint();
     }
 
     /// Everything the interface holds of the account that was signed in.
@@ -8177,15 +8260,22 @@ impl App {
     /// reply, so what the screen shows afterwards is what the box will say to
     /// anybody else who asks.
     /// `lost`: the media core signed in or out and could not write it down.
-    fn account_answered(&mut self, answer: Result<Value, String>, lost: bool) {
+    /// `ticket`: the form's login it answers; none for a sign-out from the
+    /// settings. Only the form waiting for it is changed by it.
+    fn account_answered(&mut self, answer: Result<Value, String>, lost: bool, ticket: Option<u64>) {
+        let form = self.account.kind == screens::account::Kind::Stremio && self.account.awaits(ticket);
         match answer {
             Ok(status) => {
                 self.status = Some(status);
-                self.account.signed_in(self.status.as_ref(), lost);
+                if form {
+                    self.account.signed_in(self.status.as_ref(), lost);
+                } else {
+                    self.account.session = screens::account::Session::from_status(self.status.as_ref());
+                }
                 // Signing out is asked for elsewhere, and the form with its
                 // notice is not what is on the screen then.
-                if lost && self.route() != Route::Account {
-                    self.say(self.account.notice.clone());
+                if lost && (!form || self.route() != Route::Account) {
+                    self.say(self.account.said(true));
                 }
                 self.recompose_settings();
                 // The catalogue is assembled from whatever add-ons the account
@@ -8204,7 +8294,9 @@ impl App {
                 spawn_content(None, None);
             }
             Err(why) => {
-                self.account.failed(&why);
+                if form {
+                    self.account.failed(&why);
+                }
                 // It was done, and only the status after it did not come.
                 if lost {
                     self.say("Hesap değişikliği kaydedilemedi: cihaz yeniden başlayınca geri alınabilir".into());
@@ -8895,6 +8987,30 @@ impl App {
             Action::SignOut => {
                 self.say("Hesap bağlantısı kesiliyor…".into());
                 spawn_media_logout();
+            }
+            Action::OpenSubtitles => {
+                self.account.open_as(screens::account::Kind::OpenSubtitles, self.status.as_ref());
+                self.open(Route::Account);
+            }
+            Action::OpenSubtitlesRemove => {
+                let asked = self.opensubtitles_removing.take();
+                let now = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.pointer("/media/opensubtitles/active"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // Another account came in while the question was open: it is
+                // not the one the yes was given for.
+                if asked.is_some() && asked != now {
+                    self.say("Hesap değişti, kaldırılmadı".into());
+                } else if let Some(username) = asked {
+                    spawn_opensubtitles(
+                        mediabox_core::Request::OpenSubtitlesAccountRemove { username },
+                        "OpenSubtitles.com hesabı kaldırıldı",
+                        None,
+                    );
+                }
             }
             Action::OpenWifi => {
                 self.wifi.open();
@@ -9644,6 +9760,8 @@ impl App {
     }
 
     fn back(&mut self) {
+        // What was typed on the sign-in form goes in `paint`, with the
+        // panel's copies, whichever way the form is left.
         if self.stack.pop() {
             if self.route() != Route::Detail {
                 self.detail = None;
@@ -10076,6 +10194,13 @@ impl App {
         }
 
         self.paint_sheet(&window);
+
+        // Off the sign-in form by any way (Back, Home, a route opened over
+        // it): what was typed goes, and with it the panel's copies.
+        if route != Route::Account && self.account.holds_secret() {
+            self.account.forget_password();
+            self.paint_account(&window);
+        }
 
         match route {
             Route::Boot => {}
@@ -11772,6 +11897,13 @@ impl App {
         let account = &self.account;
         let (email_before, email_after) = account.split(Field::Email);
         let (secret_before, secret_after) = account.split(Field::Password);
+        let (key_before, key_after) = account.split(Field::Key);
+        window.set_account_key_text(account.key().into());
+        window.set_account_key_before(key_before.into());
+        window.set_account_key_after(key_after.into());
+        window.set_account_key_placeholder(
+            if account.key_kept() { "Kayıtlı · değiştirmek için yazın" } else { "" }.into(),
+        );
         window.set_account_email(account.email().into());
         window.set_account_email_before(email_before.into());
         window.set_account_email_after(email_after.into());
@@ -11782,6 +11914,7 @@ impl App {
         window.set_account_show(account.showing());
         window.set_account_focus(
             match account.focus {
+                Focus::Field(Field::Key) => "key",
                 Focus::Field(Field::Email) => "email",
                 Focus::Field(Field::Password) => "password",
                 Focus::Show => "show",
@@ -11792,6 +11925,7 @@ impl App {
         );
         window.set_account_editing(
             match account.field {
+                Field::Key => "key",
                 Field::Email => "email",
                 Field::Password => "password",
             }
@@ -11809,11 +11943,18 @@ impl App {
             if account.busy {
                 "Bağlanıyor…"
             } else {
-                "Giriş yap"
+                account.kind.submit()
             }
             .into(),
         );
         window.set_account_submit_ready(account.can_submit());
+        let (first, placeholder, second) = account.kind.labels();
+        window.set_account_stremio(account.kind == screens::account::Kind::Stremio);
+        window.set_account_has_key(account.kind == screens::account::Kind::OpenSubtitles);
+        window.set_account_heading(account.kind.heading().into());
+        window.set_account_first_label(first.into());
+        window.set_account_first_placeholder(placeholder.into());
+        window.set_account_second_label(second.into());
 
         let shifted = account.keys.shifted();
         let keys: Vec<KeyRow> = account
@@ -12200,6 +12341,7 @@ impl App {
             opening_committed: None,
             opening_at: None,
             account: screens::account::Account::new(),
+            opensubtitles_removing: None,
             wifi: screens::wireless::Wifi::new(),
             bt: screens::wireless::Bluetooth::new(),
             diagnostics: screens::diagnostics::Diagnostics::new(),
@@ -14354,7 +14496,7 @@ fn spawn_kodi(command: KodiCommand) {
 /// ends. It is a field in a JSON body over the daemon's socket: never a process
 /// argument, never a shell word, and never printed — the error path below
 /// reports the daemon's message and nothing of what was typed.
-fn spawn_media_login(email: String, password: String) {
+fn spawn_media_login(email: String, password: String, ticket: u64) {
     detached("mediabox-tv-account", async move {
         let client = rpc::Client::new(socket_path());
         let answer = match client.media_login(&email, &password).await {
@@ -14366,8 +14508,47 @@ fn spawn_media_login(email: String, password: String) {
             Err(error) => (Err(error), false),
         };
         drop(password);
-        account_answer(answer);
+        account_answer(answer, Some(ticket));
     });
+}
+
+/// One OpenSubtitles.com setting: sent, the status read again, and the
+/// answer in the viewer's words. A key or a password is in `request` alone,
+/// moved in and dropped here, never printed.
+/// `ticket`: the form's request it answers; none for a row of the settings.
+fn spawn_opensubtitles(request: mediabox_core::Request, done: &'static str, ticket: Option<u64>) {
+    detached("mediabox-tv-opensubtitles", async move {
+        let client = rpc::Client::new(socket_path());
+        let answer = client.request(&request).await;
+        drop(request);
+        let (said, kept) = match &answer {
+            Ok(_) => (done.to_string(), true),
+            Err(error) => (opensubtitles_refusal(&error.to_string()), false),
+        };
+        let status = client.status().await.ok();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.opensubtitles_answered(said, kept, ticket, status));
+        });
+    });
+}
+
+/// What the box's refusal means, in the viewer's words: by the code the
+/// worker answered, never the words it was asked with.
+fn opensubtitles_refusal(raw: &str) -> String {
+    let said = |code: &str| raw.contains(code);
+    if said("OPENSUBTITLES_KEY_REFUSED") {
+        "OpenSubtitles.com API anahtarını kabul etmedi".into()
+    } else if said("OPENSUBTITLES_ACCOUNT_REFUSED") {
+        "Kullanıcı adı ya da şifre yanlış".into()
+    } else if said("OPENSUBTITLES_RATE_LIMITED") {
+        "OpenSubtitles.com beklemeyi istiyor, biraz sonra yeniden deneyin".into()
+    } else if said("OPENSUBTITLES_UNREACHABLE") {
+        "OpenSubtitles.com'a ulaşılamadı".into()
+    } else if said("OPENSUBTITLES_NO_KEY") {
+        "Önce API anahtarını kaydedin".into()
+    } else {
+        "Kaydedilemedi".into()
+    }
 }
 
 /// What signing in or out says when it holds only until the next start.
@@ -14375,10 +14556,10 @@ fn not_saved(reply: &Value) -> bool {
     reply.get("sessionSaved").and_then(Value::as_bool) == Some(false)
 }
 
-fn account_answer((answer, lost): (rpc::Result<Value>, bool)) {
+fn account_answer((answer, lost): (rpc::Result<Value>, bool), ticket: Option<u64>) {
     let answer = answer.map_err(|error| error.to_string());
     let _ = slint::invoke_from_event_loop(move || {
-        with_app(|app| app.account_answered(answer, lost));
+        with_app(|app| app.account_answered(answer, lost, ticket));
     });
 }
 
@@ -14389,7 +14570,7 @@ fn spawn_media_logout() {
             Ok(reply) => (client.status().await, not_saved(&reply)),
             Err(error) => (Err(error), false),
         };
-        account_answer(answer);
+        account_answer(answer, None);
     });
 }
 

@@ -881,6 +881,9 @@ impl MediaCore {
                 200,
                 &json!({"providers": self.subtitles.providers()}),
             )),
+            ("subtitles", 2) if parts[1] == "opensubtitles" => {
+                Ok(json_response(200, &self.subtitles.opensubtitles_settings()))
+            }
             ("subtitles", 3) => {
                 let extra: Vec<(String, String)> = params
                     .iter()
@@ -918,6 +921,8 @@ impl MediaCore {
         Ok(json!({
             "available": true,
             "provider": self.stremio.session_status()?.as_json(),
+            // OpenSubtitles.com as the settings set it up; no key, no password.
+            "opensubtitles": self.subtitles.opensubtitles_settings(),
             "capabilityProfile": self.profile.name,
             "sessions": self.sessions.active().len(),
             "library": library,
@@ -1124,6 +1129,23 @@ impl MediaCore {
             }
             ("subtitles", 2) if parts[1] == "sync" => {
                 Ok(json_response(202, &self.subtitles.sync(body)?))
+            }
+            // OpenSubtitles.com from the settings: the key, an account added
+            // or taken away, which one is used. A key or a password is read
+            // here and never answered back.
+            ("subtitles", 3) if parts[1] == "opensubtitles" => {
+                let text = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+                let answer = match parts[2] {
+                    "setup" => self.subtitles.opensubtitles_setup(&text("apiKey"), &text("username"), &text("password"))?,
+                    "remove" => self.subtitles.opensubtitles_remove_account(&text("username"))?,
+                    "use" => {
+                        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let active = body.get("account").and_then(Value::as_str).filter(|name| !name.is_empty());
+                        self.subtitles.opensubtitles_use(enabled, active)?
+                    }
+                    _ => return Err(MediaError::not_found("no such OpenSubtitles.com setting")),
+                };
+                Ok(json_response(200, &answer))
             }
             ("session", 3) if parts[2] == "release" => {
                 Ok(json_response(200, &self.sessions.release(parts[1])?))

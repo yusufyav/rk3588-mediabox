@@ -186,6 +186,23 @@ pub fn media_login(email: &str, password: &str) -> Value {
     json!({"command": "media_login", "email": email, "password": password})
 }
 
+/// The one OpenSubtitles.com form: the application's key (empty keeps the
+/// kept one) and an account (both empty: none). The box checks them together
+/// with OpenSubtitles.com before it keeps either, and never sends them back.
+pub fn opensubtitles_setup(key: &str, username: &str, password: &str) -> Value {
+    json!({"command": "open_subtitles_setup", "api_key": key, "username": username, "password": password})
+}
+
+pub fn opensubtitles_account_remove(username: &str) -> Value {
+    json!({"command": "open_subtitles_account_remove", "username": username})
+}
+
+/// Whether OpenSubtitles.com takes part, and with which account (none: the
+/// application's own quota).
+pub fn opensubtitles_use(enabled: bool, account: Option<&str>) -> Value {
+    json!({"command": "open_subtitles_use", "enabled": enabled, "account": account})
+}
+
 pub fn media_logout() -> Value {
     json!({"command": "media_logout"})
 }

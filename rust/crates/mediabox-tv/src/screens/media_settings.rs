@@ -169,6 +169,9 @@ pub enum Control {
     SubtitleLanguage,
     AutoSync,
     ShowIncompatible,
+    /// "Harici altyazı sağlayıcılar": OpenSubtitles.com off, without an
+    /// account, or with one of the accounts added under Ayarlar > Hesaplar.
+    SubtitleProviders,
     CaptionSize,
     CaptionColor,
     CaptionEdge,
@@ -338,6 +341,9 @@ pub struct Context<'a> {
     pub audio_language: Option<&'a str>,
     pub subtitle_auto_sync: Option<bool>,
     pub subtitle_show_incompatible: Option<bool>,
+    /// OpenSubtitles.com as the worker has it set up (`/media/opensubtitles`
+    /// in the status): no key or password in it.
+    pub opensubtitles: Option<&'a serde_json::Value>,
     pub session: &'a Session,
     /// Kodi is installed, as far as the launcher knows.
     pub kodi: bool,
@@ -632,7 +638,34 @@ fn subtitle_rows(ctx: &Context) -> Vec<Row> {
         }),
         auto_sync,
         incompatible,
+        providers_row(ctx.opensubtitles),
     ]
+}
+
+/// "Harici altyazı sağlayıcılar": OpenSubtitles.com off or on. Its key and
+/// its account are set up under Ayarlar > Hesaplar, and this row cannot be
+/// turned on before they are.
+fn providers_row(setup: Option<&serde_json::Value>) -> Row {
+    let read = |name: &str| setup.and_then(|v| v.get(name));
+    let key_set = read("keySet").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let account = read("active").and_then(serde_json::Value::as_str).is_some();
+    let on = read("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true) && key_set && account;
+    let choices = ["Kapalı", "OpenSubtitles.com"];
+    let mut row = Row {
+        value: choices[on as usize].into(),
+        choices: choices.iter().map(|c| c.to_string()).collect(),
+        selected: on as usize,
+        ..Row::new(Control::SubtitleProviders, RowKind::Choice, "Harici altyazı sağlayıcılar", "")
+    };
+    if setup.is_none() {
+        row.enabled = false;
+        row.value = "—".into();
+    } else if !key_set || !account {
+        // Refused, and why: nothing to turn on before Hesaplar has it.
+        row.enabled = false;
+        row.value = "Kapalı · Ayarlar > Hesaplar".into();
+    }
+    row
 }
 
 /// The reference's account page has its identity card and the way out of
@@ -1251,6 +1284,7 @@ mod tests {
             audio_language: None,
             subtitle_auto_sync: None,
             subtitle_show_incompatible: None,
+            opensubtitles: None,
             session,
             kodi: true,
         }
@@ -1347,7 +1381,9 @@ mod tests {
         assert_eq!(screen.step(1, 0, &rows), Step::Moved);
         assert_eq!(screen.zone, Zone::Controls);
         assert_eq!(screen.row(), 0);
-        for _ in 1..rows.len() {
+        // "Harici altyazı sağlayıcılar" is closed with no setup read, and
+        // stepped over.
+        for _ in 1..rows.iter().filter(|row| row.enabled).count() {
             assert_eq!(screen.step(0, 1, &rows), Step::Moved);
         }
         assert_eq!(screen.step(0, 1, &rows), Step::Unchanged, "the last row");
@@ -1576,7 +1612,9 @@ mod tests {
         assert_eq!(rows[0].group, "Altyazılar");
         assert_eq!(rows[0].value, "Türkçe");
         assert!(!rows[6].on && rows[7].on);
-        assert!(rows.iter().all(|row| row.enabled));
+        assert!(rows.iter().take(8).all(|row| row.enabled));
+        assert_eq!(rows[8].label, "Harici altyazı sağlayıcılar");
+        assert!(!rows[8].enabled, "nothing to choose before the setup is read");
         assert_eq!((rows[1].value.as_str(), rows[2].value.as_str()), ("100%", "5%"), "the defaults, as the reference writes them");
         assert_eq!(rows[3].swatch, Some(0xffff_ffff));
         assert_eq!(rows[4].swatch, Some(0), "no band: transparent");

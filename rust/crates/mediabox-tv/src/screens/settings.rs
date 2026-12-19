@@ -51,6 +51,11 @@ pub enum Action {
     /// Disconnect the Stremio account. Somebody's add-ons stop being the ones
     /// this box uses, so it asks first.
     SignOut,
+    /// OpenSubtitles.com's form on the account route: the application's
+    /// key and an account, saved together.
+    OpenSubtitles,
+    /// Take the OpenSubtitles.com account away; asked first.
+    OpenSubtitlesRemove,
     /// Opens the list of the lights' modes, with the one they are in marked.
     ChooseLeds,
     /// Set the board's indicator lights to this mode: what choosing one in
@@ -128,7 +133,7 @@ impl Action {
     pub fn confirms(self) -> bool {
         matches!(
             self,
-            Action::RestartPlayer | Action::Restart | Action::Shutdown | Action::SignOut
+            Action::RestartPlayer | Action::Restart | Action::Shutdown | Action::SignOut | Action::OpenSubtitlesRemove
         )
     }
 
@@ -136,6 +141,7 @@ impl Action {
         match self {
             Action::RestartPlayer => "Oynatıcı yeniden başlatılsın mı?",
             Action::SignOut => "Stremio hesabının bağlantısı kesilsin mi?",
+            Action::OpenSubtitlesRemove => "OpenSubtitles.com hesabı kaldırılsın mı?",
             Action::Restart => "Cihaz yeniden başlatılsın mı?",
             Action::Shutdown => "Cihaz kapatılsın mı?",
             _ => "",
@@ -151,6 +157,7 @@ impl Action {
                 | Action::OpenWifi
                 | Action::OpenBluetooth
                 | Action::OpenAccount
+                | Action::OpenSubtitles
                 | Action::ChooseLeds
                 | Action::ChooseLayout
                 | Action::ChooseCecTarget
@@ -190,7 +197,7 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Playback => "Oynatma",
-            Page::Account => "Hesap",
+            Page::Account => "Hesaplar",
             Page::Cec => "HDMI-CEC",
             Page::Output => OUTPUT,
             Page::Cooling => COOLING,
@@ -202,7 +209,7 @@ impl Page {
     pub fn blurb(self) -> &'static str {
         match self {
             Page::Playback => "Oynatıcının durumu ve yeniden başlatılması",
-            Page::Account => "Stremio hesabı ve eklentileri",
+            Page::Account => "Stremio ve OpenSubtitles.com",
             Page::Cec => "TV kumandası ve güç",
             Page::Output => "Çözünürlük, yenileme hızı ve renk",
             Page::Cooling => "Fan eğrisi ve işlemci sıcaklığı",
@@ -1919,6 +1926,65 @@ fn signed_in(status: Option<&Value>) -> bool {
 /// shows a sign-out button to somebody who is not signed in is a screen that
 /// has not read its own state.
 fn account(status: Option<&Value>) -> Vec<Row> {
+    let mut rows = stremio_account(status);
+    rows.extend(opensubtitles_account(status));
+    rows
+}
+
+/// OpenSubtitles.com, laid out as Stremio's section above it: the way in
+/// (the one form: key, username, password), then what is set up, read, and
+/// the way out of the account on a row of its own, asked first.
+fn opensubtitles_account(status: Option<&Value>) -> Vec<Row> {
+    let setup = status.and_then(|v| v.pointer("/media/opensubtitles"));
+    let read = |path: &str| setup.and_then(|v| v.pointer(path));
+    let key_set = read("/keySet").and_then(Value::as_bool).unwrap_or(false);
+    let enabled = read("/enabled").and_then(Value::as_bool).unwrap_or(true);
+    let active = read("/active").and_then(Value::as_str);
+    let signed = read("/provider/authenticated").and_then(Value::as_bool).unwrap_or(false);
+    let left = read("/provider/remainingDownloads").and_then(Value::as_i64);
+    let allowed = read("/provider/allowedDownloads").and_then(Value::as_i64);
+    let refused = read("/provider/state").and_then(Value::as_str) == Some("login-refused");
+    let (state, tone) = if !key_set {
+        ("API anahtarı yok", "warn")
+    } else if active.is_none() {
+        ("Hesap yok", "warn")
+    } else if !enabled {
+        ("Kapalı", "")
+    } else if refused {
+        ("Hesap reddedildi", "warn")
+    } else if signed {
+        ("Bağlı", "good")
+    } else {
+        ("Bağlanıyor…", "")
+    };
+    let mut rows = vec![
+        Row::header("OpenSubtitles.com"),
+        Row::act(if active.is_some() { "Hesabı değiştir" } else { "Giriş yap" }, Action::OpenSubtitles),
+        Row::toned("Durum", state, tone),
+        Row::reading("Hesap", active.unwrap_or("—")),
+        Row::reading(
+            "Kalan indirme hakkı",
+            match (left, allowed) {
+                (Some(left), Some(allowed)) => format!("{left} / {allowed}"),
+                (Some(left), None) => left.to_string(),
+                _ => "—".into(),
+            },
+        ),
+        Row::reading("API anahtarı", if key_set { "Kayıtlı" } else { "Yok" }),
+    ];
+    if active.is_some() {
+        rows.push(Row::act("Hesabı kaldır", Action::OpenSubtitlesRemove));
+    }
+    rows
+}
+
+fn stremio_account(status: Option<&Value>) -> Vec<Row> {
+    let mut rows = vec![Row::header("Stremio")];
+    rows.extend(stremio_rows(status));
+    rows
+}
+
+fn stremio_rows(status: Option<&Value>) -> Vec<Row> {
     let signed_in = signed_in(status);
     let note = Row::reading(
         "Eklentiler",
@@ -2775,7 +2841,8 @@ mod tests {
         let rows = account_rows(Some(&status));
         assert_eq!(value_of(&rows, "Durum"), "Bağlı değil");
         let actions: Vec<Action> = rows.iter().filter_map(|row| row.action).collect();
-        assert_eq!(actions, [Action::OpenAccount]);
+        // Stremio's way in, then OpenSubtitles.com's key (none kept yet).
+        assert_eq!(actions, [Action::OpenAccount, Action::OpenSubtitles]);
         // A sign-out button in front of somebody who is not signed in is a
         // screen that has not read its own state.
         assert!(!actions.contains(&Action::SignOut));
@@ -2789,7 +2856,7 @@ mod tests {
         assert!(rows.iter().any(|row| row.value == "someone@example.com"));
         assert!(rows.iter().any(|row| row.value == "7"));
         let actions: Vec<Action> = rows.iter().filter_map(|row| row.action).collect();
-        assert_eq!(actions, [Action::SignOut]);
+        assert_eq!(actions, [Action::SignOut, Action::OpenSubtitles]);
     }
 
     /// The card on the category says the same thing the page does.
@@ -2815,7 +2882,7 @@ mod tests {
         assert_eq!(value_of(&rows, "Durum"), "Bağlı değil");
         assert_eq!(
             rows.iter().filter_map(|row| row.action).collect::<Vec<_>>(),
-            [Action::OpenAccount]
+            [Action::OpenAccount, Action::OpenSubtitles]
         );
     }
 

@@ -30,7 +30,7 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 
 const TABS: [(&str, &str); 11] = [
-    ("account", "Hesap"),
+    ("account", "Hesaplar"),
     ("playback", "Oynatma"),
     ("network", "Ağ"),
     ("bluetooth", "Bluetooth"),
@@ -258,6 +258,273 @@ fn Account() -> impl IntoView {
     }
 }
 
+/// OpenSubtitles.com: the application's key, the accounts signed in to, and
+/// which one is used. The key and the passwords go to the box once and are
+/// never shown again; the box checks each with OpenSubtitles.com first.
+#[component]
+fn OpenSubtitles() -> impl IntoView {
+    let toaster = expect_context::<Toaster>();
+    let key = RwSignal::new(String::new());
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let editing = RwSignal::new(0u8);
+    let busy = RwSignal::new(false);
+    let setup = RwSignal::new(None::<Value>);
+    // "Hesabı kaldır" asked once more, on the card, before anything goes.
+    // The account asked about, so a refresh that brings another one in
+    // takes the question away rather than turning it onto that one.
+    let removing = RwSignal::new(None::<String>);
+
+    // Read now and every few seconds: a login made after the page opened
+    // (the worker's own, at start) is what Durum and the quota say.
+    let refresh = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(status) = api::control(api::status()).await {
+                setup.set(status.pointer("/media/opensubtitles").cloned());
+            }
+        });
+    };
+    refresh();
+    let handle = set_interval_with_handle(refresh, std::time::Duration::from_secs(5)).ok();
+    on_cleanup(move || {
+        if let Some(handle) = handle {
+            handle.clear();
+        }
+    });
+
+    let read = move |path: &str| setup.with(|found| found.as_ref().and_then(|v| v.pointer(path)).cloned());
+    let key_set = move || read("/keySet").and_then(|v| v.as_bool()).unwrap_or(false);
+    let enabled = move || read("/enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let active = move || read("/active").and_then(|v| v.as_str().map(str::to_string));
+    let signed = move || read("/provider/authenticated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let quota = move || {
+        match (
+            read("/provider/remainingDownloads").and_then(|v| v.as_i64()),
+            read("/provider/allowedDownloads").and_then(|v| v.as_i64()),
+        ) {
+            (Some(left), Some(allowed)) => format!("{left} / {allowed}"),
+            (Some(left), None) => left.to_string(),
+            _ => "—".into(),
+        }
+    };
+    // The same words as the television's section.
+    let state = move || -> (&'static str, &'static str) {
+        if !key_set() {
+            ("API anahtarı yok", "warn")
+        } else if active().is_none() {
+            ("Hesap yok", "warn")
+        } else if !enabled() {
+            ("Kapalı", "")
+        } else if read("/provider/state").and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some("login-refused") {
+            ("Hesap reddedildi", "warn")
+        } else if signed() {
+            ("Bağlı", "ok")
+        } else {
+            ("Bağlanıyor…", "")
+        }
+    };
+
+    // One request, and the card as the box answers it.
+    let send = move |request: Value, done: &'static str| {
+        busy.set(true);
+        spawn_local(async move {
+            match api::control(request).await {
+                Ok(answer) => {
+                    setup.set(Some(answer));
+                    toaster.say(done.to_string());
+                }
+                Err(error) => toaster.warn(opensubtitles_refusal(&error.code, &error.message)),
+            }
+            busy.set(false);
+        });
+    };
+
+    // Why "Kaydet" cannot be pressed: all three, a kept key may stay empty.
+    let blocked = move || -> &'static str {
+        if key.get().trim().is_empty() && !key_set() {
+            "API anahtarı girin"
+        } else if username.get().trim().is_empty() {
+            "Kullanıcı adı girin"
+        } else if password.get().is_empty() {
+            "Şifre girin"
+        } else {
+            ""
+        }
+    };
+    let save = Callback::new(move |()| {
+        if busy.get_untracked() || !blocked().is_empty() {
+            return;
+        }
+        let (value, name, secret) = (key.get_untracked(), username.get_untracked(), password.get_untracked());
+        // Off the page before the request leaves: it is the only copy.
+        key.set(String::new());
+        password.set(String::new());
+        username.set(String::new());
+        send(api::opensubtitles_setup(value.trim(), name.trim(), &secret), "OpenSubtitles.com hesabı kaydedildi");
+    });
+
+    let field = move |at: u8| match at {
+        0 => key,
+        1 => username,
+        _ => password,
+    };
+
+    view! {
+        <div class="panel">
+            <h2>"OpenSubtitles.com"</h2>
+            {move || {
+                let (said, tone) = state();
+                view! {
+                    <div class="rows">
+                        <Row label="Durum" value=said tone=tone />
+                        <Row label="Hesap" value=active().unwrap_or_else(|| "—".into()) />
+                        <Row label="Kalan indirme hakkı" value=quota() />
+                        <Row label="API anahtarı" value=if key_set() { "Kayıtlı" } else { "Yok" } />
+                    </div>
+                }
+            }}
+            {move || {
+                active().map(|name| {
+                    let on = enabled();
+                    let (pick, drop) = (name.clone(), name);
+                    view! {
+                        <div class="actions-row">
+                            <Action
+                                label=if on { "Kapat" } else { "Aç" }
+                                variant="ghost"
+                                disabled=Signal::derive(move || busy.get())
+                                on_press=Callback::new(move |()| {
+                                    send(
+                                        api::opensubtitles_use(!on, Some(&pick)),
+                                        if on { "OpenSubtitles.com kapatıldı" } else { "OpenSubtitles.com açıldı" },
+                                    )
+                                })
+                            />
+                            {move || {
+                                let drop = drop.clone();
+                                if removing.get().as_deref() == Some(drop.as_str()) {
+                                    view! {
+                                        <span class="panel-note">{format!("{drop} kaldırılsın mı?")}</span>
+                                        <Action
+                                            label="Vazgeç"
+                                            variant="ghost"
+                                            autofocus=true
+                                            on_press=Callback::new(move |()| removing.set(None))
+                                        />
+                                        <Action
+                                            label="Kaldır"
+                                            variant="ghost"
+                                            disabled=Signal::derive(move || busy.get())
+                                            on_press=Callback::new(move |()| {
+                                                removing.set(None);
+                                                send(api::opensubtitles_account_remove(&drop), "OpenSubtitles.com hesabı kaldırıldı")
+                                            })
+                                        />
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! {
+                                        <Action
+                                            label="Hesabı kaldır"
+                                            variant="ghost"
+                                            disabled=Signal::derive(move || busy.get())
+                                            on_press={
+                                                let asked = drop.clone();
+                                                Callback::new(move |()| removing.set(Some(asked.clone())))
+                                            }
+                                        />
+                                    }
+                                        .into_any()
+                                }
+                            }}
+                        </div>
+                    }
+                })
+            }}
+            <div class="keyboard">
+                <div class="fields" data-row="1">
+                    <Field
+                        label="API anahtarı"
+                        value=key
+                        key="field:os-key"
+                        secret=true
+                        placeholder=if key_set() { "Kayıtlı · değiştirmek için yazın" } else { "" }
+                        on_focus=Callback::new(move |()| editing.set(0))
+                        on_enter=save
+                    />
+                    <Field
+                        label="Kullanıcı adı"
+                        value=username
+                        key="field:os-user"
+                        on_focus=Callback::new(move |()| editing.set(1))
+                        on_enter=save
+                    />
+                    <Field
+                        label="Şifre"
+                        value=password
+                        key="field:os-password"
+                        secret=true
+                        on_focus=Callback::new(move |()| editing.set(2))
+                        on_enter=save
+                    />
+                </div>
+                <div class="actions-row">
+                    <Action
+                        label=move || if busy.get() { "Bağlanıyor…".to_string() } else { "Kaydet".to_string() }
+                        variant="primary"
+                        disabled=Signal::derive(move || busy.get() || !blocked().is_empty())
+                        on_press=save
+                    />
+                </div>
+                {move || view! { <Keyboard value=field(editing.get()) /> }}
+                <div class="keys wide" data-row="1">
+                    <button
+                        class="key wide"
+                        data-focus="1"
+                        data-focus-key="key:os-back"
+                        tabindex="-1"
+                        on:click=move |_| field(editing.get()).update(|value| { value.pop(); })
+                    >
+                        "Sil"
+                    </button>
+                    <button
+                        class="key wide"
+                        data-focus="1"
+                        data-focus-key="key:os-clear"
+                        tabindex="-1"
+                        on:click=move |_| field(editing.get()).set(String::new())
+                    >
+                        "Temizle"
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+/// What the box's refusal means, in the words of the page.
+/// The worker's code travels inside the daemon's message (`MEDIA_WORKER_ERROR`
+/// wraps the worker's answer), so it is looked for there.
+fn opensubtitles_refusal(code: &str, message: &str) -> String {
+    let said = |wanted: &str| code == wanted || message.contains(wanted);
+    if said("OPENSUBTITLES_KEY_REFUSED") {
+        "OpenSubtitles.com API anahtarını kabul etmedi".into()
+    } else if said("OPENSUBTITLES_ACCOUNT_REFUSED") {
+        "Kullanıcı adı ya da şifre yanlış".into()
+    } else if said("OPENSUBTITLES_RATE_LIMITED") {
+        "OpenSubtitles.com biraz beklemeyi istiyor, sonra yeniden deneyin".into()
+    } else if said("OPENSUBTITLES_UNREACHABLE") {
+        "OpenSubtitles.com'a ulaşılamadı".into()
+    } else if said("OPENSUBTITLES_NO_KEY") {
+        "Önce API anahtarını kaydedin".into()
+    } else {
+        "Kaydedilemedi".into()
+    }
+}
+
 #[component]
 pub fn Settings() -> impl IntoView {
     let tab = RwSignal::new("playback".to_string());
@@ -371,7 +638,7 @@ pub fn Settings() -> impl IntoView {
                             "audio" => view! { <Audio caps=caps /> }.into_any(),
                             "power" => view! { <Power system=system /> }.into_any(),
                             "cooling" => view! { <Cooling fan=fan /> }.into_any(),
-                            "account" => view! { <Account /> }.into_any(),
+                            "account" => view! { <Account /> <OpenSubtitles /> }.into_any(),
                             "system" => view! { <SystemPanel system=system /> }.into_any(),
                             _ => {
                                 view! { <Diagnostics system=system vitals=vitals /> }.into_any()

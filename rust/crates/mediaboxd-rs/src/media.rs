@@ -154,6 +154,13 @@ impl MediaClient {
         self.get(&["media", "subtitles", "providers"], &[]).await
     }
 
+    /// OpenSubtitles.com's settings, changed: `key`, `account`, `remove` or
+    /// `use`. The worker checks with OpenSubtitles.com and answers the
+    /// settings as they now are, with no key or password in them.
+    pub async fn opensubtitles(&self, what: &str, body: Value) -> Result<Value, MediaError> {
+        self.post(&["media", "subtitles", "opensubtitles", what], body).await
+    }
+
     /// `confirmed` is the viewer's yes to a download of a provider's daily
     /// quota; the worker downloads nothing metered without it.
     pub async fn subtitles_load(&self, session: &str, candidate: &str, confirmed: bool) -> Result<Value, MediaError> {

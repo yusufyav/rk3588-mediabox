@@ -492,6 +492,65 @@ enum InputCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum OpenSubtitlesCommand {
+    /// From standard input, a line each: the application's API key (empty:
+    /// the one kept), the username unless --username gives it, the password.
+    /// All are checked with OpenSubtitles.com before any is kept.
+    Setup {
+        /// Asked on standard input when not given.
+        #[arg(long)]
+        username: Option<String>,
+    },
+    Remove { username: String },
+    /// Turn OpenSubtitles.com on, or off with --off; the account kept stays.
+    Use {
+        #[arg(long)]
+        off: bool,
+    },
+}
+
+/// One line from standard input, without its end. `secret`: at a terminal
+/// it is read only with the terminal's echo off -- and not at all if that
+/// cannot be done -- and the terminal is put back as it was.
+fn input_line(prompt: &str, secret: bool) -> String {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+    let terminal = std::io::stdin().is_terminal();
+    let stty = |args: &[&str]| {
+        Command::new("stty").args(args).stdin(Stdio::inherit()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())
+    };
+    let mut restore = None;
+    if terminal {
+        eprint!("{prompt}");
+        if secret {
+            let refuse = || -> ! {
+                eprintln!();
+                eprintln!("mediaboxctl: the terminal's echo could not be turned off; give the secret on standard input instead");
+                std::process::exit(2);
+            };
+            // What to put back first; only then is the echo turned off.
+            let Some(before) = stty(&["-g"]).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) else {
+                refuse()
+            };
+            if stty(&["-echo"]).is_none() {
+                let _ = stty(&[before.as_str()]);
+                refuse();
+            }
+            restore = Some(before);
+        }
+    }
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    if let Some(before) = restore {
+        eprintln!();
+        if stty(&[before.as_str()]).is_none() && stty(&["echo"]).is_none() {
+            eprintln!("mediaboxctl: the terminal could not be put back; run `stty sane`");
+        }
+    }
+    line.trim_end_matches(['\r', '\n']).to_string()
+}
+
+#[derive(Debug, Subcommand)]
 enum MediaCommand {
     Status,
     Capabilities,
@@ -517,6 +576,12 @@ enum MediaCommand {
     Library,
     LibraryItem {
         id: String,
+    },
+    /// OpenSubtitles.com's settings. A key or a password is read from
+    /// standard input, one line, never from the command line.
+    Opensubtitles {
+        #[command(subcommand)]
+        command: OpenSubtitlesCommand,
     },
     /// Create a media session and put it on the television.
     Play {
@@ -854,6 +919,19 @@ fn to_request(command: &Command) -> Request {
             },
             MediaCommand::Library => Request::MediaLibrary,
             MediaCommand::LibraryItem { id } => Request::MediaLibraryItem { id: id.clone() },
+            MediaCommand::Opensubtitles { command } => match command {
+                OpenSubtitlesCommand::Setup { username } => {
+                    let api_key = input_line("API anahtarı (boş: kayıtlı olan): ", true);
+                    let username = username.clone().unwrap_or_else(|| input_line("Kullanıcı adı: ", false));
+                    let password = input_line("Şifre: ", true);
+                    Request::OpenSubtitlesSetup { api_key: api_key.into(), username, password: password.into() }
+                }
+                OpenSubtitlesCommand::Remove { username } => {
+                    Request::OpenSubtitlesAccountRemove { username: username.clone() }
+                }
+                // No account named: the worker keeps the one it has.
+                OpenSubtitlesCommand::Use { off } => Request::OpenSubtitlesUse { enabled: !off, account: None },
+            },
             MediaCommand::Play { url, start } => Request::MediaPlayOnKodi {
                 url: Some(url.clone()),
                 stream: None,

@@ -542,6 +542,16 @@ export component MediaBoxWindow inherits Window {
     in property <bool> account-busy;
     in property <string> account-notice;
     in property <string> account-submit-label: "Giriş yap";
+    in property <bool> account-stremio: true;
+    in property <bool> account-has-key;
+    in property <string> account-key-text;
+    in property <string> account-key-before;
+    in property <string> account-key-after;
+    in property <string> account-key-placeholder;
+    in property <string> account-heading: "Stremio hesabı";
+    in property <string> account-first-label: "E-posta";
+    in property <string> account-first-placeholder: "ornek@eposta.com";
+    in property <string> account-second-label: "Parola";
     in property <bool> account-submit-ready;
 
     // ---- diagnostics
@@ -970,6 +980,16 @@ export component MediaBoxWindow inherits Window {
             notice: root.account-notice;
             submit-label: root.account-submit-label;
             submit-ready: root.account-submit-ready;
+            stremio: root.account-stremio;
+            has-key: root.account-has-key;
+            key-text: root.account-key-text;
+            key-before: root.account-key-before;
+            key-after: root.account-key-after;
+            key-placeholder: root.account-key-placeholder;
+            heading: root.account-heading;
+            first-label: root.account-first-label;
+            first-placeholder: root.account-first-placeholder;
+            second-label: root.account-second-label;
         }
 
         if screen == "diagnostics": Diagnostics {
@@ -1012,7 +1032,7 @@ export component MediaBoxWindow inherits Window {
                 : screen == "search" ? "Ara"
                 : screen == "discover" ? "Keşfet"
                 : screen == "library" ? "Kitaplık"
-                : screen == "account" ? "Hesap"
+                : screen == "account" ? "Hesaplar"
                 : screen == "wifi" ? "Wi-Fi"
                 : screen == "bluetooth" ? "Bluetooth"
                 : screen == "now-playing" ? "Şimdi Oynatılan"
@@ -1026,7 +1046,7 @@ export component MediaBoxWindow inherits Window {
             width: 100%;
             height: Metrics.topbar * 1.9;
             vitals: root.vitals;
-            crumb: screen == "account" ? "Ayarlar  /  Hesap" : "Ayarlar  /  Wi-Fi";
+            crumb: screen == "account" ? "Ayarlar  /  Hesaplar" : "Ayarlar  /  Wi-Fi";
         }
 
         // What went wrong, if anything did, without taking the screen away from

@@ -184,8 +184,28 @@ every request carries the application's `Api-Key` and a `User-Agent`
 ("MediaBox v2.0"); search is free and rate-limited (5 requests a second per
 address), and the download quota is counted by `POST /download` alone.
 
-**Configuration.** Nothing is in the repository and nothing in a settings
-file. The worker reads, once at start, and then removes from its own
+**Configuration.** Nothing is in the repository. The usual place is the
+settings: Ayarlar > Hesaplar on the television, the Hesaplar tab on the web
+(`mediaboxctl media opensubtitles setup|remove|use`, the secrets on standard
+input). One form with three fields, all needed: the application's key (left
+empty, the kept one stays), the username and the password. They are checked
+with OpenSubtitles.com together before anything is kept (`GET /infos/formats`
+for the key, then the provider's own `POST /login`, whose token is kept and
+after which today's quota is read), and a refusal says which it was. One
+account: the one saved replaces the one before; "Hesabı kaldır" takes it
+away.
+Filmler ve Diziler > Ayarlar > Oynatıcı > Altyazılar > "Harici altyazı
+sağlayıcılar" turns OpenSubtitles.com off or on (it cannot be on before the
+key and the account are kept). The worker keeps it in
+`/var/lib/mediabox-media-worker/subtitles/opensubtitles-accounts.json`
+(root, 0600, written whole and renamed); the release capture takes nothing
+from that directory. The status carries `/media/opensubtitles` --
+`keySet`, `enabled`, `active`, the accounts' names -- and never a key or a
+password; a change replaces the provider at once, with no restart.
+
+The file below is the start before anything was set: with no settings file,
+its values are where the settings begin. The worker reads, once at start, and
+then removes from its own
 environment (so neither the sync engine nor ffmpeg inherits them):
 
 ```text

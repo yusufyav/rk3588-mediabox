@@ -519,8 +519,24 @@ impl AppState {
                     format!("bilinmeyen sahip '{owner}'; mediabox veya screenbridge"),
                 ),
             },
+            Request::OpenSubtitlesSetup { api_key, username, password } => media_result(
+                self.media
+                    .opensubtitles(
+                        "setup",
+                        json!({"apiKey": api_key.expose(), "username": username, "password": password.expose()}),
+                    )
+                    .await,
+            ),
+            Request::OpenSubtitlesAccountRemove { username } => {
+                media_result(self.media.opensubtitles("remove", json!({"username": username})).await)
+            }
+            Request::OpenSubtitlesUse { enabled, account } => media_result(
+                self.media
+                    .opensubtitles("use", json!({"enabled": enabled, "account": account}))
+                    .await,
+            ),
             Request::MediaLogin { email, password } => {
-                media_result(self.media.login(&email, &password).await)
+                media_result(self.media.login(&email, password.expose()).await)
             }
             Request::MediaLogout => media_result(self.media.logout().await),
             Request::MediaSearch { query } => media_result(self.media.search(&query).await),

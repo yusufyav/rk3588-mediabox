@@ -3,6 +3,31 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A password or a key on its way through a request: the same string on
+/// the wire, never in a `{:?}` -- the requests derive `Debug`, and one
+/// printed by a test or a trace must not carry it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "Secret(empty)" } else { "Secret(…)" })
+    }
+}
+
+impl From<String> for Secret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
 pub mod audio;
 mod cadence;
 mod cec;
@@ -2042,11 +2067,31 @@ pub enum Request {
     MediaTransportHere {
         action: TransportAction,
     },
+    /// The settings' one OpenSubtitles.com form: the application's key
+    /// (empty: the one kept) and an account (both empty: none). Checked with
+    /// OpenSubtitles.com together before anything is kept; never answered
+    /// back or logged. The account given is the one used.
+    OpenSubtitlesSetup {
+        #[serde(default)]
+        api_key: Secret,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: Secret,
+    },
+    OpenSubtitlesAccountRemove { username: String },
+    /// "Harici altyazı sağlayıcılar": whether OpenSubtitles.com takes part,
+    /// and with which of its accounts (none: the application's own quota).
+    OpenSubtitlesUse {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     /// Sign in to a Stremio account. The password is used once, forwarded to
     /// the media core and never written down; what is kept is the auth key.
     MediaLogin {
         email: String,
-        password: String,
+        password: Secret,
     },
     MediaLogout,
     SurfaceStatus,

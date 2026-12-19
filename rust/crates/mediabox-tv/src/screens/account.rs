@@ -23,6 +23,9 @@ use crate::keyboard::{Edit, Grid};
 /// Which field the letters are building.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    /// OpenSubtitles.com's application key, above the other two; only on
+    /// its form.
+    Key,
     Email,
     Password,
 }
@@ -158,9 +161,60 @@ impl Entry {
     }
 
     fn wipe(&mut self) {
+        // Zeros over the bytes first: clearing only forgets the length.
+        // Zero is a valid UTF-8 byte, so the string stays a string.
+        // Volatile, so the stores are not dropped as dead before `clear`.
+        for byte in unsafe { self.value.as_bytes_mut() } {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
         self.value.clear();
         self.value.shrink_to_fit();
         self.caret = 0;
+    }
+}
+
+/// Which account the form signs in to.
+///
+/// One form for each, for the same remote. OpenSubtitles.com's has three
+/// fields -- its application key, then the account -- and one button; all
+/// three are needed, and a key already kept may be left empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Stremio,
+    OpenSubtitles,
+}
+
+impl Kind {
+    /// The field name above each box, and what the first box holds before
+    /// anything is typed.
+    pub fn labels(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Kind::Stremio => ("E-posta", "ornek@eposta.com", "Parola"),
+            Kind::OpenSubtitles => ("Kullanıcı adı", "", "Şifre"),
+        }
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Kind::Stremio => "Stremio hesabı",
+            Kind::OpenSubtitles => "OpenSubtitles.com",
+        }
+    }
+
+    pub fn submit(self) -> &'static str {
+        match self {
+            Kind::Stremio => "Giriş yap",
+            Kind::OpenSubtitles => "Kaydet",
+        }
+    }
+
+    /// Where the remote starts.
+    fn first(self) -> Field {
+        match self {
+            Kind::Stremio => Field::Email,
+            Kind::OpenSubtitles => Field::Key,
+        }
     }
 }
 
@@ -174,11 +228,17 @@ pub enum AccountTarget {
 }
 
 pub struct Account {
+    pub kind: Kind,
+    /// Counts the requests sent from the form, and every opening of it.
+    ticket: u64,
     pub session: Session,
     pub focus: Focus,
     /// Which field the grid types into. Kept across a trip to the letters so
     /// that Back from the grid comes home to the field it was serving.
     pub field: Field,
+    key: Entry,
+    /// OpenSubtitles.com: a key is kept already, so its box may stay empty.
+    key_kept: bool,
     email: Entry,
     password: Entry,
     pub keys: Grid,
@@ -197,10 +257,14 @@ pub struct Account {
 impl Account {
     pub fn new() -> Self {
         Self {
+            kind: Kind::Stremio,
+            ticket: 0,
             session: Session::default(),
             focus: Focus::Field(Field::Email),
             field: Field::Email,
             show: false,
+            key: Entry::default(),
+            key_kept: false,
             email: Entry::default(),
             password: Entry::default(),
             keys: Grid::text(),
@@ -212,9 +276,22 @@ impl Account {
     /// Opened from the settings screen. The form starts empty every time: a
     /// half-typed address from last week is not a convenience.
     pub fn open(&mut self, status: Option<&Value>) {
+        self.open_as(Kind::Stremio, status);
+    }
+
+    /// Opened for one of OpenSubtitles.com's forms, or Stremio's.
+    pub fn open_as(&mut self, kind: Kind, status: Option<&Value>) {
+        self.kind = kind;
+        // An answer to the form as it was opened before is not this one's.
+        self.ticket += 1;
         self.session = Session::from_status(status);
-        self.focus = Focus::Field(Field::Email);
-        self.field = Field::Email;
+        self.focus = Focus::Field(kind.first());
+        self.field = kind.first();
+        self.key_kept = status
+            .and_then(|v| v.pointer("/media/opensubtitles/keySet"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.key.wipe();
         self.email.wipe();
         self.forget_password();
         self.show = false;
@@ -237,9 +314,20 @@ impl Account {
         &self.email.value
     }
 
-    /// Wipe it. Called after every attempt, successful or not.
+    /// OpenSubtitles.com's key as typed; empty keeps the one kept.
+    pub fn key(&self) -> &str {
+        &self.key.value
+    }
+
+    pub fn key_kept(&self) -> bool {
+        self.key_kept
+    }
+
+    /// Wipe it -- and the key with it. Called after every attempt,
+    /// successful or not.
     pub fn forget_password(&mut self) {
         self.password.wipe();
+        self.key.wipe();
     }
 
     /// What the panel is allowed to draw for the password: bullets, a length,
@@ -256,7 +344,9 @@ impl Account {
     pub fn split(&self, field: Field) -> (String, String) {
         let entry = self.entry(field);
         match field {
-            Field::Email => (entry.before().to_string(), entry.after().to_string()),
+            // A key is typed against a page that shows it: drawn as itself
+            // while it is typed, and never again once it is kept.
+            Field::Key | Field::Email => (entry.before().to_string(), entry.after().to_string()),
             // The mask is split by count, so the caret lands between the same
             // two bullets it would land between letters.
             Field::Password if self.show => {
@@ -271,23 +361,36 @@ impl Account {
 
     fn entry(&self, field: Field) -> &Entry {
         match field {
+            Field::Key => &self.key,
             Field::Email => &self.email,
             Field::Password => &self.password,
         }
     }
 
     pub fn can_submit(&self) -> bool {
-        !self.busy && !self.email.value.trim().is_empty() && !self.password.value.is_empty()
+        !self.busy && self.blocked_because().is_empty()
     }
 
     /// Why the button is not available, for the line under it. Empty when it is.
     pub fn blocked_because(&self) -> &'static str {
+        let name = self.email.value.trim().is_empty();
+        let secret = self.password.value.is_empty();
         if self.busy {
             ""
-        } else if self.email.value.trim().is_empty() {
-            "E-posta girin"
-        } else if self.password.value.is_empty() {
-            "Parola girin"
+        } else if self.kind == Kind::Stremio {
+            if name {
+                "E-posta girin"
+            } else if secret {
+                "Parola girin"
+            } else {
+                ""
+            }
+        } else if self.key.value.trim().is_empty() && !self.key_kept {
+            "API anahtarı girin"
+        } else if name {
+            "Kullanıcı adı girin"
+        } else if secret {
+            "Şifre girin"
         } else {
             ""
         }
@@ -295,6 +398,7 @@ impl Account {
 
     fn text_mut(&mut self) -> &mut Entry {
         match self.field {
+            Field::Key => &mut self.key,
             Field::Email => &mut self.email,
             Field::Password => &mut self.password,
         }
@@ -307,9 +411,25 @@ impl Account {
             // column of fields, so sideways has nothing else to mean here, and
             // a person who mistypes the middle of an address should not have to
             // delete the end of it to reach the mistake.
+            Focus::Field(Field::Key) => {
+                if dx != 0 {
+                    return self.key.step(dx);
+                }
+                if dy > 0 {
+                    self.focus = Focus::Field(Field::Email);
+                    self.field = Field::Email;
+                    return true;
+                }
+                false
+            }
             Focus::Field(Field::Email) => {
                 if dx != 0 {
                     return self.email.step(dx);
+                }
+                if dy < 0 && self.kind == Kind::OpenSubtitles {
+                    self.focus = Focus::Field(Field::Key);
+                    self.field = Field::Key;
+                    return true;
                 }
                 if dy > 0 {
                     self.focus = Focus::Field(Field::Password);
@@ -395,6 +515,7 @@ impl Account {
         use crate::pointer::Aim;
         let before = (self.focus, self.field, self.keys.row(), self.keys.col());
         match target {
+            AccountTarget::Field(Field::Key) if self.kind == Kind::Stremio => return Aim::Refused,
             AccountTarget::Field(field) => {
                 self.focus = Focus::Field(field);
                 self.field = field;
@@ -526,9 +647,23 @@ impl Account {
         }
     }
 
-    pub fn begin(&mut self, what: &str) {
+    /// A request leaves the form: busy, and the answer it is waited for
+    /// by -- an answer with another ticket is not this form's.
+    pub fn begin(&mut self, what: &str) -> u64 {
         self.busy = true;
         self.notice = what.to_string();
+        self.ticket += 1;
+        self.ticket
+    }
+
+    /// Whether this answer is the one the form is waiting for.
+    pub fn awaits(&self, ticket: Option<u64>) -> bool {
+        self.busy && ticket == Some(self.ticket)
+    }
+
+    /// Anything secret still typed in.
+    pub fn holds_secret(&self) -> bool {
+        !self.password.value.is_empty() || !self.key.value.is_empty()
     }
 
     /// Whether the field being typed into has anything in it.
@@ -542,15 +677,19 @@ impl Account {
         self.busy = false;
         self.forget_password();
         self.session = Session::from_status(status);
+        self.notice = self.said(lost);
+        self.focus = Focus::Field(self.kind.first());
+        self.field = self.kind.first();
+    }
 
-        self.notice = match (self.session.authenticated, lost) {
+    /// What a change of the Stremio session says, from the form or not.
+    pub fn said(&self, lost: bool) -> String {
+        match (self.session.authenticated, lost) {
             (true, false) => "Hesap bağlandı".into(),
             (true, true) => "Hesap bağlandı, ama oturum kaydedilemedi: cihaz yeniden başlayınca giriş gerekecek".into(),
             (false, false) => String::new(),
             (false, true) => "Çıkış yapıldı, ama kaydedilemedi: cihaz yeniden başlayınca hesap geri gelebilir".into(),
-        };
-        self.focus = Focus::Field(Field::Email);
-        self.field = Field::Email;
+        }
     }
 
     pub fn failed(&mut self, why: &str) {
@@ -559,8 +698,22 @@ impl Account {
         // Whatever went wrong, the thing that was typed is not part of the
         // explanation.
         self.notice = format!("Giriş başarısız: {}", short_reason(why));
-        self.focus = Focus::Field(Field::Email);
-        self.field = Field::Email;
+        self.focus = Focus::Field(self.kind.first());
+        self.field = self.kind.first();
+    }
+
+    /// OpenSubtitles.com's answer: kept, or refused in words already the
+    /// viewer's. The secret goes either way; the name stays for a retry.
+    pub fn opensubtitles_answered(&mut self, said: &str, kept: bool) {
+        self.busy = false;
+        self.forget_password();
+        self.notice = said.to_string();
+        if kept {
+            self.email.wipe();
+            self.key_kept = true;
+        }
+        self.focus = Focus::Field(self.kind.first());
+        self.field = self.kind.first();
     }
 
     /// A fresh status while the screen is open, from the timer that already
