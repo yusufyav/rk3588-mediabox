@@ -53,7 +53,11 @@ fn hdr_value(hdr: HdrFormat) -> i64 {
 }
 
 /// The full sort key, exposed so a report can show why one won.
-pub type SortKey = (i64, i64, i64, i64, i64, String);
+/// Tier, then decoded in software (1) or not (0), pixels, HDR, channels,
+/// bit rate, identity. Software decoding is a risk of its own, but a source
+/// can be in the same tier for another one: within the tier, the hardware
+/// decodes first.
+pub type SortKey = (i64, i64, i64, i64, i64, i64, String);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankedSource {
@@ -66,13 +70,16 @@ pub struct RankedSource {
 
 impl RankedSource {
     pub fn as_json(&self) -> Value {
-        let (tier, pixels, hdr, channels, bitrate, identity) = &self.key;
+        let (tier, software, pixels, hdr, channels, bitrate, identity) = &self.key;
         json!({
             "identity": self.identity,
             "tier": self.tier as i64,
             "tierName": self.tier.name(),
             "decision": self.decision.as_json(),
+            // The published key keeps its six places; the software rank,
+            // second in the order, is named on its own.
             "sortKey": [tier, pixels, hdr, channels, bitrate, identity],
+            "softwareDecode": *software == 1,
         })
     }
 }
@@ -110,8 +117,14 @@ fn sort_key(
         .unwrap_or(0);
     let bitrate = info.container.bit_rate.unwrap_or(0);
     // Negated so "more is better" still sorts ascending.
+    let software = decision
+        .video
+        .reasons
+        .iter()
+        .any(|reason| reason.code == crate::policy::reasons::VIDEO_SOFTWARE_DECODE);
     (
         tier as i64,
+        i64::from(software),
         -pixels,
         -hdr_value(decision.video.hdr),
         -channels,

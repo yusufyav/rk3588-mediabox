@@ -188,6 +188,23 @@ case "${MEDIABOX_PLAYER_AID:-}" in
     *) aid="--aid=$MEDIABOX_PLAYER_AID" ;;
 esac
 
+# The codecs the hardware decoder is asked for: every one RK3588 has a decoder
+# for and this FFmpeg has an MPP decoder for (Rockchip MPP osal/mpp_soc.c,
+# "rk3588"; `mpv --vd=help | grep rkmpp`). mpv's own default list is
+# h264,vc1,hevc,vp8,vp9,av1,prores,prores_raw,ffv1,dpx: no MPEG-1, MPEG-2 or
+# MPEG-4 Part 2, so a DVD rip or an XviD AVI was decoded in software at the
+# whole machine's cost -- measured on the Plus on 2026-12-20 with an XviD AVI
+# from a debrid source. MJPEG is in: its decoder takes 4:2:0 (measured, 120 of
+# 120 frames at 1080p). What is not here (VC-1, WMV, DivX 3, Theora, ProRes)
+# has no decoder on this chip; it is decoded in software and vo_mediabox
+# uploads the frame into an MPP buffer for the same plane
+# (packaging/mpv/vo_mediabox.c, offer_upload). A format the chip's decoder
+# lacks -- HEVC or JPEG beyond 4:2:0, any 4:4:4 but JPEG's -- is refused when
+# the decoder opens (rkmppdec's format table, packaging/ffmpeg-patches/0001)
+# or, where the container did not name it, failed over to software once the
+# decoder gives no frame (packaging/mpv-patches/0005). Decoded in software too.
+hwdec_codecs="h264,hevc,vp8,vp9,av1,mpeg1video,mpeg2video,mpeg4,h263,mjpeg"
+
 # At the end of the file the player holds its last frame rather than exiting:
 # the control plane reads where it stopped and decides whether that was the
 # end of the film or a read that failed short of it, then closes the player
@@ -206,6 +223,7 @@ exec /opt/rk3588-mediabox/player/bin/mpv \
     --fullscreen \
     --vo=mediabox \
     --hwdec=rkmpp \
+    --hwdec-codecs="$hwdec_codecs" \
     --start="$START" \
     --keep-open=yes \
     --osc=no \

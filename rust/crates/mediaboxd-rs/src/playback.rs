@@ -83,6 +83,12 @@ pub enum Signal {
     Closed,
     /// The player went away without a word: its process or socket is gone.
     Gone,
+    /// mpv opened the file and plays its sound, but could not put its
+    /// picture out: the video track is there and mpv deselected it, because
+    /// neither a hardware decoder nor the upload of a software-decoded frame
+    /// gave `vo_mediabox` a frame it can show. `video` is the track's own
+    /// description, codec and profile, as mpv gives it.
+    NoPicture { video: String },
 }
 
 /// Where the film had got to when it stopped.
@@ -144,7 +150,42 @@ pub fn verdict(intent: Option<Intent>, signal: &Signal, reached: Reached) -> (Ou
             Outcome::Failed,
             Some("Oynatıcı beklenmedik biçimde kapandı.".to_string()),
         ),
+        Signal::NoPicture { video } => (
+            Outcome::Failed,
+            Some(format!(
+                "Bu kaynağın görüntüsü ({video}) gösterilemedi; ses var ama görüntü yok. Başka bir kaynak seçin ya da Kodi'ye aktarın."
+            )),
+        ),
     }
+}
+
+/// The video track mpv has and is not playing, described for the viewer --
+/// read from `track-list` when `vid` says no track is on. `None` when the
+/// file has no picture to play: no video track, or only cover art.
+///
+/// Measured on the Plus (2026-12-20) with `vo_mediabox` and an XviD AVI:
+/// "Could not initialize video chain", then `vid` false and the track listed
+/// with `selected: false`, `codec-desc` "MPEG-4 part 2", `codec-profile`
+/// "Simple Profile"; the sound went on. A working H.264 file answers `vid` 1.
+pub fn unplayed_video(tracks: &Value) -> Option<String> {
+    let track = tracks.as_array()?.iter().find(|track| {
+        track.get("type").and_then(Value::as_str) == Some("video")
+            && track.get("albumart").and_then(Value::as_bool) != Some(true)
+            && track.get("image").and_then(Value::as_bool) != Some(true)
+            && track.get("selected").and_then(Value::as_bool) != Some(true)
+    })?;
+    let text = |key: &str| {
+        track
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && *text != "unknown")
+    };
+    let codec = text("codec-desc").or_else(|| text("codec")).unwrap_or("bilinmeyen biçim");
+    Some(match text("codec-profile") {
+        Some(profile) => format!("{codec}, {profile}"),
+        None => codec.to_string(),
+    })
 }
 
 fn clock(seconds: f64) -> String {
@@ -649,8 +690,7 @@ pub async fn follow_mpv(
     // cleanup is waited for. A player the control plane stopped or replaced
     // itself has moved `player.film()` on before this: nothing more is
     // stopped here, and a receiver kept warm for the next channel stays.
-    if supervisor.finish(film, signal).is_some() && player.film() == here {
-        player.stop().await;
+    if supervisor.finish(film, signal).is_some() && player.stop_if_current(here).await {
         if let Some(live) = &live {
             live.stop().await;
         }
@@ -683,14 +723,20 @@ async fn read_mpv(stream: tokio::net::UnixStream, supervisor: &Supervisor, film:
         ask(json!({"command": ["get_property", "time-pos"], "request_id": 101})),
         ask(json!({"command": ["get_property", "duration"], "request_id": 102})),
         ask(json!({"command": ["get_property", "pause"], "request_id": 103})),
+        ask(json!({"command": ["get_property", "vid"], "request_id": 104})),
     ]
     .concat();
+    // Asked once the file plays with no video track on (`vid` false), and
+    // not again once it has said the file has no picture to play.
+    let tracks = ask(json!({"command": ["get_property", "track-list"], "request_id": 105}));
+    let mut pictureless = false;
     let observe = ask(json!({"command": ["observe_property", 1, "eof-reached"]}));
     if writer.write_all(observe.as_bytes()).await.is_err() {
         return Signal::Gone;
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let (mut position, mut duration) = (None, None);
+    let mut playing = false;
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -718,8 +764,22 @@ async fn read_mpv(stream: tokio::net::UnixStream, supervisor: &Supervisor, film:
                         let paused = message.get("data").and_then(Value::as_bool).unwrap_or(false);
                         if let Some(seconds) = position.take() {
                             supervisor.observe(film, seconds, duration, paused, Instant::now());
+                            playing = true;
                         }
                     }
+                    // Only once the file is playing: before it is open there
+                    // is no track to be on.
+                    Some(104) if !live && playing && !pictureless
+                        && message.get("data").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        if writer.write_all(tracks.as_bytes()).await.is_err() {
+                            return Signal::Gone;
+                        }
+                    }
+                    Some(105) => match unplayed_video(message.get("data").unwrap_or(&Value::Null)) {
+                        Some(video) => return Signal::NoPicture { video },
+                        None => pictureless = true,
+                    },
                     _ => {}
                 }
             }

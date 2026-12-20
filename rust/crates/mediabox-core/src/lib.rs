@@ -1950,6 +1950,12 @@ pub enum Request {
     MediaHandoffToKodi,
     /// Stop the interface's own player, if one is running.
     MediaStopHere,
+    /// Stop the interface's own player only if it is process `pid` playing a
+    /// film: the interface's word that the display refuses every frame that
+    /// player sends. A player started since, and live television, play on.
+    MediaStopHereIf {
+        pid: u32,
+    },
     /// How far into the film the interface's own player has got, and whether
     /// it is paused. Answered by the player itself rather than remembered,
     /// because the person watching may have moved it.

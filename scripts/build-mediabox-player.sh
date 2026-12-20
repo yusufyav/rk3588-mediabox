@@ -16,9 +16,9 @@
 # MediaBox's own prefix, so it needs no LD_LIBRARY_PATH and cannot be pointed at
 # somebody else's build by an environment that drifted.
 #
-# Two patches are applied, both small, both explained in their own headers:
-# without them mpv decodes this board's films in software at a third of the
-# machine instead of one per cent of it.
+# The patches in packaging/mpv-patches are applied in order, each explained in
+# its own header: without them mpv decodes this board's films in software at a
+# third of the machine instead of one per cent of it, or shows no picture.
 #
 # One video output is added, as a whole file rather than as a diff because it
 # is one: packaging/mpv/vo_mediabox.c, which hands a decoded frame's dma-buf
@@ -45,8 +45,23 @@ sh_ "test -e '$media_prefix/lib/pkgconfig/libavcodec.pc'" || {
   exit 1
 }
 
+# mpv links FFmpeg statically: a runtime built before a change to
+# packaging/ffmpeg-patches would be linked in without it, and the build would
+# pass. The runtime names the patches it was built with; they must be these.
+echo "== the media runtime carries this repository's FFmpeg patches"
+wanted="$(cd "$here/packaging/ffmpeg-patches" && sha256sum *.patch)"
+built="$(sh_ "cat '$media_prefix/share/mediabox/ffmpeg-patches.sha256' 2>/dev/null" || true)"
+if [ "$wanted" != "$built" ]; then
+  echo "the media runtime was built with other FFmpeg patches; run scripts/build-media-runtime.sh first" >&2
+  echo "  repository: $wanted" >&2
+  echo "  runtime:    ${built:-none}" >&2
+  exit 1
+fi
+
 echo "== patches -> appliance"
-sh_ "mkdir -p /var/tmp/mpv-build/patches /var/tmp/mpv-build/sources"
+# Emptied first: a patch gone from the repository must not be applied again
+# from an earlier build's copy.
+sh_ "rm -rf /var/tmp/mpv-build/patches /var/tmp/mpv-build/sources && mkdir -p /var/tmp/mpv-build/patches /var/tmp/mpv-build/sources"
 cp_ "$here"/packaging/mpv-patches/*.patch "$MEDIABOX_TARGET:/var/tmp/mpv-build/patches/"
 cp_ "$here"/packaging/mpv/*.c "$MEDIABOX_TARGET:/var/tmp/mpv-build/sources/"
 
@@ -63,7 +78,7 @@ apt-get install -y -qq --no-install-recommends \
   libarchive-dev libjpeg-dev liblcms2-dev libuchardet-dev libzimg-dev \
   libbluray-dev libdvdnav-dev libcdio-paranoia-dev liblua5.2-dev libzstd-dev \
   libva-dev libvdpau-dev libsrt-openssl-dev libxcb-shm0-dev libsndio-dev \
-  libxv-dev libxext-dev
+  libxv-dev libxext-dev libdav1d-dev
 # The last two lines are not mpv's dependencies. They are what MediaBox's own
 # FFmpeg was configured with, and pkg-config hands them to whoever links
 # against it: `Libs.private` in libavcodec.pc names -lva, -lvdpau, -lsrt and

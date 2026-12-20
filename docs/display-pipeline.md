@@ -22,7 +22,7 @@ replaces something this product had decided for itself.
 | What can be sent is mainline Linux's HDMI rules, ported by name, never a rule of this product's | "RGB at eight bits or not at all", "4:2:2 cannot carry HDR" | rule 9 |
 | `Auto` is the Android box's rule: largest mode in the panel's shape at the fastest refresh the link carries in any format | the sink's preferred mode, or the largest that fits as RGB | rule 9 |
 | A choice is one record bound to the SHA-256 of the display's validated EDID, a mode by its timing key; another display is `Auto` | a choice applied to whatever is plugged in; later, one bound to block checksums and a mode by size and millihertz | rule 9 |
-| A change is a trial with an id, journalled, bound to its sink and taken back after 15 s unless kept once applied, applied in place with `TEST_ONLY` | restarting the interface to change mode | rule 9 |
+| A change is a trial with an id, journalled, bound to its sink and taken back after 15 s unless kept once applied, applied in place in one commit, not rehearsed with `TEST_ONLY` because it carries the connector's colour | restarting the interface to change mode | rule 9 |
 | One setting for the interface, Kodi and the browser, through `/run/mediabox/output-plan`, used only for the display generation it was made for | three owners with three rules; a plan for the last sink used on the next | rule 9, [`platform/custom-runtime.md`](platform/custom-runtime.md) § 0013 |
 | The display's hardware state has one author, the observer; no client can say what the EDID, the offer or the wire is | the interface's report, which any client could send | rule 14 |
 | Audio and CEC follow the selected output's transmitter only when that link is firm; otherwise they go nowhere | the likely card, the first live adapter | rule 14 |
@@ -313,7 +313,8 @@ kernel's list is kept by its key, one that names more than one is `Auto`, and
 the status says which.
 
 A change is applied in place -- one atomic commit of mode, frame and colour,
-asked first with `TEST_ONLY` -- and is on trial. A trial has an id, is bound to
+sent without a `TEST_ONLY` rehearsal because it carries the connector's colour
+(see below) -- and is on trial. A trial has an id, is bound to
 the connector and EDID it was made for, and is journalled
 (`/var/lib/mediabox/output-trial.json`) before it is sent. It can be kept only
 by its id, and only once the owner has reported it committed on that sink;
@@ -322,6 +323,39 @@ reverted, when the owner fails to apply it, restarts, or hands the display
 over, and when the sink changes. A daemon that restarts finds the journal and
 takes the trial back: what is on disk was never the trial. A Keep whose write
 fails keeps nothing.
+
+**A commit that carries the connector's colour is never rehearsed.** The 6.1.172 HDMI driver (Armbian
+`rk-6.1-rkr7.2`, unchanged in `rk-6.12-rkr1.1`) writes the transmitter's own
+record of the output format during the check phase: `dw_hdmi_qp_state_changed`
+in `dw-hdmi-qp.c` takes the "old" format from `hdmi_data.enc_out_bus_format`
+and stores the new one there at once, and `dw_hdmi_rockchip_encoder_atomic_check`
+in `dw_hdmi_qp-rockchip.c` updates `output_bus_format`, `bus_format` and the
+link configuration. DRM forbids that ("The driver is not allowed to change
+anything outside of the free-standing state objects", `atomic_check` in
+`include/drm/drm_modeset_helper_vtables.h`), and the consequence is concrete:
+a `TEST_ONLY` of a colour change at the timing on the wire records the new
+colour as sent, the commit after it finds no `HDMI_COLOR_FMT_CHANGED`, the AVI
+InfoFrame is not rewritten, and VOP2 sends the new format under the old
+InfoFrame. Measured on the Plus on 2026-12-20: VOP2 `RGB888_1X24` with AVI
+PB1 `0x50` (YCbCr 4:4:4) after the interface started over the boot's 4:4:4,
+a green menu. The kernel is not this project's to change (`docs/architecture.md`,
+Kernel), so the rule is kept in user space: `atomic_modeset` in
+`rust/crates/mediabox-tv/src/platform.rs` sends every commit that carries
+`color_format`, `color_depth`, `Colorspace` or `HDR_OUTPUT_METADATA` without
+the rehearsal, for the first frame as for a person's change, and Kodi does the
+same (`patches/kodi/0014`). An earlier form of the rule skipped the rehearsal
+only for a colour at the timing already on the CRTC; the first frame after the
+deploy was not taken for that timing and was rehearsed. Whether a modeset
+follows is the kernel's decision, and the rule does not depend on it. A commit
+without colour keeps its rehearsal. A refused commit leaves the atomic state as
+it was; what this driver keeps of its own is the point of this rule, and the
+interface records a colour as applied only after a commit it took. An HDR
+film's colour (`signal_output_colour`) goes the same way, all four
+connector properties in one commit: set one at a time, the states in between
+(4K60 at ten bits still RGB, past the TMDS limit) let the driver pick and record
+a format of its own -- measured 2026-12-20, VOP2 sending YCbCr 4:2:0 8-bit
+under an RGB AVI InfoFrame for a whole HDR10 film. The AVI the
+transmitter sends is read at `fde80000 + 0xbe4` (PB1, Y in bits 7..5).
 
 Kodi and the browser start from the same setting: the daemon writes
 `/run/mediabox/output-plan` for the observer's current display generation --

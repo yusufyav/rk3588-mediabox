@@ -1,0 +1,156 @@
+From: MediaBox
+Subject: vd_lavc: an MPP decoder that gives no frame has failed
+
+H.264 4:4:4, VP9 4:4:4 and AV1 4:4:4 in Matroska played with sound and no
+picture, for good. Measured on the Plus on 2026-12-20: h264_rkmpp, vp9_rkmpp
+and av1_rkmpp opened, took every packet, and gave neither a frame nor an
+error; with --hwdec=no the H.264 and VP9 files decoded and reached the plane.
+
+RK3588 has no 4:4:4 in those decoders, and ffmpeg-rockchip's MPP decoders
+refuse a format they lack when they open -- if they know it. The container
+names it for AVI, MPEG-TS and MP4 (mpv's lavf demuxer passes it on); mpv's
+own Matroska demuxer does not, so the decoder opens on an unknown format
+and MPP drops what it cannot decode without a word. mpv's fallback to
+software waits for an error that never comes.
+
+mpv already keeps the first 32 packets a hardware decoder is given, to
+replay them into the next decoder if this one fails. For a Rockchip MPP
+decoder (AV_HWDEVICE_TYPE_RKMPP, a whole hardware decoder) that window now
+starts at its first key frame: what came before is no more decodable by the
+next decoder; until it comes only the last 32 are kept. Asked for a frame
+with none to give once the window is full, or at the end of a stream that
+gave none, the decoder has failed as surely as one that returned errors,
+and the window is replayed into software from its key frame: the decision
+is made on the window itself, so what is judged is what is replayed. A
+stream whose first key frame has not come -- one opened in the middle of a
+GOP -- is judged only after 600 packets with none, past x264's and x265's
+default GOP (250 frames) and a 10 s GOP at 60 fps; a stream that marks no
+key frame at all then replays its last 32 packets. Those need not hold a
+picture the software decoder can start from: it takes the packets after
+them as they come and gives its first frame at the stream's next random
+access point, so the picture comes late rather than never -- unless the
+stream ends first. No such stream has been seen; the case is closed only
+against a silent black screen. A frame waiting is a success; a decoder that has given a frame is
+out of probing. A seek empties the window. Nothing changes where mpv would
+not fall back on errors either (--hwdec-software-fallback=no, or above 32).
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -218,6 +218,11 @@
+     int framedrop_flags;
+ 
+     bool hw_probing;
++    // Whether the packets kept to replay start at a key frame: an MPP
++    // decoder's are emptied at its first one (send_packet).
++    bool probe_keyed;
++    // Packets an MPP decoder took before its first key frame.
++    int probe_unkeyed;
+     struct demux_packet **sent_packets;
+     int num_sent_packets;
+ 
+@@ -801,6 +806,8 @@
+         if (ctx->hwdec.copying)
+             ctx->max_delay_queue = HWDEC_DELAY_QUEUE_COUNT;
+         ctx->hw_probing = true;
++        ctx->probe_keyed = false;
++        ctx->probe_unkeyed = 0;
+ 
+         threads = ctx->hwdec_opts->hwdec_threads;
+ #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(62, 11, 100)
+@@ -916,6 +923,8 @@
+     for (int n = 0; n < ctx->num_sent_packets; n++)
+         talloc_free(ctx->sent_packets[n]);
+     ctx->num_sent_packets = 0;
++    ctx->probe_keyed = false;
++    ctx->probe_unkeyed = 0;
+ 
+     for (int n = 0; n < ctx->num_requeue_packets; n++)
+         talloc_free(ctx->requeue_packets[n]);
+@@ -1203,6 +1212,14 @@
+     }
+ }
+ 
++// A Rockchip MPP decoder: a whole hardware decoder, not a hwaccel.
++static bool mpp_decoder(vd_ffmpeg_ctx *ctx)
++{
++    return ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_RKMPP && ctx->avctx &&
++           ctx->avctx->codec &&
++           (ctx->avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE);
++}
++
+ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -1228,6 +1245,33 @@
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
+ 
++    // For an MPP decoder the packets kept to replay start at its first key
++    // frame: what came before cannot be decoded by the next decoder either.
++    // The window is what receive_frame judges by, so the two never differ.
++    if (ctx->hw_probing && mpp_decoder(ctx) && pkt && pkt->keyframe &&
++        !ctx->probe_keyed)
++    {
++        for (int n = 0; n < ctx->num_sent_packets; n++)
++            talloc_free(ctx->sent_packets[n]);
++        ctx->num_sent_packets = 0;
++        ctx->probe_keyed = true;
++    }
++
++    // Before an MPP decoder's first key frame the last 32 packets are kept,
++    // the oldest let go: for a stream that marks no key frame at all, they
++    // are what the next decoder starts from (receive_frame). The first key
++    // frame empties them and the window starts there.
++    if (ctx->hw_probing && mpp_decoder(ctx) && !ctx->probe_keyed && pkt &&
++        ret >= 0)
++    {
++        ctx->probe_unkeyed += 1;
++        if (ctx->num_sent_packets == 32) {
++            talloc_free(ctx->sent_packets[0]);
++            memmove(&ctx->sent_packets[0], &ctx->sent_packets[1],
++                    31 * sizeof(ctx->sent_packets[0]));
++            ctx->num_sent_packets = 31;
++        }
++    }
+     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
+         ctx->hwdec_opts->software_fallback <= 32)
+     {
+@@ -1321,6 +1365,39 @@
+ 
+     int ret = decode_frame(vd);
+ 
++    // An MPP decoder can take a stream its chip has no decoder for and
++    // answer with neither a frame nor an error: on RK3588, H.264, VP9 and AV1
++    // 4:4:4 in Matroska, whose demuxer names no pixel format, so the decoder
++    // could not refuse it when it opened. Asked for a frame with none to give
++    // once the replay window is full -- 32 packets from its first key frame --
++    // or at the end of a stream that gave none, it has failed as surely as one
++    // that returned errors, and the window is replayed into software. A stream
++    // whose first key frame has not come is judged only after 600 packets with
++    // none, its last 32 replayed: past x264's and x265's default GOP (250
++    // frames) and a 10 s GOP at 60 fps, so a stream opened in the middle of a
++    // GOP is not taken for one that marks no key frame at all. A frame waiting
++    // is a success; a decoder that has given a frame is out of probing. Only
++    // where mpv would fall back on errors at all (--hwdec-software-fallback,
++    // up to 32).
++    if (ctx->hw_probing && !ctx->hwdec_failed && !ctx->num_delay_queue &&
++        mpp_decoder(ctx) && ctx->hwdec_opts->software_fallback <= 32 &&
++        ((ret == AVERROR(EAGAIN) && ctx->probe_keyed && ctx->num_sent_packets >= 32) ||
++         (ret == AVERROR(EAGAIN) && !ctx->probe_keyed && ctx->probe_unkeyed >= 600) ||
++         (ret == AVERROR_EOF && ctx->num_sent_packets)))
++    {
++        if (ctx->probe_keyed) {
++            MP_WARN(vd, "The hardware decoder gave no frame for %d packets from "
++                    "the first key frame%s; replaying them.\n", ctx->num_sent_packets,
++                    ret == AVERROR_EOF ? ", and the stream ended" : "");
++        } else {
++            MP_WARN(vd, "The hardware decoder gave no frame for %d packets with no "
++                    "key frame marked%s; replaying the last %d.\n", ctx->probe_unkeyed,
++                    ret == AVERROR_EOF ? ", and the stream ended" : "",
++                    ctx->num_sent_packets);
++        }
++        ctx->hwdec_failed = true;
++    }
++
+     if (ctx->hwdec_failed) {
+         // Failed hardware decoding? Try the next one, and eventually software.
+         struct demux_packet **pkts = ctx->sent_packets;

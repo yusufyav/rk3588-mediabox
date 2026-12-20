@@ -72,12 +72,12 @@ path, an install prefix or an rpath.
 | Pinned at | `d90e3a1c18d7929383cf88c1b3da2e2d1c966cbf` (2026-04-23) |
 | Where that pin came from | The binary reports it: `ffmpeg version d90e3a1c18`. It also agrees with `rk3588-screenbridge`'s own `docs/encoder.md`, which records the same full hash. |
 | Why not the distribution's | Debian's FFmpeg has no Rockchip MPP decoder and no RGA filters. Kodi 22 bundles FFmpeg 9.0.1, which has neither either — which is why the build is configured with `ENABLE_INTERNAL_FFMPEG=OFF`. |
-| Configuration | `--disable-doc --enable-gpl --enable-version3 --enable-libdrm --enable-rkmpp --enable-rkrga --enable-libsrt`, plus an rpath naming this prefix |
-| Built by | `scripts/build-media-runtime.sh ffmpeg` |
+| Configuration | `--disable-doc --enable-gpl --enable-version3 --enable-libdrm --enable-rkmpp --enable-rkrga --enable-libsrt --enable-libdav1d`, plus an rpath naming this prefix. libdav1d is the distribution's, as libsrt is: FFmpeg's own AV1 decoder decodes only through a hwaccel, so without it an AV1 stream MPP cannot take had no decoder |
+| Built by | `scripts/build-media-runtime.sh ffmpeg`, then `scripts/build-media-runtime.sh verify` (`all` runs both). The list of FFmpeg patches the runtime carries (`share/mediabox/ffmpeg-patches.sha256`) is taken away when a build starts and put back only by `verify`; `scripts/build-mediabox-player.sh` refuses a runtime whose list is not the repository's. Order: ffmpeg → verify → player |
 | Installed at | `$MEDIABOX_MEDIA_PREFIX` — `libav*` as **static** archives, which is why neither player has a `libavcodec.so` dependency and both still pull in MPP and RGA as shared libraries |
 | Consumers | mpv, Kodi |
-| Patches | none |
-| Validation | version string matches the pin; `hevc_rkmpp` decoder, `rkrga` filters and the `srt` protocol all present |
+| Patches | `packaging/ffmpeg-patches/0001-rkmppdec-hevc-and-jpeg-are-420-only-on-rk3588`: the decoder's format table offers HEVC 4:4:4 and JPEG 4:2:2/4:4:4 on every SoC, and a stream of unknown format is configured as MPP reports it; RK3588's HEVC and JPEG decoders are 4:2:0 only (HEVC 4:4:4 and 4:2:2 10-bit: 0 frames and `rkvdec-core: resetting for err 0x23`; MJPEG 4:2:2/4:4:4: an `errinfo` frame and 0 frames; measured 2026-12-20). Refused at open, or for HEVC at the first info change until a flush, so the player decodes it in software. The archives are static: a consumer has the patch once it is rebuilt against them (mpv is; Kodi at its next build). |
+| Validation | version string matches the pin; `hevc_rkmpp` and `libdav1d` decoders, `rkrga` filters and the `srt` protocol all present |
 
 `libsrt` is the distribution's (`libsrt-openssl-dev`, 1.5.4 on the appliance)
 and is not pinned here: it is a transport this product's sources can arrive
@@ -151,9 +151,11 @@ over, and it is in the configuration the appliance was measured with.
 | `0001-accept-rockchip-nv15` | Adds `nv15`/`nv20` to mpv's fork-specific pixel-format name list | PRODUCTION_REQUIRED | Ten-bit HEVC frames are refused by the DRM PRIME hwdec, so every HDR film falls back to software |
 | `0002-open-the-decoder-device` | Lets zero-copy decoding create its own MPP device when the video output has none | PRODUCTION_REQUIRED | Measured: "Could not create device" at verbose level only, then software decode at 33% of eight cores instead of ~1% |
 | `0003-register-the-mediabox-video-plane-output` | Two lines that put `video/out/vo_mediabox.c` in the build | PRODUCTION_REQUIRED | `--vo=mediabox` does not exist; there is no video output that can reach the panel without taking it from the interface |
-| `packaging/mpv/vo_mediabox.c` | A whole video output, not a diff | PRODUCTION_REQUIRED | as above |
+| `0004-let-a-hardware-decoder-own-its-frames` | Accepts the DRM PRIME format from Rockchip's MPP decoders -- whole hardware decoders that keep their own frame pool and have no hwaccel frame parameters to give -- instead of failing the open. Only for the RKMPP device type | PRODUCTION_REQUIRED | Measured 2026-12-20 before the upload path existed: MPEG-2 and MPEG-4 Part 2 (XviD) opened with `ff_get_format failed` and played with sound and no picture. With the upload path they would decode in software at many times the CPU |
+| `0005-a-hardware-decoder-that-gives-no-frame-has-failed` | For a Rockchip MPP decoder (`AV_HWDEVICE_TYPE_RKMPP`) only, and only where mpv falls back on errors at all (`--hwdec-software-fallback` up to 32): the 32 packets kept to replay start at its first key frame (until it comes, only the last 32 are kept). With that window full and no frame, or at the end of a stream that gave none, the decoder has failed and the window is replayed into software. A stream whose first key frame has not come is judged only after 600 packets with none (past x264/x265's default 250-frame GOP and a 10 s GOP at 60 fps), and replays its last 32. A frame waiting is a success; a seek empties the window | PRODUCTION_REQUIRED | Measured 2026-12-20: H.264, VP9 and AV1 4:4:4 in Matroska -- whose demuxer names no pixel format, so the MPP decoder cannot refuse them at open -- played sound with no picture, for good |
+| `packaging/mpv/vo_mediabox.c` | A whole video output, not a diff. It also names an RKMPP device in `vo->hwdec_devs` (`offer_upload`), so mpv uploads a software-decoded frame into an MPP DRM PRIME buffer for the same plane: NV12/NV16/NV24, what the Esmart plane scans out and libswscale can write (it reads NV15/NV20 and does not write them, so a software-decoded frame of more than eight bits is shown at eight) | PRODUCTION_REQUIRED | as above; and without the device, every codec RK3588 has no decoder for (VC-1, WMV, DivX 3, Theora, ProRes) plays sound with no picture: "Could not initialize video chain" |
 
-All three patches name `a/<path>` and `b/<path>` and apply with `patch -p1`.
+All five patches name `a/<path>` and `b/<path>` and apply with `patch -p1`.
 They used to name an absolute path in the machine they were generated on —
 `/var/tmp/<file>.orig` — which GNU patch refuses as a dangerous file name and
 then cannot resolve; the series silently stopped applying.

@@ -64,7 +64,8 @@ case "$step" in
     # stack that never mentions DVDs. Without liblzma-dev, every object
     # compiles and the very last link of kodi-gbm fails with
     # "cannot find -llzma" after an hour of building, and libsrt-openssl-dev
-    # fails the same link the same way one package later. All three were hit
+    # fails the same link the same way one package later (libdav1d-dev too,
+    # since the runtime's FFmpeg decodes AV1 in software through it). All three were hit
     # on 2026-09-18 on a board installed from 2026-09-17.1: the appliance
     # carries these libraries at run time and none of their headers, which is
     # exactly what a build-free product looks like from a compiler's side.
@@ -88,7 +89,7 @@ SRC
         libgbm-dev libegl-dev libgles-dev libdrm-dev libinput-dev libxkbcommon-dev \
         libudev-dev libasound2-dev libpulse-dev \
         nlohmann-json3-dev \
-        meson liblzma-dev libsrt-openssl-dev 2>&1 | tail -5"
+        meson liblzma-dev libsrt-openssl-dev libdav1d-dev 2>&1 | tail -5"
     ;;
 
   fetch)

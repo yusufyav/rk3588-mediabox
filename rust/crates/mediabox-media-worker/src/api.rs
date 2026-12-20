@@ -570,7 +570,9 @@ impl MediaCore {
             .filter_map(Value::as_str)
             .map(|codec| if codec == "dts-hd" { "dts" } else { codec }.to_string())
             .collect();
-        let mut profile = self.profile.clone();
+        // A player that sends its sound setting is the appliance's own,
+        // which decodes in software what the hardware does not.
+        let mut profile = crate::policy::for_the_appliance_player(self.profile.clone());
         profile.audio.passthrough_codecs = codecs;
         profile.audio.player = Some(player);
         Ok(profile)
@@ -1303,7 +1305,10 @@ impl MediaCore {
             }
         }
         let language = body.get("language").and_then(Value::as_str);
-        let ranked = rank_sources(probed, &self.profile, language);
+        // Ranked as the asking player plays: a body with the player's sound
+        // setting is the appliance's own player (`profile_for`).
+        let profile = self.profile_for(body)?;
+        let ranked = rank_sources(probed, &profile, language);
         Ok(json!({
             "ranked": ranked.iter().map(|item| item.as_json()).collect::<Vec<_>>(),
             "best": ranked.first().map(|item| item.as_json()),

@@ -58,6 +58,7 @@
 #include <unistd.h>
 
 #include <drm_fourcc.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -71,6 +72,8 @@
 #include "input/keycodes.h"
 #include "sub/draw_bmp.h"
 #include "sub/osd.h"
+#include "video/fmt-conversion.h"
+#include "video/hwdec.h"
 #include "video/img_format.h"
 #include "video/mp_image.h"
 #include "vo.h"
@@ -150,6 +153,12 @@ struct priv {
     struct mp_draw_sub_cache *sub_cache;
     int sub_w, sub_h;
     bool sub_shown;
+
+    /* The MPP device a software-decoded frame is uploaded into: see
+     * offer_upload. */
+    AVBufferRef *upload_device;
+    struct mp_hwdec_ctx upload;
+    int upload_formats[6];
 };
 
 /* Which matrix, which range and which transfer curve the frame carries.
@@ -493,6 +502,70 @@ static void wait_vblank(struct vo *vo)
         read_display(vo);
 }
 
+/* Where a frame no hardware decoder made goes: into an MPP buffer.
+ *
+ * RK3588 has decoders for H.264, HEVC, VP9, AV1, AVS2 (RKVDEC) and for MPEG-1,
+ * MPEG-2, MPEG-4 Part 2, H.263, VP8 and MJPEG (VPU) -- Rockchip MPP's own table,
+ * osal/mpp_soc.c, "rk3588". Everything else -- VC-1, WMV, DivX 3, Theora,
+ * ProRes -- is decoded in software, and its frame has no dma-buf. Refusing it
+ * was "Could not initialize video chain": sound and no picture, measured on
+ * the Plus on 2026-12-20.
+ *
+ * mpv already knows how to move such a frame onto a hardware surface: its
+ * format converter puts an uploader in front of an output that takes only
+ * hardware frames, if the output names a device to upload into
+ * (filters/f_autoconvert.c, filters/f_hwtransfer.c, through
+ * vo->hwdec_devs). FFmpeg's RKMPP device allocates DRM PRIME frames from an
+ * MPP buffer group and uploads with one copy (libavutil/hwcontext_rkmpp.c,
+ * rkmpp_transfer_data_to). What comes out is the same kind of frame the
+ * decoder makes, so it reaches the plane the same way: one copy, no
+ * conversion on the display side.
+ *
+ * Only what the plane scans out and the software scaler can write is
+ * offered: NV12, NV16 and NV24. Esmart also takes the packed ten-bit NV15
+ * and NV20, but libswscale reads them and does not write them
+ * (libswscale/format.c, format_entries: { 1, 0 }), so a ten-bit frame offered
+ * them found no conversion at all -- "can't find video conversion for
+ * yuv422p10", no picture, measured on the Plus 2026-12-20 with ProRes 4:2:2.
+ * A frame of more than eight bits that the hardware did not decode is shown
+ * at eight; what the hardware decodes keeps its ten bits (NV15 from MPP).
+ * Measured on the Plus, 240 frames uploaded from NV12: 0.04 ms a frame at
+ * 1080p and 3.9 ms at 2160p of CPU time.
+ *
+ * The MPP decoders do not share it: mpv opens them by their frames method,
+ * which takes no device from the output, and each makes an MPP device of its
+ * own. The upload needs no more than this one. */
+static void offer_upload(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+
+    vo->hwdec_devs = hwdec_devices_create();
+    if (av_hwdevice_ctx_create(&p->upload_device, AV_HWDEVICE_TYPE_RKMPP,
+                               NULL, NULL, 0) < 0)
+    {
+        MP_WARN(vo, "MPP aygıtı açılamadı; yazılımla çözülen görüntü gösterilemez\n");
+        p->upload_device = NULL;
+        return;
+    }
+    const enum AVPixelFormat scanned[] = {
+        AV_PIX_FMT_NV12, AV_PIX_FMT_NV16, AV_PIX_FMT_NV24,
+    };
+    int n = 0;
+    for (int i = 0; i < MP_ARRAY_SIZE(scanned); i++) {
+        int imgfmt = pixfmt2imgfmt(scanned[i]);
+        if (imgfmt)
+            p->upload_formats[n++] = imgfmt;
+    }
+    p->upload_formats[n] = 0;
+    p->upload = (struct mp_hwdec_ctx){
+        .driver_name = "rkmpp",
+        .av_device_ref = p->upload_device,
+        .supported_formats = p->upload_formats,
+        .hw_imgfmt = IMGFMT_DRMPRIME,
+    };
+    hwdec_devices_add(vo->hwdec_devs, &p->upload);
+}
+
 static int preinit(struct vo *vo)
 {
     struct priv *p = vo->priv;
@@ -541,15 +614,15 @@ static int preinit(struct vo *vo)
             MP_WARN(vo, "%s açılamadı: %s\n", trace, strerror(errno));
     }
     open_display(vo);
+    offer_upload(vo);
     return 0;
 }
 
 static int query_format(struct vo *vo, int format)
 {
-    /* Only what the decoder produces without a copy. A software-decoded frame
-     * has no dma-buf to hand over, and converting one here would be exactly the
-     * copy this output exists to avoid: mpv falls back to another output
-     * instead, and says so. */
+    /* Only frames with a dma-buf. A software-decoded frame is not taken
+     * here: mpv uploads it into the device offer_upload names and hands it
+     * over as DRM PRIME like the decoder's own. */
     return format == IMGFMT_DRMPRIME;
 }
 
@@ -929,6 +1002,14 @@ static void uninit(struct vo *vo)
     }
     close(p->fd);
     p->fd = -1;
+
+    if (vo->hwdec_devs) {
+        if (p->upload_device)
+            hwdec_devices_remove(vo->hwdec_devs, &p->upload);
+        hwdec_devices_destroy(vo->hwdec_devs);
+        vo->hwdec_devs = NULL;
+    }
+    av_buffer_unref(&p->upload_device);
 }
 
 const struct vo_driver video_out_mediabox = {

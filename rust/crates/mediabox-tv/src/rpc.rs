@@ -329,6 +329,11 @@ impl Client {
         self.call(json!({"command": "media_stop_here"})).await
     }
 
+    /// Stop the player only if it is still process `pid` playing a film.
+    pub async fn stop_here_if(&self, pid: u32) -> Result<Value> {
+        self.call(json!({"command": "media_stop_here_if", "pid": pid})).await
+    }
+
     pub async fn status_here(&self) -> Result<Value> {
         self.ask(FILM_DEADLINE, json!({"command": "media_status_here"})).await
     }

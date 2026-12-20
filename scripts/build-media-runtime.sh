@@ -74,8 +74,9 @@ step="${1:-all}"
 remote() { mediabox_ssh "bash -s" ; }
 
 fetch_and_build() {
-mediabox_ssh "rm -rf /var/tmp/mediabox-mpp-patches && mkdir -p /var/tmp/mediabox-mpp-patches"
+mediabox_ssh "rm -rf /var/tmp/mediabox-mpp-patches /var/tmp/mediabox-ffmpeg-patches && mkdir -p /var/tmp/mediabox-mpp-patches /var/tmp/mediabox-ffmpeg-patches"
 mediabox_scp "$here"/packaging/mpp-patches/*.patch "$MEDIABOX_TARGET:/var/tmp/mediabox-mpp-patches/"
+mediabox_scp "$here"/packaging/ffmpeg-patches/*.patch "$MEDIABOX_TARGET:/var/tmp/mediabox-ffmpeg-patches/"
 cat <<REMOTE | remote
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -166,10 +167,30 @@ PC
 build_ffmpeg() {
   # libsrt is a runtime protocol this product's sources can arrive over, and it
   # is in the appliance's measured configuration; it is the distribution's, not
-  # ours to pin.
-  need build-essential git ca-certificates pkg-config nasm yasm libdrm-dev libsrt-openssl-dev
+  # ours to pin. So is libdav1d: FFmpeg's own AV1 decoder decodes only through
+  # a hwaccel ("Function not implemented" without one, measured 2026-12-20),
+  # so an AV1 stream MPP cannot take (4:4:4, say) had no decoder at all.
+  need build-essential git ca-certificates pkg-config nasm yasm libdrm-dev libsrt-openssl-dev libdav1d-dev
   echo "== ffmpeg-rockchip"
   checkout ffmpeg-rockchip "$FFMPEG_REPO" "$FFMPEG_REV"
+  # MediaBox's patches to ffmpeg-rockchip (packaging/ffmpeg-patches): HEVC and
+  # JPEG are 4:2:0 only on RK3588, so a stream beyond it is refused and the
+  # player falls back to software (0001).
+  # What was applied is written into the prefix, so a player linked against
+  # these static archives can tell they carry the repository's patches
+  # (scripts/build-mediabox-player.sh) and not an earlier build's. The list in
+  # the prefix is taken away first and put back only by a verified runtime
+  # (verify): a build that fails half way leaves none, and no player links
+  # against it.
+  mkdir -p "\$prefix/share/mediabox"
+  rm -f "\$prefix/share/mediabox/ffmpeg-patches.sha256" "\$prefix/share/mediabox/ffmpeg-patches.sha256.built"
+  : > "\$src/ffmpeg-patches.sha256"
+  for patch in /var/tmp/mediabox-ffmpeg-patches/*.patch; do
+    [ -e "\$patch" ] || continue
+    git -C "\$src/ffmpeg-rockchip" apply "\$patch"
+    echo "   applied \$(basename "\$patch")"
+    (cd /var/tmp/mediabox-ffmpeg-patches && sha256sum "\$(basename "\$patch")") >> "\$src/ffmpeg-patches.sha256"
+  done
   cd "\$src/ffmpeg-rockchip"
   export PKG_CONFIG_PATH="\$prefix/lib/pkgconfig\${PKG_CONFIG_PATH:+:\$PKG_CONFIG_PATH}"
   export LD_LIBRARY_PATH="\$prefix/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
@@ -185,9 +206,11 @@ build_ffmpeg() {
     --enable-rkmpp \
     --enable-rkrga \
     --enable-libsrt \
+    --enable-libdav1d \
     --extra-ldflags="-Wl,-rpath,\$prefix/lib"
   make -j "\$jobs"
   make install
+  mv "\$src/ffmpeg-patches.sha256" "\$prefix/share/mediabox/ffmpeg-patches.sha256.built"
 }
 
 verify() {
@@ -234,6 +257,10 @@ verify() {
     *hevc_rkmpp*) say PASS "hevc_rkmpp decoder" available ;;
     *)            say FAIL "hevc_rkmpp decoder" absent ;;
   esac
+  case "\$decoders" in
+    *libdav1d*) say PASS "libdav1d decoder" available ;;
+    *)          say FAIL "libdav1d decoder" absent ;;
+  esac
   filters="\$(ffmpeg_says -filters)"
   case "\$filters" in
     *rkrga*) say PASS "rkrga filters" available ;;
@@ -258,6 +285,10 @@ verify() {
     say PASS "ffmpeg RUNPATH" "\$(readelf -d "\$prefix/bin/ffmpeg" 2>/dev/null | sed -n 's/.*R\(UN\)\?PATH.*\[\(.*\)\]/\2/p' | head -1)"
   fi
   [ "\$fail" -eq 0 ] || { echo "== media runtime verification FAILED" >&2; exit 1; }
+  # The patches of the build just verified are now the runtime's.
+  if [ -e "\$prefix/share/mediabox/ffmpeg-patches.sha256.built" ]; then
+    mv "\$prefix/share/mediabox/ffmpeg-patches.sha256.built" "\$prefix/share/mediabox/ffmpeg-patches.sha256"
+  fi
   echo "== media runtime verified at \$prefix"
 }
 

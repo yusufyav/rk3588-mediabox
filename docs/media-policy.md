@@ -50,6 +50,28 @@ Evidence: `results/orangepi5-ultra-vendor/real-hdr10-playback-mp1b-2026-09-09.md
 A profile with no evidence is a guess, and a test asserts that every profile
 has some.
 
+### The appliance's own player
+
+A request that carries the player's sound setting (`passthrough`) comes from
+the appliance's own player, and is judged by `for_the_appliance_player`: the
+codecs, profiles, depths and chroma in the table are then what the hardware
+decodes for it (H.264, HEVC, VP8, VP9, AV1, MPEG-1/2, MPEG-4 Part 2, H.263,
+MJPEG 4:2:0; H.264 High 10 and High 4:2:2 included, measured; ten bits only
+for H.264, HEVC, VP9 and AV1, `codec_bit_depths`), and a source outside them
+is not refused.
+It is decoded in software and uploaded to the same video plane, marked
+`VIDEO_SOFTWARE_DECODE`, which makes it Risky, and ranked behind every
+hardware-decoded source of the same tier -- a source Risky for another reason
+is in the same tier, and the hardware one goes first; a Direct source is
+ahead of both (`/media/rank` with the player's sound setting in its body, as
+`/media/plan` and `/media/session`). H.264 alone takes 4:2:2 in hardware (`codec_chroma`).
+A software-decoded frame reaches the plane at eight bits (NV12, NV16, NV24):
+libswscale reads NV15 and NV20 but does not write them, so a 10-bit stream
+outside the hardware -- ProRes, HEVC 4:2:2 -- is shown at eight, and a 4K one
+costs more than a core. Both are what `VIDEO_SOFTWARE_DECODE` ranks behind.
+Geometry, frame rate, HDR and Dolby Vision keep their rules. Kodi's profile is
+unchanged.
+
 ## Colour and HDR
 
 The inspector classifies what the stream **signals**, from the transfer

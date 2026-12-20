@@ -1210,6 +1210,37 @@ pub fn video_showing() -> bool {
 /// `video_showing` is only that a frame was committed or is waiting.
 static VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A property blob this process made, destroyed when it goes out of scope:
+/// once a commit has taken it the kernel holds its own reference, and a blob
+/// no commit took would otherwise stay until the device is closed.
+struct OwnedBlob<'a> {
+    kms: &'a SharedKms,
+    value: control::property::Value<'static>,
+}
+
+impl Drop for OwnedBlob<'_> {
+    fn drop(&mut self) {
+        if let control::property::Value::Blob(id) = self.value {
+            let _ = self.kms.destroy_property_blob(id);
+        }
+    }
+}
+
+/// The display node `SplitDisplay::reprobe_listless` probes through, open for
+/// the whole wait for a television.
+static PROBE: std::sync::Mutex<Option<OwnedFd>> = std::sync::Mutex::new(None);
+
+/// A line said once per process: the wait for a television runs once a
+/// second, and its journal is for knowing what it waits on, not for counting.
+fn say_once(line: &str) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|known| known == line) {
+        eprintln!("{line}");
+        said.push(line.to_string());
+    }
+}
+
 pub fn video_visible() -> bool {
     VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1313,6 +1344,11 @@ struct SplitDisplay {
     colour: Cell<Option<mediabox_core::ColorMode>>,
     /// The format and depth last written to the connector.
     applied: Cell<Option<mediabox_core::ColorMode>>,
+    /// The output colour the kernel refused for good, as asked -- the film's
+    /// HDR, the format, the mode and the connector (`signal_output_colour`).
+    /// Not asked again while the same is asked; anything else asked, a film
+    /// asked again included, clears it.
+    refused_colour: RefCell<Option<String>>,
     /// The last colour state written to the connector, so the properties are
     /// not rewritten on every frame -- and so the television is put back to
     /// SDR when the film ends rather than left in BT.2020.
@@ -1350,8 +1386,14 @@ impl SplitDisplay {
         const BEAT: std::time::Duration = std::time::Duration::from_secs(1);
         let mut waited = 0u64;
         loop {
-            let discovered = mediabox_platform::Platform::discover();
+            let mut discovered = mediabox_platform::Platform::discover();
+            if discovered.selected_output().is_none() && Self::reprobe_listless(&discovered) {
+                discovered = mediabox_platform::Platform::discover();
+            }
             if discovered.selected_output().is_some() {
+                if let Some(fd) = PROBE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::fdstore::hold(fd);
+                }
                 if waited > 0 {
                     eprintln!(
                         "mediabox-tv.platform a television answered after {waited}s of waiting"
@@ -1384,6 +1426,99 @@ impl SplitDisplay {
                 std::process::exit(0);
             }
         }
+    }
+
+    /// A connected sink whose mode list is empty, probed again by the kernel.
+    ///
+    /// The connector's `modes` in sysfs, which discovery reads, is what the
+    /// kernel last probed, and it probes again only for the DRM master
+    /// (`drm_mode_getconnector`, drivers/gpu/drm/drm_connector.c: "not the
+    /// DRM master, demoting to read-only probe"). The interface gives master
+    /// up when it stops, so the process that starts next reads the list as it
+    /// was left: measured on the Plus 2026-12-20, HDMI-A-1 connected with a
+    /// 256-byte EDID and no modes after a restart, and the interface waiting
+    /// for a television in front of one until something else probed it. With
+    /// no master, the opener of the node can take it (`drm_open`,
+    /// DRM_IOCTL_SET_MASTER), so the probe is the interface's own to ask.
+    ///
+    /// The node is opened once for the whole wait (`PROBE`) and handed to the
+    /// kept devices when the wait ends (`fdstore::hold`): closed in between,
+    /// with nothing else open, it would be the `lastclose` the handover avoids.
+    /// Only the connectors that are connected with no modes are probed.
+    /// Returns whether a probe was made.
+    fn reprobe_listless(discovered: &mediabox_platform::Platform) -> bool {
+        let listless = discovered
+            .outputs
+            .iter()
+            .any(|output| output.connector.connected && output.connector.mode_count == 0);
+        let Some(node) = discovered.kms.as_ref().filter(|_| listless) else {
+            return false;
+        };
+        // A probe reads the EDID over DDC: once every five seconds is soon
+        // enough for a sink that is there and listed nothing.
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+                return false;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let mut probe = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        if probe.is_none() {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&node.device) {
+                Ok(file) => *probe = Some(OwnedFd::from(file)),
+                Err(e) => {
+                    say_once(&format!("mediabox-tv.platform {}: {e}", node.device.display()));
+                    return false;
+                }
+            }
+        }
+        let Some(fd) = probe.as_ref().and_then(|fd| fd.try_clone().ok()) else {
+            return false;
+        };
+        let card = SharedKms(Arc::new(fd));
+        if let Err(e) = card.acquire_master_lock() {
+            say_once(&format!(
+                "mediabox-tv.platform a connected sink lists no modes, and DRM master is held elsewhere: {e}"
+            ));
+            return false;
+        }
+        let probed = card
+            .resource_handles()
+            .map(|resources| {
+                resources
+                    .connectors()
+                    .iter()
+                    // Read without a probe: `drm::Device::get_connector`
+                    // passes a mode buffer of the size the first call
+                    // reported, zero here, and the kernel probes the master's
+                    // call with `count_modes == 0` (drm_mode_getconnector) --
+                    // a probe of every connector every second. One mode slot
+                    // and no buffer is drm-ffi's own read-only form.
+                    .filter(|handle| {
+                        drm_ffi::mode::get_connector(
+                            card.as_fd(),
+                            u32::from(**handle),
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        )
+                        .is_ok_and(|connector| connector.connection == 1 && connector.count_modes == 0)
+                    })
+                    .filter(|handle| card.get_connector(**handle, true).is_ok())
+                    .count()
+            })
+            .unwrap_or(0);
+        if let Err(e) = card.release_master_lock() {
+            eprintln!("mediabox-tv.platform DRM master after the probe: {e}");
+        }
+        say_once(&format!(
+            "mediabox-tv.platform a connected sink listed no modes: {probed} connector(s) probed again as DRM master"
+        ));
+        true
     }
 
     fn new() -> Result<Rc<Self>, PlatformError> {
@@ -1661,6 +1796,7 @@ impl SplitDisplay {
             colour: Cell::new(colour),
             offer,
             applied: Cell::new(None),
+            refused_colour: RefCell::new(None),
             signalled: Cell::new(None),
             asked: Cell::new(None),
             gbm_device,
@@ -2032,9 +2168,10 @@ impl SplitDisplay {
                         }
                     }
                 }
+                // Its colour goes without a rehearsal (`atomic_modeset`).
                 let atomic = kept
                     || colour.is_some()
-                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour, Rehearse::Always) {
+                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour) {
                         Ok(()) => {
                             self.applied.set(colour);
                             eprintln!("mediabox-tv.platform first frame: mode and colour in one commit");
@@ -2181,6 +2318,8 @@ impl SplitDisplay {
             _ => None,
         };
         if self.asked.replace(film) != film {
+            // A film asked again is tried again.
+            self.refused_colour.replace(None);
             match film {
                 Some(hdr) if hdr.is_hdr() && !fits => eprintln!(
                     "mediabox-tv.platform the film asks for HDR (eotf {}) and HDR10 cannot go \
@@ -2204,7 +2343,22 @@ impl SplitDisplay {
             Some(_) => hdr_colour,
             None => self.colour.get(),
         };
+        // What a refusal is kept against: asked for anything else -- another
+        // film, mode or connector, or SDR again -- it no longer stands.
+        let asked = format!(
+            "{wanted:?} {format:?} {} {} {:?}",
+            timing.label(),
+            self.mode.get().clock(),
+            self.connector.handle()
+        );
+        let refused = self.refused_colour.borrow().clone();
+        if refused.as_deref().is_some_and(|refused| refused != asked) {
+            self.refused_colour.replace(None);
+        }
         if self.signalled.get() == wanted && self.applied.get() == format {
+            return;
+        }
+        if refused.as_deref() == Some(asked.as_str()) {
             return;
         }
 
@@ -2250,42 +2404,65 @@ impl SplitDisplay {
             // No EDID to reason from: the driver's own choice (`Automatic`).
             None => (0, self.source.abi.map(|_| 0), None),
         };
+        // A refusal for good (the connector cannot, the kernel said EINVAL or
+        // ERANGE) is kept; one that may pass on the next frame (EBUSY, no
+        // memory for the blob) is said once and tried again.
+        let refuse = |why: String, for_good: bool| {
+            say_once(&format!("mediabox-tv.platform output colour not changed: {why}"));
+            if for_good {
+                self.refused_colour.replace(Some(asked.clone()));
+            }
+        };
+        let for_good = |e: &std::io::Error| {
+            matches!(e.raw_os_error(), Some(code) if code == libc::EINVAL || code == libc::ERANGE || code == libc::ENOENT)
+        };
+        // HDR needs its metadata on the wire: without the property or the
+        // blob it would go out as an HDR colour with no HDR in it.
         let blob = match wanted {
-            Some(hdr) => match self.kms.create_property_blob(&hdr.blob()) {
-                Ok(value) => Some(value),
-                Err(e) => {
-                    eprintln!("mediabox-tv.platform HDR metadata blob: {e}");
-                    None
+            Some(hdr) => {
+                if metadata.is_none() {
+                    return refuse("the connector has no HDR_OUTPUT_METADATA".into(), true);
                 }
-            },
+                match self.kms.create_property_blob(&hdr.blob()) {
+                    Ok(value) => Some(OwnedBlob { kms: &self.kms, value }),
+                    Err(e) => return refuse(format!("HDR metadata blob: {e}"), for_good(&e)),
+                }
+            }
             None => None,
         };
+        // All of it in one atomic commit, unrehearsed -- the rule for every
+        // commit that carries the connector's colour (`atomic_modeset`). Set
+        // one property at a time, each is a commit of its own, and the ones in
+        // between are states nobody asked for: 4K60 with the depth already ten
+        // bits and the format still RGB is past the TMDS limit, the driver
+        // picks a format of its own in its check and records it as sent
+        // (dw_hdmi_qp_state_changed, docs/display-pipeline.md). Measured on the
+        // Plus 2026-12-20, an HDR10 film from an RGB menu: VOP2 sending YCbCr
+        // 4:2:0 8-bit for ten seconds under an AVI InfoFrame saying RGB.
+        use control::property::Value;
+        let mut request = control::atomic::AtomicModeReq::new();
         if let Some(property) = metadata {
-            let value = blob
-                .map(|value| {
-                    let raw: u64 = value.into();
-                    raw
-                })
-                .unwrap_or(0);
-            if let Err(e) = self.kms.set_property(connector, property, value) {
-                eprintln!("mediabox-tv.platform HDR_OUTPUT_METADATA: {e}");
-            }
+            let raw: u64 = blob.as_ref().map(|blob| blob.value.into()).unwrap_or(0);
+            request.add_property(connector, property, Value::UnsignedRange(raw));
         }
-        if let Some(property) = colorspace
-            && let Err(e) = self.kms.set_property(connector, property, space)
-        {
-            eprintln!("mediabox-tv.platform Colorspace: {e}");
+        if let Some(property) = colorspace {
+            request.add_property(connector, property, Value::UnsignedRange(space));
         }
-        if let (Some(property), Some(bits)) = (depth, bits)
-            && let Err(e) = self.kms.set_property(connector, property, bits)
-        {
-            eprintln!("mediabox-tv.platform color_depth: {e}");
+        if let (Some(property), Some(bits)) = (depth, bits) {
+            request.add_property(connector, property, Value::UnsignedRange(bits));
         }
-        if let (Some(property), Some(layout)) = (pixel_format, layout)
-            && let Err(e) = self.kms.set_property(connector, property, layout)
-        {
-            eprintln!("mediabox-tv.platform color_format: {e}");
+        if let (Some(property), Some(layout)) = (pixel_format, layout) {
+            request.add_property(connector, property, Value::UnsignedRange(layout));
         }
+        // What is on the wire changes only with a commit the kernel took: a
+        // refused one leaves the state as it was, and the same colour is not
+        // asked again until something else is (a new film, a new mode).
+        let committed = self.kms.atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, request);
+        drop(blob);
+        if let Err(e) = committed {
+            return refuse(format!("the kernel refused the commit: {e}"), for_good(&e));
+        }
+        self.refused_colour.replace(None);
         self.applied.set(format);
         eprintln!(
             "mediabox-tv.platform output colour: {}",
@@ -2374,9 +2551,8 @@ impl SplitDisplay {
         // committed in the middle of it would be on the old mode's grid.
         self.wait_for_page_flip()?;
         let mut stage = self.hold();
-        // A person's change: a colour alone at the timing already on the wire
-        // goes without the rehearsal (`Rehearse::UnlessColourOnly`).
-        let modeset = self.atomic_modeset(frame.framebuffer, mode, colour, Rehearse::UnlessColourOnly);
+        // A colour in it goes without a rehearsal (see `atomic_modeset`).
+        let modeset = self.atomic_modeset(frame.framebuffer, mode, colour);
         if modeset.is_ok() {
             stage.waiting_for_flip = false;
             stage.flip_ui_seq = None;
@@ -2498,7 +2674,6 @@ impl SplitDisplay {
         framebuffer: control::framebuffer::Handle,
         mode: control::Mode,
         colour: Option<mediabox_core::ColorMode>,
-        rehearse: Rehearse,
     ) -> Result<(), String> {
         use control::property::Value;
         let current = self
@@ -2534,15 +2709,15 @@ impl SplitDisplay {
         let connector = self.connector.handle();
         let (width, height) = mode.size();
         let wire = on_the_wire(mode, crystal_ppm());
-        let blob = self
-            .kms
-            .create_property_blob(&wire)
-            .map_err(|e| format!("mode blob: {e}"))?;
+        let blob = OwnedBlob {
+            kms: &self.kms,
+            value: self.kms.create_property_blob(&wire).map_err(|e| format!("mode blob: {e}"))?,
+        };
         self.wire_khz.set(wire.clock());
         say_wire(&mode, &wire);
         let mut request = control::atomic::AtomicModeReq::new();
         request.add_property(connector, need(&self.kms, connector, "CRTC_ID")?, Value::CRTC(Some(self.crtc)));
-        request.add_property(self.crtc, need(&self.kms, self.crtc, "MODE_ID")?, blob);
+        request.add_property(self.crtc, need(&self.kms, self.crtc, "MODE_ID")?, blob.value);
         request.add_property(self.crtc, need(&self.kms, self.crtc, "ACTIVE")?, Value::Boolean(true));
         let at = |name: &str, value: Value<'static>| -> Result<(control::property::Handle, Value<'static>), String> {
             Ok((need(&self.kms, plane, name)?, value))
@@ -2566,6 +2741,7 @@ impl SplitDisplay {
         // ycbcr420=3; depth in bits); SDR is `Colorspace` Default and no HDR
         // metadata. A profile with no vendor ABI writes neither vendor
         // property: the driver's own choice is safer than a guessed number.
+        let mut carries_colour = false;
         if let Some(colour) = colour {
             for (name, value) in [
                 ("color_format", self.source.color_format_value(colour.format)),
@@ -2577,29 +2753,31 @@ impl SplitDisplay {
                     && let Some(property) = find_property(&self.kms, connector, name)
                 {
                     request.add_property(connector, property, Value::UnsignedRange(value));
+                    carries_colour = true;
                 }
             }
         }
         let flags = control::AtomicCommitFlags::ALLOW_MODESET;
-        // The rehearsal is skipped for a colour alone at the timing already on
-        // the CRTC. On this driver a TEST_ONLY of a colour change takes the
-        // transmitter's state with it (dw-hdmi-qp's check), and the commit
-        // after it then finds nothing to change: measured on the Plus, 4K60
-        // RGB -> YCbCr 4:2:0 rehearsed left VOP2 sending 4:2:0 under an RGB
-        // AVI infoframe at 594 MHz; the same commit unrehearsed put Y=3 and
-        // 297 MHz on the wire. A mode change keeps its rehearsal. A refused
-        // commit changes nothing, rehearsed or not, and the caller goes back.
-        let colour_only = rehearse == Rehearse::UnlessColourOnly
-            && self
-                .kms
-                .get_crtc(self.crtc)
-                .ok()
-                .and_then(|crtc| crtc.mode())
-                .is_some_and(|now| same_timing(&now, &wire));
-        if colour_only {
-            eprintln!("mediabox-tv.platform a colour alone at the timing on the wire: committed without TEST_ONLY");
+        // A commit that carries the connector's colour is never rehearsed --
+        // the rule Kodi keeps too (patches/kodi/0014, AtomicRehearsal.h). The
+        // 6.1.172 HDMI driver records the output format as sent during the
+        // check phase (dw_hdmi_qp_state_changed in dw-hdmi-qp.c keeps the
+        // "old" format in the transmitter, not in the atomic state; see
+        // docs/display-pipeline.md), so after a TEST_ONLY the commit finds
+        // no colour change, the AVI InfoFrame is not rewritten, and VOP2
+        // sends the new format under the old one. Measured on the Plus: 4K60
+        // RGB -> YCbCr 4:2:0 rehearsed, 4:2:0 under an RGB AVI; and on
+        // 2026-12-20 an interface started over the boot's 4:4:4, RGB under a
+        // 4:4:4 AVI, a green menu -- that commit was rehearsed as a mode
+        // change because its timing was not taken for the one on the CRTC.
+        // Whether a modeset follows is the kernel's to decide, so the rule
+        // does not depend on it. Rehearsing adds nothing to correctness: an
+        // atomic commit the kernel refuses changes nothing either way, and
+        // the caller falls back. A commit without colour keeps its rehearsal.
+        if carries_colour {
+            eprintln!("mediabox-tv.platform the connector's colour is in this commit: committed without TEST_ONLY");
         }
-        let tested = if colour_only {
+        let tested = if carries_colour {
             Ok(())
         } else {
             self.kms
@@ -2611,9 +2789,7 @@ impl SplitDisplay {
                 .atomic_commit(flags, request)
                 .map_err(|e| format!("commit: {e}"))
         });
-        if let Value::Blob(id) = blob {
-            let _ = self.kms.destroy_property_blob(id);
-        }
+        drop(blob);
         result
     }
 
@@ -3006,24 +3182,6 @@ fn find_output(
     }
     let crtc = inherited.map_or(crtc, |lit| lit.crtc);
     Ok((connector, crtc, mode, offer, colour, resolved.profile, setting, inherited))
-}
-
-/// Whether a full commit is rehearsed with TEST_ONLY first (`atomic_modeset`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rehearse {
-    Always,
-    /// Except a colour alone at the timing already on the CRTC.
-    UnlessColourOnly,
-}
-
-/// Two modes with the same timing, to the kHz: every field the kernel sets
-/// the CRTC from.
-fn same_timing(a: &control::Mode, b: &control::Mode) -> bool {
-    let (a, b): (drm_ffi::drm_mode_modeinfo, drm_ffi::drm_mode_modeinfo) = ((*a).into(), (*b).into());
-    (a.clock, a.hdisplay, a.hsync_start, a.hsync_end, a.htotal, a.hskew)
-        == (b.clock, b.hdisplay, b.hsync_start, b.hsync_end, b.htotal, b.hskew)
-        && (a.vdisplay, a.vsync_start, a.vsync_end, a.vtotal, a.vscan) == (b.vdisplay, b.vsync_start, b.vsync_end, b.vtotal, b.vscan)
-        && a.flags & 0x3FFF == b.flags & 0x3FFF
 }
 
 /// The display as the system drives it when this process starts: the CRTC

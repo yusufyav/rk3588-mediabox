@@ -26,9 +26,88 @@ use std::os::fd::{AsFd, BorrowedFd};
 use drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
 use drm::control::{self, Device as ControlDevice};
 
+/// A DRM pixel format by its number, as the kernel's `drm_fourcc.h` has it.
+///
+/// Not `DrmFourcc`: drm-fourcc 2.2.0, the newest, names no NV20 or NV30, which
+/// this kernel and the Esmart plane take and MPP produces -- ten-bit 4:2:2 from
+/// H.264 High 4:2:2, measured on the Plus 2026-12-20 as "unknown format
+/// 0x3032564e" and a film with no picture. A frame carries the number the
+/// producer sent; whether a plane takes it is the plane's to say (`accepts`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fourcc(pub u32);
+
+impl Fourcc {
+    /// Ten-bit 4:2:2, two planes, four samples in five bytes.
+    pub const NV20: Fourcc = Fourcc(u32::from_le_bytes(*b"NV20"));
+    /// Ten-bit 4:4:4, the same packing.
+    pub const NV30: Fourcc = Fourcc(u32::from_le_bytes(*b"NV30"));
+}
+
+impl From<DrmFourcc> for Fourcc {
+    fn from(fourcc: DrmFourcc) -> Self {
+        Fourcc(fourcc as u32)
+    }
+}
+
+impl std::fmt::Debug for Fourcc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0.to_le_bytes();
+        if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            write!(f, "{}", String::from_utf8_lossy(&bytes).trim_end())
+        } else {
+            write!(f, "{:#x}", self.0)
+        }
+    }
+}
+
+/// Frames of the film refused in a row -- not imported, no plane taking them,
+/// or their commit refused -- and the last reason in the viewer's words,
+/// until a frame of the film is committed or the film changes. A paused or
+/// buffering film sends no frames and is refused nothing. Read by the interface (`refusal`): a player whose every frame the
+/// display will not take plays sound over black, and the player cannot know.
+static REFUSED: std::sync::Mutex<(u32, String, u32)> = std::sync::Mutex::new((0, String::new(), 0));
+
+/// How many refused frames in a row are a film this display cannot show: a
+/// second of 24 fps, past any single bad frame.
+const REFUSED_FOR_GOOD: u32 = 24;
+
+/// `player`: the process id of the player whose frame it was (SO_PEERCRED).
+/// Frames of another player start the count again.
+fn note_refused(player: u32, reason: &str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if refused.2 != player {
+        *refused = (0, String::new(), player);
+    }
+    refused.0 = refused.0.saturating_add(1);
+    if refused.1 != reason {
+        refused.1 = reason.to_string();
+    }
+}
+
+/// A frame of the film was committed, or the film changed: the count starts
+/// again.
+pub fn clear_refused() {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    refused.0 = 0;
+    refused.1.clear();
+    refused.2 = 0;
+}
+
+/// Why the display will not show this film, once it has refused a second of
+/// its frames in a row and shown none since.
+pub fn refusal() -> Option<String> {
+    refusal_of().map(|(_, why)| why)
+}
+
+/// The same, with the process id of the player refused.
+pub fn refusal_of() -> Option<(u32, String)> {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    (refused.0 >= REFUSED_FOR_GOOD).then(|| (refused.2, refused.1.clone()))
+}
+
 /// One decoded frame, as the display controller needs to see it.
 pub struct Frame {
-    pub fourcc: DrmFourcc,
+    pub fourcc: Fourcc,
     pub width: u32,
     pub height: u32,
     /// Bytes per row of each plane. NV12 and NV15 use two.
@@ -49,7 +128,7 @@ pub struct Frame {
 /// What staging a frame needs to know about it once its buffers are imported.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameInfo {
-    pub fourcc: DrmFourcc,
+    pub fourcc: Fourcc,
     pub width: u32,
     pub height: u32,
     pub colour: Colour,
@@ -136,7 +215,7 @@ impl<D: ControlDevice> Drop for Imported<D> {
 }
 
 struct Planar {
-    fourcc: DrmFourcc,
+    fourcc: Fourcc,
     size: (u32, u32),
     pitches: [u32; 4],
     handles: [Option<BufferHandle>; 4],
@@ -144,27 +223,30 @@ struct Planar {
     modifier: DrmModifier,
 }
 
-impl drm::buffer::Buffer for Planar {
+/// A `Planar` whose format drm-fourcc names, for the crate's ADDFB2.
+struct Named<'a>(&'a Planar, DrmFourcc);
+
+impl drm::buffer::Buffer for Named<'_> {
     fn size(&self) -> (u32, u32) {
-        self.size
+        self.0.size
     }
     fn format(&self) -> DrmFourcc {
-        self.fourcc
+        self.1
     }
     fn pitch(&self) -> u32 {
-        self.pitches[0]
+        self.0.pitches[0]
     }
     fn handle(&self) -> BufferHandle {
-        self.handles[0].expect("a frame with no first plane")
+        self.0.handles[0].expect("a frame with no first plane")
     }
 }
 
-impl PlanarBuffer for Planar {
+impl PlanarBuffer for Named<'_> {
     fn size(&self) -> (u32, u32) {
-        self.size
+        self.0.size
     }
     fn format(&self) -> DrmFourcc {
-        self.fourcc
+        self.1
     }
     fn modifier(&self) -> Option<DrmModifier> {
         // Whatever the decoder said. The Esmart plane advertises NV12 and NV15
@@ -172,17 +254,41 @@ impl PlanarBuffer for Planar {
         // authority on its own layout — saying so explicitly rather than
         // passing Invalid, because ADDFB2 without the modifier flag is a
         // different call.
-        Some(self.modifier)
+        Some(self.0.modifier)
     }
     fn pitches(&self) -> [u32; 4] {
-        self.pitches
+        self.0.pitches
     }
     fn handles(&self) -> [Option<BufferHandle>; 4] {
-        self.handles
+        self.0.handles
     }
     fn offsets(&self) -> [u32; 4] {
-        self.offsets
+        self.0.offsets
     }
+}
+
+/// ADDFB2 with the frame's modifier. A format drm-fourcc names goes through
+/// the crate; one it does not (NV20, NV30; see `Fourcc`) goes to the same
+/// ioctl with the same numbers, which is all the crate's call does with it.
+fn add_framebuffer<D: ControlDevice>(device: &D, planar: &Planar) -> std::io::Result<control::framebuffer::Handle> {
+    if let Ok(named) = DrmFourcc::try_from(planar.fourcc.0) {
+        return device.add_planar_framebuffer(&Named(planar, named), control::FbCmd2Flags::MODIFIERS);
+    }
+    let modifier = u64::from(planar.modifier);
+    let handles = planar.handles.map(|handle| handle.map_or(0, u32::from));
+    let modifiers = planar.handles.map(|handle| handle.map_or(0, |_| modifier));
+    let info = drm_ffi::mode::add_fb2(
+        device.as_fd(),
+        planar.size.0,
+        planar.size.1,
+        planar.fourcc.0,
+        &handles,
+        &planar.pitches,
+        &planar.offsets,
+        &modifiers,
+        control::FbCmd2Flags::MODIFIERS.bits(),
+    )?;
+    control::from_u32(info.fb_id).ok_or_else(|| std::io::Error::other("ADDFB2 gave framebuffer 0"))
 }
 
 /// Put the interface's own window above the film's.
@@ -372,7 +478,7 @@ fn read_plane<D: ControlDevice>(device: &D, plane: &VideoPlane) -> Option<PlaneR
 }
 
 /// The veil's frame: black, 8-bit, 4:2:0, at UHD.
-const VEIL_FOURCC: DrmFourcc = DrmFourcc::Nv12;
+const VEIL_FOURCC: Fourcc = Fourcc(DrmFourcc::Nv12 as u32);
 const VEIL_SIZE: (u32, u32) = (3840, 2160);
 /// What the veil is read as: BT.709, limited, SDR.
 const VEIL_COLOUR: Colour = Colour { encoding: 1, range: 0, eotf: 0 };
@@ -388,20 +494,24 @@ const VEIL_COLOUR: Colour = Colour { encoding: 1, range: 0, eotf: 0 };
 /// (2026-11-11), 13.5 to 18.5 ms, done 0.04 to 0.66 ms after a vblank, so
 /// the commit's flush missed the vblank it was made for and its flip came a
 /// period late: the film's first frame, 2 of 10 openings of TRT 4K.
-pub fn yuv_4k(fourcc: DrmFourcc, width: u32, height: u32) -> bool {
-    let yuv = matches!(
-        fourcc,
-        DrmFourcc::Nv12
-            | DrmFourcc::Nv21
-            | DrmFourcc::Nv15
-            | DrmFourcc::Nv16
-            | DrmFourcc::Nv61
-            | DrmFourcc::Nv24
-            | DrmFourcc::Nv42
-            | DrmFourcc::P010
-            | DrmFourcc::Yuyv
-            | DrmFourcc::Uyvy
-    );
+pub fn yuv_4k(fourcc: impl Into<Fourcc>, width: u32, height: u32) -> bool {
+    let fourcc = fourcc.into();
+    let yuv = fourcc == Fourcc::NV20
+        || fourcc == Fourcc::NV30
+        || [
+            DrmFourcc::Nv12,
+            DrmFourcc::Nv21,
+            DrmFourcc::Nv15,
+            DrmFourcc::Nv16,
+            DrmFourcc::Nv61,
+            DrmFourcc::Nv24,
+            DrmFourcc::Nv42,
+            DrmFourcc::P010,
+            DrmFourcc::Yuyv,
+            DrmFourcc::Uyvy,
+        ]
+        .into_iter()
+        .any(|yuv| Fourcc::from(yuv) == fourcc);
     yuv && (width > 2560 || height > 2560)
 }
 
@@ -460,7 +570,7 @@ fn make_veil<D: ControlDevice + Clone>(device: &D) -> Result<Imported<D>, String
         offsets: [0, luma as u32, 0, 0],
         modifier: DrmModifier::Linear,
     };
-    match device.add_planar_framebuffer(&planar, control::FbCmd2Flags::MODIFIERS) {
+    match add_framebuffer(device, &planar) {
         Ok(framebuffer) => Ok(Imported { device: device.clone(), framebuffer, handles: vec![handle] }),
         Err(e) => {
             let _ = device.close_buffer(handle);
@@ -615,8 +725,8 @@ impl VideoPlane {
         found
     }
 
-    pub fn accepts(&self, fourcc: DrmFourcc) -> bool {
-        self.formats.contains(&(fourcc as u32))
+    pub fn accepts(&self, fourcc: impl Into<Fourcc>) -> bool {
+        self.formats.contains(&fourcc.into().0)
     }
 
     /// This plane's readout, from a lookup of property values by handle.
@@ -727,7 +837,7 @@ impl VideoPlane {
             modifier: DrmModifier::from(frame.modifier),
         };
 
-        match device.add_planar_framebuffer(&planar, control::FbCmd2Flags::MODIFIERS) {
+        match add_framebuffer(device, &planar) {
             Ok(framebuffer) => Ok(Imported {
                 device: device.clone(),
                 framebuffer,
@@ -1315,13 +1425,7 @@ impl Server {
                             }));
                         }
                         KIND_FRAME | KIND_FRAME_TIMED => {
-                            let Ok(fourcc) = DrmFourcc::try_from(u32_at(&bytes, 16)) else {
-                                eprintln!(
-                                    "mediabox-tv.video unknown format {:#x}",
-                                    u32_at(&bytes, 16)
-                                );
-                                continue;
-                            };
+                            let fourcc = Fourcc(u32_at(&bytes, 16));
                             received.push(Incoming::Frame {
                                 id: u64_at(&bytes, 8),
                                 frame: Frame {
@@ -1699,7 +1803,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
     /// frame id, when it was the film's.
     pub fn settle(&mut self, planes: &[VideoPlane], staged: Staged, made: Result<(), &str>) -> Option<u64> {
         match (staged, made) {
-            (Staged::Film(index), Ok(())) => self.committed(planes, index),
+            (Staged::Film(index), Ok(())) => {
+                clear_refused();
+                self.committed(planes, index)
+            }
             (Staged::Film(_), Err(error)) => {
                 self.refused_commit(error);
                 None
@@ -1905,6 +2012,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 Err(error) => last = error,
             }
         }
+        note_refused(self.server.peer(), &format!(
+            "ekran {:?} {}x{} karesini içe alamadı",
+            frame.fourcc, frame.width, frame.height
+        ));
 
         // Nothing took it. Say so once — a film dropping every frame would
         // otherwise fill the journal at the panel's refresh rate — and hand the
@@ -2258,6 +2369,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 eprintln!("mediabox-tv.video no plane on this video port would take the frame");
                 self.refused = true;
             }
+            note_refused(self.server.peer(), &format!(
+                "hiçbir video düzlemi {:?} {}x{} karesini gösteremiyor",
+                pending.info.fourcc, pending.info.width, pending.info.height
+            ));
             let old = self.pending.pop_front()?;
             self.server.release(old.id);
             return None;
@@ -2362,6 +2477,10 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 eprintln!("mediabox-tv.video the frame's commit was refused: {error}");
                 self.refused = true;
             }
+            note_refused(self.server.peer(), &format!(
+                "ekran denetleyicisi {:?} {}x{} karesini reddetti",
+                pending.info.fourcc, pending.info.width, pending.info.height
+            ));
             self.server.release(pending.id);
         }
     }
@@ -2370,6 +2489,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
     /// `gone`: the player went, not only its film -- the veil's frame is
     /// given back, and a veil refused is tried again with the next player.
     pub fn clear(&mut self, device: &D, crtc: control::crtc::Handle, planes: &[VideoPlane], gone: bool) {
+        clear_refused();
         self.hdr = None;
         // The next channel's picture is not known yet.
         self.no_picture = false;
@@ -2740,7 +2860,7 @@ mod tests {
                 offsets: [0, 3840 * 2160, 0, 0],
                 modifier: DrmModifier::Linear,
             };
-            let framebuffer = kms.add_planar_framebuffer(&planar, control::FbCmd2Flags::MODIFIERS).unwrap();
+            let framebuffer = add_framebuffer(kms, &planar).unwrap();
             Ok(Imported { device: kms.clone(), framebuffer, handles: vec![handle] })
         }
 
@@ -2867,7 +2987,7 @@ mod tests {
                 self.send(&bytes, None);
             }
             /// An untimed frame: up at the next commit.
-            pub fn frame(&mut self, fourcc: DrmFourcc, width: u32, height: u32, colour: Colour) {
+            pub fn frame(&mut self, fourcc: impl Into<Fourcc>, width: u32, height: u32, colour: Colour) {
                 self.send_frame(fourcc, width, height, colour, None);
             }
             /// A frame due at `due` (CLOCK_MONOTONIC ns), as the live player
@@ -2876,13 +2996,13 @@ mod tests {
                 self.send_frame(DrmFourcc::Nv12, width, height, SDR, Some(due));
                 self.next_id
             }
-            fn send_frame(&mut self, fourcc: DrmFourcc, width: u32, height: u32, colour: Colour, due: Option<u64>) {
+            fn send_frame(&mut self, fourcc: impl Into<Fourcc>, width: u32, height: u32, colour: Colour, due: Option<u64>) {
                 self.next_id += 1;
                 let mut bytes = [0u8; TIMED];
                 let mut put = |at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 put(0, MAGIC);
                 put(4, if due.is_some() { KIND_FRAME_TIMED } else { KIND_FRAME });
-                put(16, fourcc as u32);
+                put(16, fourcc.into().0);
                 put(20, width);
                 put(24, height);
                 put(28, 2);
@@ -3546,7 +3666,7 @@ mod tests {
 
     fn frame(width: u32, height: u32) -> Frame {
         Frame {
-            fourcc: DrmFourcc::Nv12,
+            fourcc: DrmFourcc::Nv12.into(),
             width,
             height,
             pitches: [width, width, 0, 0],

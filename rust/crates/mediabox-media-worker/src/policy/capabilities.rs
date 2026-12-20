@@ -29,6 +29,11 @@ pub struct VideoCapabilities {
     pub profiles: BTreeMap<String, BTreeSet<String>>,
     pub bit_depths: BTreeSet<i64>,
     pub chroma: BTreeSet<ChromaSubsampling>,
+    /// Per-codec chroma, where a codec's decoder takes more than `chroma`.
+    pub codec_chroma: BTreeMap<String, BTreeSet<ChromaSubsampling>>,
+    /// Per-codec bit depths, where a codec's decoder takes fewer than
+    /// `bit_depths`.
+    pub codec_bit_depths: BTreeMap<String, BTreeSet<i64>>,
     pub max_width: i64,
     pub max_height: i64,
     pub max_fps: f64,
@@ -38,6 +43,11 @@ pub struct VideoCapabilities {
     /// False means the RPU is not applied — which is exactly what makes a
     /// profile without a compatible base layer unsafe.
     pub dolby_vision_pipeline: bool,
+    /// What the fields above leave out is still played, decoded in software:
+    /// set for the appliance's own player (`for_the_appliance_player`). The
+    /// codec, profile, depth and chroma above are then what the hardware
+    /// decodes, and everything else is ranked behind it, not refused.
+    pub software_decode: bool,
 }
 
 /// The appliance's own player (mpv) as its sound setting runs it: what is not
@@ -126,6 +136,7 @@ impl CapabilityProfile {
                 "maxFps": self.video.max_fps,
                 "hdrFormats": sorted_values(&self.video.hdr_formats, |h| h.value()),
                 "dolbyVisionPipeline": self.video.dolby_vision_pipeline,
+                "softwareDecode": self.video.software_decode,
             },
             "audio": {
                 "passthroughCodecs": self.audio.passthrough_codecs,
@@ -179,6 +190,8 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
             ]),
             bit_depths: BTreeSet::from([8, 10]),
             chroma: BTreeSet::from([ChromaSubsampling::Yuv420]),
+            codec_chroma: BTreeMap::new(),
+            codec_bit_depths: BTreeMap::new(),
             max_width: 3840,
             max_height: 2160,
             max_fps: 60.0,
@@ -191,6 +204,7 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
                 HdrFormat::Hdr10Plus,
             ]),
             dolby_vision_pipeline: false,
+            software_decode: false,
         },
         audio: AudioCapabilities {
             passthrough_codecs: names(&["ac3", "eac3"]),
@@ -246,6 +260,47 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
             "results/mediabox-platform/m2-regression-fix-cpu-input-2026-09-11.md".into(),
         ],
     }
+}
+
+/// The video side of `profile` as the appliance's own player decodes it
+/// (`packaging/mediabox-player`, `--hwdec=rkmpp`): the hardware decodes what
+/// RK3588 has a decoder for and this FFmpeg has an MPP decoder for, and FFmpeg
+/// decodes the rest in software into an MPP buffer for the same video plane
+/// (`packaging/mpv/vo_mediabox.c`, `offer_upload`).
+///
+/// * Codecs: Rockchip MPP `osal/mpp_soc.c`, "rk3588" — vdpu38x H.264, HEVC,
+///   VP9; vdpu2 MPEG-1/2, MPEG-4 Part 2, H.263, VP8, MJPEG; av1d AV1. No VC-1:
+///   it is in the shared profile because Kodi plays it, in software.
+/// * H.264 High 10 and High 4:2:2, 8 and 10 bits: measured on the Plus
+///   2026-12-20, `h264_rkmpp`, 120 of 120 frames at High 10, and NV15, NV16
+///   and NV20 on the plane. 4:2:2 is H.264's alone (`codec_chroma`):
+///   ffmpeg-rockchip's MPP table (rkmppdec.c) takes it for no other codec here.
+/// * HEVC stays Main and Main 10: HEVC 4:4:4 (Rext) gave 0 frames and
+///   `rkvdec ... resetting for err 0x23` on the same day.
+///
+/// * MJPEG at 4:2:0 only, as the chroma rule has it: 4:2:2 and 4:4:4 gave
+///   0 frames (packaging/ffmpeg-patches/0001).
+pub fn for_the_appliance_player(mut profile: CapabilityProfile) -> CapabilityProfile {
+    let video = &mut profile.video;
+    video.codecs = names(&[
+        "h264", "hevc", "vp8", "vp9", "av1", "mpeg1video", "mpeg2video", "mpeg4", "h263", "mjpeg",
+    ]);
+    video
+        .profiles
+        .entry("h264".to_string())
+        .or_default()
+        .extend(names(&["High 10", "High 4:2:2"]));
+    video.codec_chroma.insert(
+        "h264".to_string(),
+        BTreeSet::from([ChromaSubsampling::Yuv420, ChromaSubsampling::Yuv422]),
+    );
+    // Ten bits only where the MPP table has them (rkmppdec.c: NV15 for H.264,
+    // HEVC, VP9 and AV1); the chip's other decoders are 8-bit.
+    for codec in ["vp8", "mpeg1video", "mpeg2video", "mpeg4", "h263", "mjpeg"] {
+        video.codec_bit_depths.insert(codec.to_string(), BTreeSet::from([8]));
+    }
+    video.software_decode = true;
+    profile
 }
 
 /// Every profile the worker knows, by name.

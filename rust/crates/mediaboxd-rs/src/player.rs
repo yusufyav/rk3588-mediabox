@@ -1068,7 +1068,50 @@ impl PlayerManager {
 
     /// Stop the player and forget it. Quiet if nothing is playing.
     pub async fn stop(&self) -> Option<Playing> {
-        let playing = self.playing.lock().await.take();
+        self.stop_if(None, None, || {}).await.unwrap_or(None)
+    }
+
+    /// Stop the player only if `film` is still the one playing: a film's
+    /// follower ends its own player, never the one started after it. The
+    /// check and the whole stop are made under `playing`'s lock, which every
+    /// stop takes, `start`'s first of all -- so a start either comes after
+    /// this stop is done, with a new number, or has already moved the number
+    /// on and this finds it changed.
+    pub async fn stop_if_current(&self, film: u64) -> bool {
+        self.stop_if(Some(film), None, || {}).await.is_some()
+    }
+
+    /// Stop the player only if it is process `pid` playing a film: the
+    /// interface's word that the display refuses that player's every frame
+    /// (`Request::MediaStopHereIf`). A player started since, or live
+    /// television, is left playing. Checked under the same lock as every stop.
+    /// `matched` runs once the check has passed and before the player is told
+    /// to quit: the film's follower then finds the stop already intended.
+    pub async fn stop_film_of(&self, pid: u32, matched: impl FnOnce()) -> Option<Playing> {
+        self.stop_if(None, Some(pid), matched).await.flatten()
+    }
+
+    /// `None` if `film` was given and is not the one playing, or `pid` was
+    /// given and is not the film's player; else what was playing.
+    async fn stop_if(&self, film: Option<u64>, pid: Option<u32>, matched: impl FnOnce()) -> Option<Option<Playing>> {
+        let mut guard = self.playing.lock().await;
+        if film.is_some_and(|film| film != self.film()) {
+            return None;
+        }
+        if let Some(pid) = pid {
+            if guard.as_ref().is_none_or(|playing| playing.live().is_some()) {
+                return None;
+            }
+            let answer = self
+                .ask(json!({"command": ["get_property", "pid"], "request_id": 23}))
+                .await;
+            let running = answer.as_ref().and_then(|answer| answer.get("data")).and_then(Value::as_u64);
+            if running != Some(u64::from(pid)) {
+                return None;
+            }
+        }
+        matched();
+        let playing = guard.take();
         self.film.fetch_add(1, Ordering::SeqCst);
         self.holding.store(false, Ordering::SeqCst);
         // Ask first: mpv exits cleanly and gives back the decoder and the
@@ -1087,7 +1130,8 @@ impl PlayerManager {
                 .status()
                 .await;
         }
-        playing
+        drop(guard);
+        Some(playing)
     }
 
     /// One request on mpv's IPC socket, and its answer.

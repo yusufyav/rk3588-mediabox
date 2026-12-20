@@ -5,7 +5,7 @@
 //! answer is no, the source loses to a better one.
 
 use super::capabilities::CapabilityProfile;
-use super::reasons::{self as r, Reason};
+use super::reasons::{self as r, Reason, Severity};
 use crate::inspector::{ChromaSubsampling, ColorRange, HdrFormat, VideoTrack};
 use crate::py::{format_g, show};
 use serde_json::{Value, json};
@@ -281,10 +281,23 @@ pub fn decide_video(
     let caps = &profile.video;
     let mut notes: Vec<Reason> = Vec::new();
     let mut blocking: Vec<Reason> = Vec::new();
+    // What the hardware does not decode: refused, or -- for a player that
+    // decodes the rest in software -- played and ranked behind what it does.
+    let mut software: Vec<Reason> = Vec::new();
+    let mut outside_hardware = |reason: Reason| {
+        if caps.software_decode {
+            software.push(Reason {
+                severity: Severity::Risk,
+                ..reason
+            });
+        } else {
+            blocking.push(reason);
+        }
+    };
 
     let codec = track.codec.as_deref().unwrap_or("").to_lowercase();
     if !caps.codecs.contains(&codec) {
-        blocking.push(r::blocking(
+        outside_hardware(r::blocking(
             r::VIDEO_CODEC_UNSUPPORTED,
             format!(
                 "{} is not decoded by this profile",
@@ -295,7 +308,7 @@ pub fn decide_video(
     } else {
         let allowed = caps.profiles.get(&codec);
         match (allowed, &track.profile) {
-            (Some(allowed), Some(name)) if !allowed.contains(name) => blocking.push(r::blocking(
+            (Some(allowed), Some(name)) if !allowed.contains(name) => outside_hardware(r::blocking(
                 r::VIDEO_PROFILE_UNSUPPORTED,
                 format!(
                     "{} profile '{name}' is outside the hardware decoder's profiles",
@@ -324,9 +337,9 @@ pub fn decide_video(
     }
 
     if let Some(depth) = track.bit_depth
-        && !caps.bit_depths.contains(&depth)
+        && !caps.codec_bit_depths.get(&codec).unwrap_or(&caps.bit_depths).contains(&depth)
     {
-        blocking.push(r::blocking(
+        outside_hardware(r::blocking(
             r::VIDEO_BIT_DEPTH_UNSUPPORTED,
             format!("{depth}-bit video is not supported by this profile"),
             vec![("bitDepth", json!(depth))],
@@ -339,14 +352,22 @@ pub fn decide_video(
             "the chroma subsampling could not be determined from the pixel format",
             vec![("pixelFormat", json!(track.pixel_format))],
         ));
-    } else if !caps.chroma.contains(&track.chroma) {
-        blocking.push(r::blocking(
+    } else if !caps.codec_chroma.get(&codec).unwrap_or(&caps.chroma).contains(&track.chroma) {
+        outside_hardware(r::blocking(
             r::VIDEO_CHROMA_UNSUPPORTED,
             format!(
                 "{} chroma subsampling is not decoded by this profile",
                 track.chroma.value()
             ),
             vec![("chroma", json!(track.chroma.value()))],
+        ));
+    }
+
+    if !software.is_empty() {
+        software.push(r::risk(
+            r::VIDEO_SOFTWARE_DECODE,
+            "decoded in software and shown on the video plane; a hardware-decoded source is preferred",
+            vec![("codec", json!(track.codec)), ("profile", json!(track.profile))],
         ));
     }
 
@@ -391,6 +412,7 @@ pub fn decide_video(
         let outcome = dolby_vision_decision(track, profile);
         notes.extend(outcome.notes);
         if !blocking.is_empty() {
+            blocking.extend(software);
             blocking.extend(notes);
             return VideoDecision {
                 verdict: VideoVerdict::Unsupported,
@@ -400,12 +422,15 @@ pub fn decide_video(
                 prefer_alternative: false,
             };
         }
+        // Decoded in software, a Dolby Vision base layer is at best Risky.
+        let soft = !software.is_empty();
+        software.extend(notes);
         return VideoDecision {
-            verdict: outcome.verdict,
-            reasons: notes,
+            verdict: if soft && outcome.verdict == VideoVerdict::Direct { VideoVerdict::Risky } else { outcome.verdict },
+            reasons: software,
             hdr: outcome.hdr,
             track: Some(track.clone()),
-            prefer_alternative: outcome.prefer_alternative,
+            prefer_alternative: outcome.prefer_alternative || soft,
         };
     }
 
@@ -449,6 +474,7 @@ pub fn decide_video(
     }
 
     if !blocking.is_empty() {
+        blocking.extend(software);
         blocking.extend(notes);
         return VideoDecision {
             verdict: VideoVerdict::Unsupported,
@@ -456,6 +482,16 @@ pub fn decide_video(
             hdr,
             track: Some(track.clone()),
             prefer_alternative: false,
+        };
+    }
+    if !software.is_empty() {
+        software.extend(notes);
+        return VideoDecision {
+            verdict: VideoVerdict::Risky,
+            reasons: software,
+            hdr,
+            track: Some(track.clone()),
+            prefer_alternative: true,
         };
     }
     VideoDecision {

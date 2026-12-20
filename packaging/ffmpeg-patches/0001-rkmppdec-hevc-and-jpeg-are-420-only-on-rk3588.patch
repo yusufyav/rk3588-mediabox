@@ -1,0 +1,123 @@
+From: MediaBox <mediabox@localhost>
+Subject: [PATCH] rkmppdec: HEVC and JPEG are 4:2:0 only on RK3588
+
+The decoder's format table offers HEVC 4:4:4 (NV24) and JPEG 4:2:2 and
+4:4:4 on every SoC, and a stream whose format is not known at open is
+configured with whatever MPP reports. RK3588's decoders take neither:
+
+  HEVC (vdpu38x): a 4:2:2 or 4:4:4 stream is configured, then every frame
+  fails in the kernel ("rkvdec-core: resetting for err 0x23") and none
+  comes out, so a player waits on a decoder that never answers.
+  JPEG: a 4:2:2 or 4:4:4 picture comes back as an 'errinfo' frame, which
+  ends the stream.
+
+Measured on an Orange Pi 5 Plus, 2026-12-20, 1080p: HEVC Rext 4:4:4 gave 0
+frames from hevc_rkmpp and 120 of 120 from the software decoder; HEVC 4:2:2
+10-bit was configured as NV20 by mpv and gave none; MJPEG 4:2:2 and 4:4:4
+gave 0 frames from mjpeg_rkmpp, 4:2:0 120 of 120.
+
+Refuse them where the SoC lacks them: at open when the format is known
+(ENOSYS, as for every other format this table refuses), and, for HEVC, at
+the first info change when it is not, on every call after that until a
+flush, so the caller can fall back to software. The RK3576's HEVC decoder
+(vdpu383) has 4:2:2 and 4:4:4 and keeps them.
+
+diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
+index 2cf2080..8c1a8fe 100644
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -142,6 +142,24 @@ static void read_soc_name(AVCodecContext *avctx, char *name, int size)
+     }
+ }
+ 
++/*
++ * Whether this SoC's HEVC and JPEG decoders go beyond 4:2:0. RK3588's do not.
++ * Its HEVC decoder (vdpu38x) configures a 4:2:2 or 4:4:4 stream, then every
++ * frame fails in the kernel ("rkvdec-core: resetting for err 0x23") and none
++ * comes out. Its JPEG decoder answers a 4:2:2 or 4:4:4 picture with an
++ * 'errinfo' frame, which ends the stream here. Both measured on an Orange Pi
++ * 5 Plus, 2026-12-20, 1080p: 0 frames, against 120 of 120 at 4:2:0. The
++ * RK3576's HEVC decoder (vdpu383) has 4:2:2 and 4:4:4, so this is the SoC's,
++ * not the codec's.
++ */
++static int rkmpp_soc_beyond_420(AVCodecContext *avctx)
++{
++    char soc_name[MAX_SOC_NAME_LENGTH] = "unknown";
++
++    read_soc_name(avctx, soc_name, sizeof(soc_name));
++    return !strstr(soc_name, "rk3588");
++}
++
+ static av_cold int rkmpp_decode_close(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+@@ -210,7 +228,7 @@ static av_cold int rkmpp_decode_init(AVCodecContext *avctx)
+         pix_fmts[1] = AV_PIX_FMT_NV16;
+         is_fmt_supported =
+             avctx->codec_id == AV_CODEC_ID_H264 ||
+-            avctx->codec_id == AV_CODEC_ID_MJPEG;
++            (avctx->codec_id == AV_CODEC_ID_MJPEG && rkmpp_soc_beyond_420(avctx));
+         break;
+     case AV_PIX_FMT_YUV422P10:
+         pix_fmts[1] = AV_PIX_FMT_NV20;
+@@ -221,8 +239,8 @@ static av_cold int rkmpp_decode_init(AVCodecContext *avctx)
+     case AV_PIX_FMT_YUVJ444P:
+         pix_fmts[1] = AV_PIX_FMT_NV24;
+         is_fmt_supported =
+-            avctx->codec_id == AV_CODEC_ID_HEVC ||
+-            avctx->codec_id == AV_CODEC_ID_MJPEG;
++            ((avctx->codec_id == AV_CODEC_ID_HEVC ||
++              avctx->codec_id == AV_CODEC_ID_MJPEG) && rkmpp_soc_beyond_420(avctx));
+         break;
+     case AV_PIX_FMT_NONE: /* fallback to drm_prime */
+         is_fmt_supported = 1;
+@@ -846,6 +864,18 @@ static int rkmpp_get_frame(AVCodecContext *avctx, AVFrame *frame, int timeout)
+ 
+         pix_fmts[1] = rkmpp_get_av_format(mpp_fmt & MPP_FRAME_FMT_MASK);
+ 
++        /* A stream whose format was not known at init: refused here, and on
++         * every call after, so the caller can fall back to software. */
++        if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++            pix_fmts[1] != AV_PIX_FMT_NV12 && pix_fmts[1] != AV_PIX_FMT_NV15 &&
++            !rkmpp_soc_beyond_420(avctx)) {
++            av_log(avctx, AV_LOG_ERROR, "MPP doesn't support codec '%s' with pix_fmt '%s' on this SoC\n",
++                   avcodec_get_name(avctx->codec_id), av_get_pix_fmt_name(pix_fmts[1]));
++            r->unsupported = 1;
++            ret = AVERROR(ENOSYS);
++            goto exit;
++        }
++
+         if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME)
+             avctx->sw_pix_fmt = pix_fmts[1];
+         else {
+@@ -1154,6 +1184,9 @@ static int rkmpp_decode_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     AVPacket *pkt = &r->last_pkt;
+     int ret;
+ 
++    if (r->unsupported)
++        return AVERROR(ENOSYS);
++
+     if (r->info_change && !r->buf_group)
+         return AVERROR_EOF;
+ 
+@@ -1221,6 +1254,8 @@ static av_cold void rkmpp_decode_flush(AVCodecContext *avctx)
+         r->draining = 0;
+         r->info_change = 0;
+         r->got_frame = 0;
++        /* The next info change says again what the stream is. */
++        r->unsupported = 0;
+ 
+         av_packet_unref(&r->last_pkt);
+     } else
+diff --git a/libavcodec/rkmppdec.h b/libavcodec/rkmppdec.h
+index 9a69d82..8502bf7 100644
+--- a/libavcodec/rkmppdec.h
++++ b/libavcodec/rkmppdec.h
+@@ -61,6 +61,7 @@ typedef struct RKMPPDecContext {
+     int            eof;
+     int            draining;
+     int            info_change;
++    int            unsupported;
+     int            got_frame;
+     int            use_rfbc;
+ 

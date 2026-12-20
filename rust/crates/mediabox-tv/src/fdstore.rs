@@ -71,6 +71,13 @@ pub fn adopt() {
     }
 }
 
+/// Hold an open display device with the inherited ones, until the first
+/// frame: closing it now, with nothing else open, would be the `lastclose`
+/// this module exists to avoid.
+pub fn hold(device: OwnedFd) {
+    INHERITED.lock().unwrap_or_else(|e| e.into_inner()).push(device);
+}
+
 /// The interface's own frame is on the panel: the kept device can go.
 pub fn release_inherited() {
     let mut held = INHERITED.lock().unwrap_or_else(|e| e.into_inner());

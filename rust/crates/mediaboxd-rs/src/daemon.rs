@@ -482,6 +482,31 @@ impl AppState {
                 };
                 Response::success(json!({"moved": moved}))
             }
+            Request::MediaStopHereIf { pid } => {
+                // Read before the stop: a film started after the check has a
+                // player of its own, which the check refuses.
+                let film = self.playback.current(crate::playback::PlayerKind::Here);
+                // The stop is intended before mpv is told to quit, as in
+                // `stop_here_with`: the follower, woken by the socket closing,
+                // finds it so. Only once the player is known to be `pid`'s.
+                let stopped = self
+                    .player
+                    .stop_film_of(pid, || {
+                        if let Some(film) = film {
+                            self.playback.intend(film, crate::playback::Intent::Stop);
+                        }
+                    })
+                    .await;
+                if stopped.is_some() {
+                    self.output.content_handover_failed();
+                    if let Some(film) = film {
+                        self.playback.finish(film, crate::playback::Signal::Gone);
+                    } else if let Some(session_id) = stopped.as_ref().and_then(|playing| playing.session_id()) {
+                        self.stop_session(session_id).await;
+                    }
+                }
+                Response::success(json!({"stopped": stopped.is_some()}))
+            }
             Request::MediaStopHere => {
                 // Back has the last word over a film still opening: whatever
                 // step its start is on, it puts nothing on (`play_here`).

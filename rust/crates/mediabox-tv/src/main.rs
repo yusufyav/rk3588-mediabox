@@ -5775,7 +5775,11 @@ impl App {
         // told which device asked for it.
         if self.here.is_none() {
             let just_left = self.left_film.is_some_and(|at| at.elapsed() < LEFT_FILM_QUIET);
-            if self.handing_over || just_left || !platform::video_showing() {
+            // A player whose every frame the display refuses has shown
+            // nothing, and is followed all the same: it is told it cannot be
+            // shown below, rather than left playing sound over the menu.
+            let refused = crate::video::refusal().is_some();
+            if self.handing_over || just_left || !(platform::video_showing() || refused) {
                 return;
             }
             // Pictures on the plane under Canlı TV: a channel the control plane
@@ -5807,6 +5811,33 @@ impl App {
             self.paint();
         }
 
+        // A film whose every frame the display refuses -- before its first
+        // picture or after it, the last one frozen on the plane -- is not
+        // waited on: its sound would play over a picture that never comes.
+        // Not live television, nor a player adopted under Canlı TV whose
+        // kind its first status has not said yet (`Playing::new` is a film
+        // until then; a status names the film, `film_moved`, or makes it
+        // live, `adopt_live`): the daemon would refuse to stop it, and the
+        // film's words would be over a channel.
+        let undecided = self.live.is_some()
+            && self
+                .here
+                .as_ref()
+                .is_some_and(|playing| playing.adopted && !playing.live && playing.film.is_none());
+        if self.here.as_ref().is_some_and(|playing| !playing.live)
+            && !undecided
+            && let Some((pid, why)) = crate::video::refusal_of()
+        {
+            eprintln!("mediabox-tv.play here gave up: the display refuses player {pid}'s frames: {why}");
+            crate::video::clear_refused();
+            // That player's film only: one started since is not stopped by
+            // this, nor is live television (`Request::MediaStopHereIf`).
+            spawn_here(HereCommand::StopPlayer(pid));
+            self.leave_film(Some(format!(
+                "Bu kaynağın görüntüsü ekranda gösterilemiyor: {why}. Başka bir kaynak seçin."
+            )));
+            return;
+        }
         let Some(playing) = self.here.as_mut() else {
             return;
         };
@@ -13940,6 +13971,8 @@ fn spawn_live_play(channel: mediabox_core::LiveChannel, opening: u64) {
 enum HereCommand {
     PlayPause,
     Stop,
+    /// Stop only the film of the player with this process id.
+    StopPlayer(u32),
     Seek(i64),
     SeekTo(u64),
     Subtitle(i64),
@@ -14323,6 +14356,7 @@ fn spawn_here(command: HereCommand) {
                     .await
             }
             HereCommand::Stop => client.stop_here().await,
+            HereCommand::StopPlayer(pid) => client.stop_here_if(pid).await,
         };
         if let Err(e) = answer {
             eprintln!("mediabox-tv.here failed: {e}");

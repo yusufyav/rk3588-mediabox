@@ -1,0 +1,43 @@
+From: MediaBox
+Subject: vd_lavc: let a hardware decoder that owns its frames open
+
+MPEG-2 and MPEG-4 Part 2 (XviD, DivX) films played with sound and no
+picture. Measured on the Plus on 2026-12-20 with an XviD AVI and
+--hwdec-codecs naming mpeg4: "mpeg4_rkmpp: ff_get_format failed: -1",
+"Could not open codec", software decoding, and vo_mediabox -- which takes
+only DRM PRIME frames -- refusing every frame: "Could not initialize video
+chain".
+
+ffmpeg-rockchip's MPP decoders call get_format when they open if the
+container already gave a pixel format (AVI and MPEG-TS do; H.264 and HEVC
+in Matroska do not, which is why those always worked). mpv then asks
+libavcodec for frame parameters, which only a hwaccel can give, and gives
+up. The MPP decoder never reads avctx->hw_frames_ctx: it makes its own
+pool. So there is nothing to set up, and the frame format is accepted.
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -962,6 +962,24 @@
+     if (avcodec_get_hw_frames_parameters(avctx,
+                                 ctx->hwdec_dev, hw_fmt, &new_frames_ctx) < 0)
+     {
++        /*
++         * A whole hardware decoder, not a hwaccel, has no frame parameters
++         * to give: libavcodec answers them only from a hwaccel. Rockchip's
++         * MPP decoders allocate their own DRM PRIME frame pool and never
++         * read avctx->hw_frames_ctx, so there is nothing to set up here and
++         * nothing has failed. Refusing it sent MPEG-2 and MPEG-4 Part 2 to
++         * software decoding, whose frames the zero-copy output cannot take:
++         * no picture at all. H.264 and HEVC only got through because their
++         * pixel format is unknown when the decoder opens, and this function
++         * is then never called. Only that decoder: any other failure to get
++         * frame parameters is still one.
++         */
++        if (ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_RKMPP && avctx->codec &&
++            (avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE))
++        {
++            MP_VERBOSE(ctx, "The decoder allocates its own hardware frames.\n");
++            return 0;
++        }
+         MP_VERBOSE(ctx, "Hardware decoding of this stream is unsupported?\n");
+         goto error;
+     }
