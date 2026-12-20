@@ -32,3 +32,26 @@ aynı şekilde değişir.
 - İlişkili değişiklikleri toplu gerçekleştir; her küçük değişiklik için derleme, test ve deploy yapma.
 - Hedefli doğrulama yap; gereksiz işlem tekrarlarından ve kaynak tüketiminden kaçın.
 - Geçici artefaktları asgari düzeyde üret, yalnız gerekli kanıtları sakla ve iş sonunda temizle.
+
+## Codex incelemesi
+
+"Codex ajanına review ver" denince oturum kullanıcının hâkim olacağı biçimde
+açılır; kullanıcı yalnız izlemez. Kullanıcı oturumu kendi terminalinde
+`codex resume <id>` ile açık tutar ve kapatmaz; turları ajan göndermeye devam
+eder.
+
+- Kullanıcının `codex` TUI'si yerel app-server daemon'unun istemcisidir;
+  oturumun tek yazarı daemon'dur. Ajan da aynı daemon'a istemci olarak bağlanır:
+  `codex exec --remote unix:// ...`. `unix://` daemon'un kontrol soketidir
+  (`~/.codex/app-server-control/app-server-control.sock`).
+- İlk tur: `codex exec --remote unix:// --json -o <rapor> - < <prompt>`. Kimlik
+  JSON çıktısındaki `thread_id`; kullanıcıyla paylaş, kullanıcı
+  `codex resume <id>` ile oturumu açar.
+- Sonraki turlar: `codex exec --remote unix:// --json -o <rapor> resume <UUID> - < <prompt>`.
+  Tur kullanıcının ekranında akar; kullanıcı durdurabilir ya da yön verebilir.
+- `--remote` ile kullanılmaz: `codex exec resume` (ikinci yazar açar; "thread
+  already has an active writer" hatası) ve `-s` gibi ajan ayarları
+  (reddedilir; sunucunun ayarı geçerlidir). Salt okunurluk prompt'ta açıkça
+  yazılır.
+- Prompt'lar ve raporlar repoya konmaz:
+  `/var/tmp/rk3588-mediabox/logs/reports/`. İnceleme yalnız KABUL ile kapanır.
