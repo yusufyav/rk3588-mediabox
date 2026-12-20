@@ -24,7 +24,8 @@ use crate::http::{block_on, redact, runtime};
 use crate::log;
 use crate::py;
 use crate::security::{
-    SourcePolicy, check_destination, local_grant, local_reach, open_local_file, validate_source_url,
+    SourcePolicy, check_destination, local_grant, local_reach, open_local_file,
+    validate_source_url_with,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
@@ -32,7 +33,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -85,11 +86,22 @@ impl Default for RelayTimings {
     }
 }
 
-pub type Resolve = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+/// Resolves `host`; the open's deadline, when there is one, and whether the
+/// caller still waits for the answer bound a resolver that would ask twice.
+pub type Resolve = Arc<
+    dyn Fn(&str, u16, Option<Instant>, &dyn Fn() -> bool) -> io::Result<Vec<SocketAddr>>
+        + Send
+        + Sync,
+>;
 
-/// `socket.getaddrinfo(host, port, type=SOCK_STREAM)`.
-pub fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    Ok((host, port).to_socket_addrs()?.collect())
+/// `getaddrinfo(host, port, SOCK_STREAM)` (`crate::dns`).
+pub fn system_resolve(
+    host: &str,
+    port: u16,
+    deadline: Option<Instant>,
+    still_wanted: &dyn Fn() -> bool,
+) -> io::Result<Vec<SocketAddr>> {
+    crate::dns::lookup_until(host, port, deadline, still_wanted)
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, MediaError> {
@@ -445,13 +457,15 @@ impl Relay {
     /// `timeout`, saying what each one did when none does. The addresses
     /// the host last resolved to are tried first; the name is resolved again
     /// only when none of them takes the connection. With `allowed_local`
-    /// false, an address the policy refuses is never connected to.
+    /// false, an address the policy refuses is never connected to. A
+    /// `deadline` bounds a second ask of the name.
     pub async fn connect(
         &self,
         host: &str,
         port: u16,
         timeout: Duration,
         allowed_local: bool,
+        deadline: Option<Instant>,
     ) -> io::Result<TcpStream> {
         let mut tried = Vec::new();
         if let Some(known) = self.resolved(host, port)
@@ -471,7 +485,9 @@ impl Relay {
             cancel.spawn(
                 std::thread::Builder::new().name("media-relay-dns".into()),
                 move || {
-                    let _ = sent.send(resolver(&name, port));
+                    // The open's budget drops the receiver when it is spent.
+                    let found = resolver(&name, port, deadline, &|| !sent.is_closed());
+                    let _ = sent.send(found);
                 },
             )?;
             let found = received
@@ -487,10 +503,14 @@ impl Relay {
                     found
                 }
                 Err(error) => {
-                    return Err(io::Error::other(format!(
-                        "{host} did not resolve in {:.1} s: {error}",
-                        began.elapsed().as_secs_f64()
-                    )));
+                    // The kind stays: a name with no address is not retried.
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{host} did not resolve in {:.1} s: {error}",
+                            began.elapsed().as_secs_f64()
+                        ),
+                    ));
                 }
             }
         };
@@ -514,12 +534,19 @@ impl Relay {
         timeout: Duration,
         allowed_local: bool,
     ) -> io::Result<TcpStream> {
-        block_on(self.connect(host, port, timeout, allowed_local))
+        block_on(self.connect(host, port, timeout, allowed_local, None))
     }
 
     /// Keep blocking libc/NSS validation outside the I/O future. The
     /// cancellation root tracks the resolver until it really returns.
-    async fn validate_hop(&self, root: &str, target: &str) -> Result<(), MediaError> {
+    /// The lookup it makes is bounded like the connection's: by the open's
+    /// `deadline` and by the open still waiting for it.
+    async fn validate_hop(
+        &self,
+        root: &str,
+        target: &str,
+        deadline: Instant,
+    ) -> Result<(), MediaError> {
         let policy = self.hop_policy(root, target);
         let target = target.to_string();
         let (sent, received) = tokio::sync::oneshot::channel();
@@ -527,7 +554,13 @@ impl Relay {
             .spawn(
                 std::thread::Builder::new().name("media-relay-validate".into()),
                 move || {
-                    let _ = sent.send(validate_source_url(&target, &policy).map(|_| ()));
+                    let wanted = || !sent.is_closed();
+                    let resolve = |host: &str| {
+                        crate::dns::lookup_until(host, 0, Some(deadline), &wanted)
+                            .map(|found| found.into_iter().map(|address| address.ip()).collect())
+                    };
+                    let checked = validate_source_url_with(&target, &policy, &resolve).map(|_| ());
+                    let _ = sent.send(checked);
                 },
             )
             .map_err(|_| MediaError::shutting_down())?;
@@ -542,11 +575,12 @@ impl Relay {
         url: &str,
         range_header: Option<&str>,
         open_timeout: Duration,
+        deadline: Instant,
     ) -> Result<Opened, Failure> {
         // A local origin is reached only by a chain that started there, on
         // the paths its grant covers: never from a public source.
         if url != root
-            && let Err(error) = self.validate_hop(root, url).await
+            && let Err(error) = self.validate_hop(root, url, deadline).await
         {
             log::warning(
                 LOGGER,
@@ -595,9 +629,21 @@ impl Relay {
                     port,
                     Duration::from_secs_f64(self.timings.connect_timeout),
                     allowed_local,
+                    Some(deadline),
                 )
                 .await
-                .map_err(|error| Failure::Transport(error.to_string()))?;
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        // The name has no address: asking again changes nothing.
+                        Failure::Refused(MediaError::new(
+                            "SOURCE_UNREACHABLE",
+                            format!("{host} has no address"),
+                            502,
+                        ))
+                    } else {
+                        Failure::Transport(error.to_string())
+                    }
+                })?;
             let _ = tcp.set_nodelay(true);
             let head = async {
                 let stream: Box<dyn Stream> = if tls {
@@ -718,7 +764,7 @@ impl Relay {
                         502,
                     )));
                 }
-                if let Err(error) = self.validate_hop(root, &next).await {
+                if let Err(error) = self.validate_hop(root, &next, deadline).await {
                     log::warning(
                         LOGGER,
                         &format!(
@@ -766,15 +812,36 @@ impl Relay {
         let cancel = Cancel::current();
         let range_shown = py::show(range_header);
         let began_open = Instant::now();
+        let budget = Duration::from_secs_f64(self.timings.open_budget.max(0.0));
+        let deadline = began_open + budget;
         let delays = self.timings.retry_delays.clone();
+        let unreachable = || {
+            MediaError::new(
+                "SOURCE_UNREACHABLE",
+                format!("{} is unreachable", redact(url)),
+                502,
+            )
+        };
         for attempt in 0..=delays.len() {
             let left = self.timings.open_budget - began_open.elapsed().as_secs_f64();
+            // The budget bounds the whole open, name lookup included: no try
+            // begins once it is spent, and the one under way ends with it.
+            if left <= 0.0 {
+                return Err(unreachable());
+            }
             let last =
                 attempt == delays.len() || left <= delays[attempt] + self.timings.connect_timeout;
             let began = Instant::now();
             let wait = Duration::from_secs_f64(self.timings.open_timeout.min(left.max(1.0)));
-            let attempted = block_on(cancel.race(self.try_once(root, url, range_header, wait)))
-                .ok_or_else(MediaError::shutting_down)?;
+            let bounded = async {
+                tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    self.try_once(root, url, range_header, wait, deadline),
+                )
+                .await
+                .unwrap_or_else(|_| Err(Failure::Transport("the open budget was spent".into())))
+            };
+            let attempted = block_on(cancel.race(bounded)).ok_or_else(MediaError::shutting_down)?;
             match attempted {
                 Ok(opened) => {
                     let took = began.elapsed().as_secs_f64();
@@ -822,16 +889,18 @@ impl Relay {
                             attempt + 1
                         ),
                     );
-                    if last {
-                        return Err(MediaError::new(
-                            "SOURCE_UNREACHABLE",
-                            format!("{} is unreachable", redact(url)),
-                            502,
-                        ));
+                    if last || began_open.elapsed().as_secs_f64() >= self.timings.open_budget {
+                        return Err(unreachable());
                     }
                 }
             }
-            cancel.sleep(Duration::from_secs_f64(delays[attempt].max(0.0)));
+            // A pause the budget cannot hold ends the open now rather than
+            // after it.
+            let pause = Duration::from_secs_f64(delays[attempt].max(0.0));
+            if Instant::now() + pause >= deadline {
+                return Err(unreachable());
+            }
+            cancel.sleep(pause);
             if cancel.stopped() {
                 return Err(MediaError::shutting_down());
             }

@@ -16,7 +16,7 @@ use crate::error::MediaError;
 use crate::py;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 /// Schemes a session may be created for.
@@ -280,17 +280,14 @@ fn is_metadata_service(address: &IpAddr, scoped: bool) -> bool {
 /// worker, a table in a test.
 pub type NameResolver<'r> = &'r dyn Fn(&str) -> io::Result<Vec<IpAddr>>;
 
-/// `getaddrinfo(host)`, the addresses only.
+/// `getaddrinfo(host)`, the addresses only (`crate::dns`).
 pub fn system_addresses(host: &str) -> io::Result<Vec<IpAddr>> {
-    Ok((host, 0u16)
-        .to_socket_addrs()?
-        .map(|address| address.ip())
-        .collect())
+    crate::dns::addresses(host)
 }
 
 /// The addresses a host names: itself when it is a literal, else what the
 /// resolver says. A name that does not resolve reaches nothing and is not a
-/// policy violation — whatever the resolver's error (`gaierror`, `EBUSY`) —
+/// policy violation — whatever the resolver's error (`crate::dns`) —
 /// so it yields no address rather than an error.
 fn addresses_for(host: &str, policy: &SourcePolicy, resolve: NameResolver) -> Vec<(IpAddr, bool)> {
     match parse_ip(host) {

@@ -1,0 +1,89 @@
+#!/bin/sh
+# Armbian's login banner asks a third party for the board's public address.
+#
+# /etc/update-motd.d/20-ip-info (armbian-bsp-cli) runs `curl
+# https://ipv4.whatismyip.akamai.com/` and its ipv6 twin at every SSH login,
+# through pam_motd, each with a 2 s timeout. An appliance does not report its
+# public address to anyone because someone logged in, and every login waited
+# on it. Armbian's own switch turns that one section off: MOTD_DISABLE in
+# /etc/default/armbian-motd lists the sections not shown, by the name after
+# the number (20-ip-info reads it and exits for "ip-info"). The rest of the
+# banner is unchanged.
+#
+# The file is read as text, never sourced. It is changed only when its one
+# assignment has a form this understands -- "a b" or 'a b' with no expansion
+# or escape in it, or a bare a, a trailing comment allowed -- or when the name
+# appears nowhere in it; the values already there and the comment are kept
+# (blanks around them aside). A `#` counts as a comment only after a blank,
+# as in the shell: `"clear"#note` is one word and is left alone. Several assignments, `export MOTD_DISABLE=...`, or any other
+# line naming it are reported and the file is left as it is. A symbolic link
+# is followed, the mode and owner kept. A board without Armbian's banner is
+# left alone, and running it again changes nothing.
+set -eu
+conf="${1:-/etc/default/armbian-motd}"
+leave() { echo "left alone: $*"; exit 0; }
+
+[ -e "$conf" ] || { echo "no Armbian banner"; exit 0; }
+target="$conf"
+if [ -L "$conf" ]; then
+  target="$(readlink -f "$conf")"
+  [ -f "$target" ] || leave "$conf links to no file"
+fi
+pattern='^[[:space:]]*MOTD_DISABLE='
+count="$(grep -c "$pattern" "$target" || true)"
+# Every line that names it outside a comment must be one of those counted.
+named="$(grep -v '^[[:space:]]*#' "$target" | grep -c 'MOTD_DISABLE' || true)"
+[ "$named" = "$count" ] ||
+  leave "MOTD_DISABLE is set in a way this does not read (export, a test, ...)"
+case "$count" in
+  0) value="" comment="" ;;
+  1)
+    line="$(grep "$pattern" "$target")"
+    rest="${line#*MOTD_DISABLE=}"
+    case "$rest" in
+      \"*)
+        value="$(printf '%s\n' "$rest" | sed -n 's/^"\([^"]*\)"\([[:space:]]\{1,\}#.*\)\{0,1\}[[:space:]]*$/\1/p')"
+        comment="$(printf '%s\n' "$rest" | sed -n 's/^"[^"]*"\([[:space:]]\{1,\}#.*\)\{0,1\}[[:space:]]*$/\1/p')"
+        printf '%s\n' "$rest" | grep -q '^"[^"$`\\]*"\([[:space:]]\{1,\}#.*\)\{0,1\}[[:space:]]*$' ||
+          leave "an assignment this does not understand: $line"
+        ;;
+      \'*)
+        printf '%s\n' "$rest" | grep -q "^'[^'\"\$\`\\\\]*'\([[:space:]]\{1,\}#.*\)\{0,1\}[[:space:]]*\$" ||
+          leave "an assignment this does not understand: $line"
+        value="$(printf '%s\n' "$rest" | sed -n "s/^'\([^']*\)'.*/\1/p")"
+        comment="$(printf '%s\n' "$rest" | sed -n "s/^'[^']*'\(.*\)\$/\1/p" | sed 's/[[:space:]]*$//')"
+        ;;
+      *)
+        printf '%s\n' "$rest" | grep -q '^[A-Za-z0-9_.-]*\([[:space:]]\{1,\}#.*\)\{0,1\}[[:space:]]*$' ||
+          leave "an assignment this does not understand: $line"
+        value="$(printf '%s\n' "$rest" | sed -n 's/^\([A-Za-z0-9_.-]*\).*/\1/p')"
+        comment="$(printf '%s\n' "$rest" | sed -n 's/^[A-Za-z0-9_.-]*\(.*\)$/\1/p' | sed 's/[[:space:]]*$//')"
+        ;;
+    esac
+    ;;
+  *) leave "$count MOTD_DISABLE assignments in $target" ;;
+esac
+case " $value " in
+  *" ip-info "*) echo "ip-info already off"; exit 0 ;;
+esac
+new="$(printf '%s ip-info' "$value" | sed 's/^ *//')"
+assignment="MOTD_DISABLE=\"$new\"$comment"
+
+tmp="$(mktemp "$(dirname "$target")/.armbian-motd.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+cp -p "$target" "$tmp"
+if [ "$count" = 1 ]; then
+  # Through the environment: awk -v would read escapes in the comment.
+  MEDIABOX_LINE="$assignment" awk '/^[[:space:]]*MOTD_DISABLE=/ { print ENVIRON["MEDIABOX_LINE"]; next } { print }' "$target" >"$tmp"
+else
+  {
+    cat "$target"
+    # A file that does not end in a newline would join the assignment to its
+    # last line.
+    [ -z "$(tail -c 1 "$target")" ] || echo
+    printf '%s\n' "$assignment"
+  } >"$tmp"
+fi
+mv "$tmp" "$target"
+trap - EXIT
+echo "MOTD_DISABLE: \"$value\" -> \"$new\""

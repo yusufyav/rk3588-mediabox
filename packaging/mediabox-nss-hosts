@@ -1,0 +1,97 @@
+#!/bin/sh
+# Keep /etc/nsswitch.conf's `hosts:` line to modules this system has.
+#
+# The Armbian image ships `hosts: files mymachines dns myhostname`, and
+# neither libnss_mymachines nor libnss_myhostname is installed (Debian's
+# default line is `files dns`). glibc does not skip a module it cannot load:
+# when no module before it answered, getaddrinfo returns EAI_SYSTEM with errno
+# EBUSY for it (glibc nss/getaddrinfo.c, "a missing service function in the
+# DSO (so it should not be listed in /etc/nsswitch.conf)... return EBUSY").
+# Every name `dns` could not answer -- one that does not exist, or one whose
+# answer was lost -- was then reported as "Device or resource busy (os error
+# 16)", and a temporary failure could not be told from a broken system.
+#
+# A module stays when it is built into glibc (`files`, `dns`) or ldconfig's
+# cache lists libnss_<name>.so.2; being listed is what glibc's dlopen looks
+# up, not proof the library loads. An action group such as
+# `[NOTFOUND=return UNAVAIL=continue]` stays with the module before it.
+#
+# The file is changed only when the change is certain: one `hosts:` line, no
+# comment on it, every action group closed, an ldconfig inventory that was
+# read, and at least one module left. Anything else is reported and the file
+# is left as it is. A symbolic link is followed and the file it names is
+# rewritten in place of the link, its mode and owner kept. Running it again
+# changes nothing.
+set -eu
+conf="${1:-/etc/nsswitch.conf}"
+leave() { echo "left alone: $*"; exit 0; }
+
+[ -e "$conf" ] || leave "no $conf"
+target="$conf"
+if [ -L "$conf" ]; then
+  target="$(readlink -f "$conf")"
+  [ -f "$target" ] || leave "$conf links to no file"
+fi
+lines="$(grep -c '^[[:space:]]*hosts[[:space:]]*:' "$target" || true)"
+[ "$lines" = 1 ] || leave "$lines hosts lines in $target"
+value="$(sed -n 's/^[[:space:]]*hosts[[:space:]]*:[[:space:]]*//p' "$target")"
+case "$value" in
+  *'#'*) leave "a comment on the hosts line" ;;
+esac
+
+if ! inventory="$(ldconfig -p 2>/dev/null)"; then
+  leave "ldconfig -p failed"
+fi
+known="$(printf '%s\n' "$inventory" | awk '{print $1}' |
+  sed -n 's/^libnss_\(.*\)\.so\.2$/\1/p' | tr '\n' ' ')"
+[ -n "$known" ] || leave "ldconfig lists no NSS module"
+
+# One pass over the services: a module, then the action groups that follow it.
+# Prints the kept line, or "!" and the reason.
+new="$(printf '%s\n' "$value" | awk -v known=" files dns $known " '
+  {
+    out = ""; old = ""; keep = 0; group = ""
+    for (i = 1; i <= NF; i++) {
+      t = $i
+      if (group != "" || t ~ /^\[/) {
+        # A group follows a module, opens once and closes once.
+        if (group == "" && old == "") { print "! an action group before any module"; exit }
+        if ((group == "" && substr(t, 2) ~ /\[/) || (group != "" && t ~ /\[/)) {
+          print "! an action group that opens twice"; exit
+        }
+        if (substr(t, 1, length(t) - 1) ~ /\]/) { print "! an action group that closes twice"; exit }
+        group = (group == "") ? t : group " " t
+        if (t !~ /\]$/) continue
+        old = old " " group
+        if (keep) out = out " " group
+        group = ""
+        continue
+      }
+      if (t ~ /[][]/) { print "! an unexpected bracket in " t; exit }
+      old = old " " t
+      keep = index(known, " " t " ") > 0
+      if (keep) out = out " " t
+    }
+    if (group != "") { print "! an action group that does not close"; exit }
+    sub(/^ /, "", out); sub(/^ /, "", old)
+    if (out == "") { print "! no module of " old " is present"; exit }
+    print out
+  }')"
+case "$new" in
+  '!'*) leave "${new#! }" ;;
+esac
+old="$(printf '%s\n' "$value" | tr -s ' \t' '  ' | sed 's/^ //; s/ $//')"
+if [ "$old" = "$new" ]; then
+  echo "hosts: $old (unchanged)"
+  exit 0
+fi
+
+tmp="$(mktemp "$(dirname "$target")/.nsswitch.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+cp -p "$target" "$tmp"
+# Through the environment: awk -v would read escapes in the line.
+MEDIABOX_LINE="hosts:          $new" awk '
+  /^[[:space:]]*hosts[[:space:]]*:/ { print ENVIRON["MEDIABOX_LINE"]; next } { print }' "$target" >"$tmp"
+mv "$tmp" "$target"
+trap - EXIT
+echo "hosts: $old -> $new"

@@ -348,7 +348,7 @@ fn a_name_that_resolves_inside_at_connect_time_is_never_connected_to() {
         resolve_names: false,
         ..SourcePolicy::default()
     });
-    relay.resolve = Arc::new(move |_, _| {
+    relay.resolve = Arc::new(move |_, _, _, _: &dyn Fn() -> bool| {
         count.fetch_add(1, Ordering::SeqCst);
         Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
     });

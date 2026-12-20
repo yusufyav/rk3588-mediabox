@@ -307,7 +307,8 @@ fn bare_relay(
     resolve: impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
 ) -> Relay {
     let mut relay = Relay::new(SourcePolicy::default());
-    relay.resolve = Arc::new(resolve);
+    relay.resolve =
+        Arc::new(move |host: &str, port: u16, _, _: &dyn Fn() -> bool| resolve(host, port));
     relay
 }
 

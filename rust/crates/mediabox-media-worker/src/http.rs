@@ -296,11 +296,12 @@ impl reqwest::dns::Resolve for CheckedResolver {
             cancel.spawn(
                 std::thread::Builder::new().name("media-dns".into()),
                 move || {
-                    use std::net::ToSocketAddrs;
-                    let result = (name.as_str(), 0)
-                        .to_socket_addrs()
-                        .map(|addresses| addresses.collect::<Vec<_>>());
-                    let _ = sent.send(result);
+                    // reqwest's resolver is handed no deadline: what bounds a
+                    // second ask here is the request itself — a dropped one
+                    // (timeout, another address won) closes `sent`, and the
+                    // lookup does not ask again for it.
+                    let found = crate::dns::lookup_until(&name, 0, None, &|| !sent.is_closed());
+                    let _ = sent.send(found);
                 },
             )?;
             let found = received.await??;

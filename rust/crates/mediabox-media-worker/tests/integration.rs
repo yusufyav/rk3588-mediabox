@@ -536,7 +536,7 @@ fn a_name_that_rebinds_to_loopback_is_refused_at_connect() {
         resolve_names: false,
         ..SourcePolicy::default()
     });
-    relay.resolve = Arc::new(move |_, _| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+    relay.resolve = Arc::new(move |_, _, _, _: &dyn Fn() -> bool| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
     relay.timings = RelayTimings {
         retry_delays: vec![0.0, 0.0],
         ..RelayTimings::default()

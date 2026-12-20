@@ -392,6 +392,16 @@ ok "player launcher"
 install -m 0755 "$here/packaging/mediabox-hdmi-prepare" "$prefix/bin/mediabox-hdmi-prepare"
 ok "display and audio preparation"
 
+# Name lookup: the image's nsswitch.conf lists hosts modules it does not
+# install, and glibc reports every failed lookup through them as EBUSY
+# (packaging/mediabox-nss-hosts says why). The line keeps what is present.
+said="$(sh "$here/packaging/mediabox-nss-hosts")" || die "name lookup: nsswitch.conf was not rewritten"
+ok "name lookup: $said"
+# Armbian's login banner asks a third party for the public address at every
+# SSH login (packaging/mediabox-motd-no-wan); that section is turned off.
+said="$(sh "$here/packaging/mediabox-motd-no-wan")" || die "login banner: armbian-motd was not rewritten"
+ok "login banner: $said"
+
 # ------------------------------------------- 11b. the video port crossbar
 #
 # Which HDMI socket a television is plugged into decides what it gets, and it

@@ -13,6 +13,7 @@ pub mod body;
 mod cancel;
 pub mod config;
 pub mod digest;
+pub mod dns;
 pub mod error;
 pub mod http;
 pub mod inspector;

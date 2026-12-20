@@ -315,6 +315,17 @@ sh_ "rm -f $prefix/bin/mediabox-tv-native $prefix/bin/mediabox-kiosk-browser \
 # logind ignore those keys anyway, and ctrl-alt-del.target — which is an alias
 # of reboot.target, reached by a SIGINT to PID 1 from the console keyboard — is
 # masked. Restarting is a request to mediaboxd-rs now, confirmed twice.
+# The image's hosts line names NSS modules it does not have; glibc reports a
+# failed lookup through them as EBUSY (packaging/mediabox-nss-hosts).
+say "name lookup -> only the NSS modules this board has"
+# Run from the connection's input: no file of it waits in a shared directory.
+sh_ "sh -s" <"$here/packaging/mediabox-nss-hosts"
+
+# Armbian's login banner asks a third party for the public address at every
+# SSH login (packaging/mediabox-motd-no-wan).
+say "login banner -> no public-address lookup"
+sh_ "sh -s" <"$here/packaging/mediabox-motd-no-wan"
+
 say "power keys -> the appliance, not systemd-logind"
 cp_ "$here/packaging/udev/80-mediabox-no-power-switch.rules" \
     "$here/packaging/udev/81-mediabox-display-hotplug.rules" \

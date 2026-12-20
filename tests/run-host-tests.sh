@@ -388,7 +388,8 @@ contains "the docs mark it obsolete" \
 contains "the deploy installs the recovery helper" \
   "$(cat "$here/scripts/deploy-mediabox-v3.sh")" 'bin/mediabox-display-recover'
 
-for f in packaging/mediabox-display-guard packaging/mediabox-display-recover; do
+for f in packaging/mediabox-display-guard packaging/mediabox-display-recover \
+         packaging/mediabox-nss-hosts packaging/mediabox-motd-no-wan; do
   if sh -n "$here/$f" 2>/dev/null; then
     printf 'ok   %s parses\n' "$f"
   else

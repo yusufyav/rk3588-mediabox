@@ -22,6 +22,8 @@ targets=(
   scripts/install/bootstrap.sh
   packaging/mediabox-product-verify
   packaging/mediabox-playback-smoke
+  packaging/mediabox-nss-hosts
+  packaging/mediabox-motd-no-wan
   releases/current.env
 )
 
