@@ -1083,29 +1083,35 @@ impl Subtitles {
 
     /// Every automatic candidate was tried and none was accepted. A subtitle
     /// shown not to fit is never what is left on: the film's own text track
-    /// in the language, else -- with "Otomatik eşitleme" on -- one the engine
-    /// could put at an estimate enough of its windows agree on, timed at it,
-    /// else -- only with "AutoSync uyumsuz altyazıları göster" on -- one
-    /// whose fit could not be told (untimed, as it came), else nothing.
+    /// in the language, else -- only with "AutoSync uyumsuz altyazıları
+    /// göster" on -- one whose fit could not be told (untimed, as it came)
+    /// and that the engine did not place on another rate, else nothing.
+    ///
+    /// No timing the engine did not accept is put on. An estimate of one it
+    /// refused was once (Carmen, 2026-10-18: -18.12 s from 3 of 31 windows);
+    /// Mary and Max (2026-12-21) had one put on at -0.25 s whose windows
+    /// followed 24 against 23.976, and the lines ran 2.7 s ahead at the
+    /// middle and 5.4 s at the end. What is timed is what AutoSync accepted.
     async fn fall_back(self: &Arc<Self>, number: u64, turn: u64) {
         // The automatic choice is over: the rest of the language is checked.
         spawn_survey(Arc::clone(self), number);
         let show = self.preferences().show_incompatible();
-        let Some((manual, estimated, undecided)) = self.with_film(number, |film| {
+        let Some((manual, undecided)) = self.with_film(number, |film| {
             let open: Vec<&String> = film
                 .tried
                 .iter()
                 .filter(|tried| film.loaded.contains_key(tried.as_str()) && !known_bad(film.timing.get(tried.as_str())))
                 .collect();
             let last = |id: &String| film.loaded.get(id.as_str()).and_then(|loaded| loaded.last);
-            let estimated: Vec<(String, Option<f64>)> = open
+            // One the engine placed on another rate runs away from the
+            // speech however it is shown: it is not left on untimed either.
+            let undecided: Vec<(String, Option<f64>)> = open
                 .iter()
-                .filter(|id| film.timing.get(id.as_str()).is_some_and(estimate_holds))
+                .filter(|_| show)
+                .filter(|id| !on_another_rate(film.timing.get(id.as_str())))
                 .map(|id| ((*id).clone(), last(id)))
                 .collect();
-            let undecided: Vec<(String, Option<f64>)> =
-                open.iter().filter(|_| show).map(|id| ((*id).clone(), last(id))).collect();
-            (film.manual || film.turn != turn, estimated, undecided)
+            (film.manual || film.turn != turn, undecided)
         }) else {
             return;
         };
@@ -1114,7 +1120,7 @@ impl Subtitles {
         }
         // Which of them, when there is a choice: the film's length is asked
         // for only then.
-        let duration = if estimated.len() > 1 || undecided.len() > 1 {
+        let duration = if undecided.len() > 1 {
             self.player
                 .property("duration")
                 .await
@@ -1129,13 +1135,6 @@ impl Subtitles {
         }
         let preferences = self.preferences();
         let own = fallback_choice(&preferences, &tracks);
-        if !matches!(own, Choice::Embedded(_))
-            && preferences.auto_sync()
-            && let Some(id) = undecided_to_show(&estimated, duration)
-        {
-            self.time_at_estimate(number, &id, turn).await;
-            return;
-        }
         let choice = match (own, undecided_to_show(&undecided, duration)) {
             (Choice::Embedded(track), _) => Choice::Embedded(track),
             (_, Some(undecided)) => {
@@ -1156,54 +1155,6 @@ impl Subtitles {
         eprintln!("mediaboxd-rs: film {number}: no fetched subtitle fits; {choice:?}");
         if !self.with_film(number, |film| film.manual).unwrap_or(true) {
             self.apply_own(number, choice, turn).await;
-        }
-    }
-
-    /// AutoSync's answer when nothing could be timed with confidence: the
-    /// subtitle at the engine's own estimate, put on and said as any timing
-    /// AutoSync puts on is -- in the menu, and once on the screen.
-    ///
-    /// Carmen, 2026-10-18 (no subtitle of its own, mostly music): the engine
-    /// put the 23.976 timing at -18.12 s from 3 of 31 windows and refused
-    /// it; untimed it ran behind the speech, at -18.12 s it was with it. The
-    /// engine's verdict is not changed: this is the control plane's use of
-    /// the estimate it gave, after everything it could confirm was tried.
-    async fn time_at_estimate(&self, number: u64, id: &str, turn: u64) {
-        let Some(Some((offset, inliers, on))) = self.with_film(number, |film| {
-            if film.turn != turn {
-                return None;
-            }
-            let on = film.selected.as_deref() == Some(id);
-            let timing = film.timing.get_mut(id)?;
-            // Put on below; "applied" once mpv has the delay (`put_on` puts
-            // a ready one on with it). Until then, or if it does not, ready.
-            timing.state = "ready".into();
-            Some((timing.offset, timing.inliers, on))
-        }) else {
-            return;
-        };
-        eprintln!(
-            "mediaboxd-rs: film {number}: nothing could be timed with confidence; subtitle {id} at the engine's estimate, {offset:+.2} s ({inliers} windows agree)"
-        );
-        if on {
-            // Still this one, still this decision, with the subtitle's
-            // changes held.
-            let _selecting = self.selecting.lock().await;
-            if self
-                .with_film(number, |film| film.turn == turn && film.selected.as_deref() == Some(id))
-                .unwrap_or(false)
-            {
-                if self.player.subtitle_timing(offset, 1.0).await {
-                    self.with_film(number, |film| {
-                        film.manual_delay = false;
-                        if let Some(timing) = film.timing.get_mut(id) {
-                            timing.state = "applied".into();
-                        }
-                    });
-                }
-            }
-        } else {
-            self.put_on(number, id, false, turn).await;
         }
     }
 
@@ -2063,14 +2014,23 @@ fn undecided_to_show(undecided: &[(String, Option<f64>)], duration: Option<f64>)
         .or(first)
 }
 
-/// How many of the engine's windows must agree before its estimate for a
-/// subtitle it could not confirm is used. One window is chance.
-const ESTIMATE_MIN_INLIERS: u64 = 3;
+/// How many of the engine's windows must agree on a rate before it counts
+/// as the subtitle's. One window is chance.
+const RATE_MIN_INLIERS: u64 = 3;
 
-/// Whether the engine's estimate for a subtitle it did not accept is worth
-/// timing it at: an offset at all, that enough windows agree on.
-fn estimate_holds(timing: &Timing) -> bool {
-    timing.state == "rejected" && timing.inliers >= ESTIMATE_MIN_INLIERS && timing.offset != 0.0
+/// How far from 1 the engine's rate for a subtitle may be and still be the
+/// video's: the window offsets' noise, not a timebase.
+const RATE_TOLERANCE: f64 = 1e-4;
+
+/// Whether the engine placed this subtitle, on enough of its windows, on a
+/// rate other than the video's. Shown untimed it drifts from the speech:
+/// Mary and Max (2026-12-21), the 24 fps subtitle was the one left on.
+fn on_another_rate(timing: Option<&Timing>) -> bool {
+    timing.is_some_and(|timing| {
+        timing.state == "rejected"
+            && timing.inliers >= RATE_MIN_INLIERS
+            && (timing.scale - 1.0).abs() > RATE_TOLERANCE
+    })
 }
 
 /// How far past the film's end a subtitle's last line may run and still be
@@ -3160,10 +3120,10 @@ mod flows {
     }
 
     #[tokio::test]
-    async fn when_nothing_could_be_confirmed_autosync_times_one_at_an_estimate_enough_windows_agree_on() {
-        // Whether incompatible ones are shown or not: this is AutoSync's own
-        // answer, applied and said as one.
-        for preferences in [turkish(), shown()] {
+    async fn when_nothing_could_be_confirmed_no_estimate_is_put_on_however_many_windows_agree() {
+        // The user's rule (2026-12-22): only what AutoSync accepted is timed.
+        // Shown or not, a refused one is never put at the engine's estimate.
+        for (preferences, shown_untimed) in [(turkish(), false), (shown(), true)] {
             let worker = Worker {
                 apply: Value::Null,
                 refusal: Some("INCONCLUSIVE"),
@@ -3171,17 +3131,14 @@ mod flows {
                 last_cues: &[("tr1", 5175.0), ("tr2", 5380.0)],
                 ..Worker::default()
             };
-            let rig = rig(worker, preferences.clone()).await;
+            let rig = rig(worker, preferences).await;
             rig.subtitles.begin(0, "s".repeat(32), watch(), Some(5400));
-            let subtitles = Arc::clone(&rig.subtitles);
-            let list = settled(&subtitles, |list| {
-                entry(list, "ext:tr2").is_some_and(|e| e["sync"]["state"] == "applied" && e["selected"] == true)
-            })
-            .await;
-            assert_eq!(entry(&list, "ext:tr2").unwrap()["sync"]["offset"], 1.82);
-            let mpv = Arc::clone(&rig.mpv);
-            until("the estimate is on", || mpv.lock().unwrap().delay == 1.82).await;
-            assert!(mpv.lock().unwrap().sid.is_some());
+            let seen = Arc::clone(&rig.seen);
+            until("both were answered", || syncs(&seen) >= 2).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mpv = rig.mpv.lock().unwrap();
+            assert_eq!(mpv.delay, 0.0);
+            assert_eq!(mpv.sid.is_some(), shown_untimed);
         }
     }
 

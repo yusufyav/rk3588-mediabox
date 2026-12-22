@@ -14,7 +14,8 @@
 //! script is run.
 
 use super::models::{
-    Addon, AddonCatalog, Meta, MetaPreview, Stream, StreamKind, Subtitle, SubtitleSource, Video,
+    Addon, AddonCatalog, Meta, MetaPreview, ProviderDetails, Stream, StreamKind, Subtitle,
+    SubtitleSource, Video,
 };
 use crate::error::MediaError;
 use crate::http;
@@ -378,6 +379,21 @@ pub fn parse_subtitle(
     let matched = entry.get("hashMatch") == Some(&Value::Bool(true))
         || entry.get("m").and_then(Value::as_str) == Some("h");
     let from_addon = source == SubtitleSource::Addon;
+    // What an addon says of the release the subtitle was timed to: the frame
+    // rate in thousandths (`fpsMilli`, 0 when the uploader gave none) and the
+    // release's name. The same fields as a provider's search, ranked and
+    // pre-filtered the same way; without them, nothing is known.
+    let fps = entry
+        .get("fpsMilli")
+        .and_then(Value::as_f64)
+        .filter(|milli| *milli > 0.0)
+        .map(|milli| milli / 1000.0);
+    let release = text(entry.get("movieReleaseName"));
+    let details = (fps.is_some() || release.is_some()).then(|| ProviderDetails {
+        release,
+        fps,
+        ..ProviderDetails::default()
+    });
     Some(Subtitle {
         id: text(entry.get("id")).unwrap_or_else(|| url.clone()),
         url,
@@ -396,7 +412,7 @@ pub fn parse_subtitle(
         } else {
             None
         },
-        details: None,
+        details,
     })
 }
 

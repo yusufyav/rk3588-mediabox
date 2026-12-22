@@ -85,7 +85,8 @@ providers' metadata already rules out last; then the free ones before
 OpenSubtitles.com's, whose every download counts against a daily quota, and
 among those its recommended one first (below); a hash match (the addon's `m: "h"`, or
 OpenSubtitles.com's own `moviehash_match`); metadata that fits the video
-(OpenSubtitles.com's `fps` equal to the video's, one file); a release name
+(OpenSubtitles.com's `fps`, or an addon's `fpsMilli`, equal to the video's,
+one file); a release name
 sharing words with the file name; a trusted uploader and a human translation;
 then each provider's own order, the providers taking turns. The free
 providers' are offered every one: a subtitle left off the list is one never
@@ -262,6 +263,9 @@ zeros, as the API asks. Redirects are followed only within
 
 **Metadata, before anything is downloaded** (`eligibility.from_metadata`):
 cheap evidence, never the final word. It only refuses, and only when plain:
+an addon's subtitle carries the same metadata when it says it (`fpsMilli`,
+the rate in thousandths, 0 for none; `movieReleaseName`), read as
+OpenSubtitles.com's `fps` and `release`.
 
 * `nb_cd > 1` or several `files[]` → `REJECT_PARTIAL` (`metadata-multi-part`);
 * `foreign_parts_only` → `REJECT_PARTIAL` (`metadata-foreign-parts-only`);
@@ -607,6 +611,14 @@ constants; a wider sample should set them.
   film's own track in the language; else -- only with "AutoSync
   uyumsuz altyazıları göster" on -- the best-ranked candidate whose fit could
   not be told (`INCONCLUSIVE`), as it came and untimed; else subtitles off.
+  A candidate the engine placed on another rate (three windows or more,
+  scale off 1 by more than 1e-4) is not the one shown untimed: it drifts
+  from the speech.
+  No timing AutoSync did not accept is put on -- not at the engine's
+  estimate either (the user's rule, 2026-12-22). Mary and Max (2026-12-21,
+  23.976): an estimate of -0.25 s whose windows followed 24 against 23.976
+  was put on, and the lines came 2.7 s early at the film's middle and 5.4 s
+  at its end.
 * **With "Otomatik eşitleme" on, every fetched subtitle in the preferred
   language is checked**, not only the first that fits: once the automatic
   choice has settled (or the film's own track was put on), the rest of the
@@ -652,7 +664,8 @@ external subtitles a film had and when an automatic choice moves on.
 * Energy VAD: a film scored wall to wall with music gives little evidence and
   is left untimed rather than guessed.
 * A subtitle for another cut or another timebase is not corrected at all: it
-  is refused and left as it came. The engine can still model both (see
+  is refused and left as it came, and is not the one AutoSync falls back
+  to untimed. The engine can still model both (see
   Calibration); nothing it finds other than one offset is applied.
 * The embedded reference is read from Matroska indexes only; an MP4's
   sample tables are not read, and such a film is decided by the sound.
