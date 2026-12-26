@@ -557,6 +557,13 @@ struct State {
     content: Option<ContentState>,
 }
 
+impl State {
+    /// How many addons the account has, once its list has been read.
+    fn addons_held(&self) -> Option<usize> {
+        self.addons_fetched_at.map(|_| self.addons.len())
+    }
+}
+
 /// The account's content settings and stream presets (stremio-core's
 /// `Ctx::content_settings` and `Ctx::stream_presets`), built for one account
 /// and one addon collection.
@@ -746,7 +753,66 @@ struct Shared {
     state: Mutex<State>,
     /// Told whenever one addon's stream request finishes.
     stream_answered: Condvar,
+    status: Mutex<StatusRead>,
+    /// Told whenever a read of the account's status finishes.
+    status_read: Condvar,
 }
+
+/// An account as `account_mark` names it.
+type Mark = (u64, Option<String>);
+
+/// The account's status as last read, and the reads: numbered as they begin,
+/// one at a time.
+#[derive(Default)]
+struct StatusRead {
+    begun: u64,
+    finished: u64,
+    /// What the last read that succeeded found, for which account, and which
+    /// read it was.
+    known: Option<(Mark, u64, SessionStatus)>,
+    /// What the last read was refused with, likewise.
+    failed: Option<(Mark, u64, MediaError)>,
+    /// The local streaming server's version as last read: no account's.
+    server_version: Option<String>,
+}
+
+/// One read of the status under way. Finished when dropped, however the read
+/// ends, so that no one waits for a read that is gone.
+struct StatusTurn<'a> {
+    shared: &'a Shared,
+    turn: u64,
+    found: Option<(Mark, Result<SessionStatus, MediaError>)>,
+}
+
+impl Drop for StatusTurn<'_> {
+    fn drop(&mut self) {
+        let mut read = self
+            .shared
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        read.finished = self.turn;
+        match self.found.take() {
+            Some((mark, Ok(status))) => {
+                read.server_version = status.streaming_server_version.clone();
+                read.known = Some((mark, self.turn, status));
+            }
+            Some((mark, Err(error))) => read.failed = Some((mark, self.turn, error)),
+            None => {}
+        }
+        drop(read);
+        self.shared.status_read.notify_all();
+    }
+}
+
+/// How long a caller waits for a read of the status before it is told what is
+/// known: online the read takes 3 to 325 ms (measured on the Plus). Longer
+/// while nothing is known of the account yet.
+const STATUS_WAIT: Duration = Duration::from_millis(500);
+const FIRST_STATUS_WAIT: Duration = Duration::from_secs(3);
+/// How long one read may take in all: Stremio is asked twice and the local
+/// server once, fifteen seconds each.
+const STATUS_READ_SECONDS: f64 = 60.0;
 
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -978,6 +1044,8 @@ impl HeadlessStremio {
             shared: Arc::new(Shared {
                 state: Mutex::default(),
                 stream_answered: Condvar::new(),
+                status: Mutex::default(),
+                status_read: Condvar::new(),
             }),
         }
     }
@@ -1016,16 +1084,136 @@ impl HeadlessStremio {
         Err(account_changed())
     }
 
+    /// The account's status without waiting for the internet: read afresh
+    /// behind the caller, who takes it if it comes within `STATUS_WAIT` and
+    /// what is known otherwise, marked `pending`. While a read is already
+    /// under way what is known is answered at once. `session_status` asks
+    /// Stremio and waits; asked every few seconds by the television, it held
+    /// the machine's own readings for as long as the internet was away.
+    pub fn session_status_now(self: &Arc<Self>) -> Result<SessionStatus, MediaError> {
+        let asked = std::time::Instant::now();
+        let mut awaited = None;
+        for _ in 0..3 {
+            let mark = self.account_mark();
+            let mut read = self.status_lock();
+            let joined = awaited.is_none() && read.begun != read.finished;
+            let turn = *awaited.get_or_insert_with(|| {
+                if !joined {
+                    self.begin_status_read(&mut read);
+                }
+                read.begun
+            });
+            let known = read.known.as_ref().is_some_and(|(of, ..)| *of == mark);
+            if !(joined && known) {
+                let wait = if known { STATUS_WAIT } else { FIRST_STATUS_WAIT };
+                read = self
+                    .shared
+                    .status_read
+                    .wait_timeout_while(read, wait.saturating_sub(asked.elapsed()), |read| {
+                        read.finished < turn
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            let answer = match (&read.known, &read.failed) {
+                (Some((of, found, status)), _) if *of == mark => Ok(SessionStatus {
+                    pending: *found < turn,
+                    ..status.clone()
+                }),
+                (_, Some((of, found, error))) if *of == mark && *found == turn => {
+                    Err(error.clone())
+                }
+                _ => Ok(self.session_status_held(read.server_version.clone())),
+            };
+            drop(read);
+            // The account may have changed while this waited: what was found
+            // for the one before is not answered.
+            if self.same_account_mark(&mark).is_ok() {
+                return answer;
+            }
+        }
+        Err(account_changed())
+    }
+
+    fn status_lock(&self) -> MutexGuard<'_, StatusRead> {
+        self.shared
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The turn is the read's whether or not a thread could be had for it: one
+    /// that could not is finished at once, having found nothing.
+    fn begin_status_read(self: &Arc<Self>, read: &mut StatusRead) {
+        let turn = read.begun + 1;
+        let worker = Arc::clone(self);
+        // Not the caller's to cancel: the worker's shutdown ends it, and its
+        // own limit.
+        let spawned = crate::cancel::Cancel::current()
+            .root()
+            .until(crate::body::wall() + STATUS_READ_SECONDS)
+            .spawn(
+                std::thread::Builder::new().name("account-status".into()),
+                move || worker.read_status(turn),
+            );
+        read.begun = turn;
+        if spawned.is_err() {
+            read.finished = turn;
+        }
+    }
+
+    fn read_status(&self, turn: u64) {
+        let mut reading = StatusTurn {
+            shared: &self.shared,
+            turn,
+            found: None,
+        };
+        for _ in 0..3 {
+            let mark = self.account_mark();
+            let answer = self.session_status_for(mark.0);
+            if self.same_account_mark(&mark).is_ok() {
+                reading.found = Some((mark, answer));
+                return;
+            }
+        }
+    }
+
+    /// What is held in memory of the account, before Stremio has answered for
+    /// it. Asks no one.
+    fn session_status_held(&self, server_version: Option<String>) -> SessionStatus {
+        let stored = self.api.session();
+        let saved = self.api.session_saved();
+        let state = self.lock();
+        SessionStatus {
+            authenticated: stored.auth_key.as_deref().is_some_and(|key| !key.is_empty()),
+            avatar: state
+                .avatar
+                .as_ref()
+                .filter(|(_, _, key)| Some(key) == stored.auth_key.as_ref())
+                .and_then(|(avatar, _, _)| avatar.clone()),
+            user_id: stored.user_id,
+            email: stored.email,
+            addon_count: state.addons_held(),
+            streaming_server_reachable: server_version.is_some(),
+            streaming_server_version: server_version,
+            api_reachable: false,
+            notes: vec!["neither Stremio nor the local streaming server has answered yet".into()],
+            saved,
+            pending: true,
+        }
+    }
+
     fn session_status_for(&self, generation: u64) -> Result<SessionStatus, MediaError> {
         let stored = self.api.session();
         let mut notes = Vec::new();
         let mut api_reachable = true;
         let addons = match self.addons_for(generation, false) {
-            Ok(addons) => addons.len(),
+            Ok(addons) => Some(addons.len()),
             Err(error) if is_upstream(&error) => {
                 api_reachable = false;
                 notes.push(format!("the Stremio API is unreachable: {}", error.message));
-                0
+                // Unreachable is not "no addons": the list read before.
+                self.lock().addons_held()
             }
             Err(error) => return Err(error),
         };
@@ -1063,6 +1251,7 @@ impl HeadlessStremio {
             api_reachable,
             notes,
             saved: self.api.session_saved(),
+            pending: false,
         })
     }
 

@@ -2018,8 +2018,7 @@ fn stremio_rows(status: Option<&Value>) -> Vec<Row> {
             status
                 .and_then(|value| value.pointer("/media/provider/addonCount"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string(),
+                .map_or_else(|| "—".into(), |count| count.to_string()),
         ),
         note,
     ]

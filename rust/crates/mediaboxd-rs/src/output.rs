@@ -115,6 +115,8 @@ struct State {
     error: Option<String>,
     /// A film's frame rate matched on the wire, for the film it belongs to.
     content: Option<Content>,
+    /// The last film's matching, under way or over (`film_deciding`).
+    deciding: Option<mediabox_core::Deciding>,
     /// Whether films choose the refresh at all.
     matching: bool,
     /// Whether the player is timed to the display.
@@ -139,11 +141,11 @@ struct State {
 }
 
 /// A change of what is on the wire, reported by its owner as committed: a
-/// timing or a colour format other than the one it reported before. The
+/// timing or a colour other than the one it reported before (`wire_changed`). The
 /// commit stops HDMI's sound stream (hdmi-codec `plugged_cb`), and nothing
 /// else says so; whoever plays sound on that connector opens it again for
-/// this `generation` (`daemon::follow_output_modes`). A report repeated, or
-/// one that changes only the HDR signalling, is not one.
+/// this `generation` (`daemon::follow_output_modes`). A report repeated is not
+/// one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeApplied {
     pub generation: u64,
@@ -174,11 +176,32 @@ impl ModeReason {
     }
 }
 
-/// Whether `after` changes the wire from `before`: the sink, the timing or
-/// the colour format; not the HDR signalling alone.
+/// Whether `after` changes the wire from `before` so that sound on it is to be
+/// opened again: the sink, the timing or the colour -- format, depth or HDR
+/// signalling, metadata included, as the driver compares them -- save a
+/// colour the driver is sure to change in place.
+///
+/// It is sure to where both colours go at the pixel clock itself (eight-bit
+/// RGB and 4:4:4, and 4:2:2): dw_hdmi_connector_atomic_check then finds pixel
+/// and TMDS clock unchanged and rewrites the infoframes under an AV mute. At
+/// any other rate, the same one included, it may not: it compares a rate
+/// worked out in hertz with one worked out in kilohertz (296703 kHz at ten
+/// bits: 370878750 against 370878000), and relinks. And on a few sinks it
+/// always does (`AppliedOutput::sink_relinks`).
 pub fn wire_changed(before: Option<&AppliedOutput>, after: &AppliedOutput) -> bool {
+    use mediabox_core::ColorFormat;
+    let at_pixel_clock = |output: &AppliedOutput| {
+        output.colour.is_some_and(|colour| match colour.format {
+            ColorFormat::Ycbcr422 => true,
+            ColorFormat::Rgb | ColorFormat::Ycbcr444 => colour.bits == 8,
+            ColorFormat::Ycbcr420 => false,
+        })
+    };
     before.is_none_or(|before| {
-        before.identity != after.identity || before.timing_key != after.timing_key || before.colour != after.colour
+        before.identity != after.identity
+            || before.timing_key != after.timing_key
+            || (before.colour != after.colour || before.hdr != after.hdr || before.hdr_metadata != after.hdr_metadata)
+                && (after.sink_relinks || !at_pixel_clock(before) || !at_pixel_clock(after))
     })
 }
 
@@ -211,6 +234,42 @@ pub enum ContentProgress {
     Failed(String),
     /// Another match took its place before it was settled.
     Superseded,
+}
+
+/// A film held while its display is matched. The owner keeps the film's HDR
+/// for the mode's commit while this is open; it is said over on every way
+/// out, the film let go or not.
+pub struct FilmDeciding {
+    output: Arc<Output>,
+    film: u64,
+    matching: u64,
+    open: bool,
+}
+
+impl FilmDeciding {
+    pub fn film(&self) -> u64 {
+        self.film
+    }
+
+    pub fn over(&mut self) {
+        if !std::mem::take(&mut self.open) {
+            return;
+        }
+        let over = mediabox_core::Deciding { matching: self.matching, deciding: false };
+        {
+            let mut state = self.output.state();
+            if state.deciding.is_some_and(|last| last.matching == self.matching) {
+                state.deciding = Some(over);
+            }
+        }
+        self.output.send(vec![OutputEvent::FilmDeciding(over)]);
+    }
+}
+
+impl Drop for FilmDeciding {
+    fn drop(&mut self) {
+        self.over();
+    }
 }
 
 pub struct Output {
@@ -292,6 +351,15 @@ impl Output {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Film `film` is held while its display is matched, until what this
+    /// returns is dropped or told it is over (`OutputEvent::FilmDeciding`).
+    pub fn film_deciding(self: &Arc<Self>, film: u64) -> FilmDeciding {
+        let now = mediabox_core::Deciding { matching: mediabox_core::timeline::now_ns(), deciding: true };
+        self.state().deciding = Some(now);
+        self.send(vec![OutputEvent::FilmDeciding(now)]);
+        FilmDeciding { output: Arc::clone(self), film, matching: now.matching, open: true }
     }
 
     fn send(&self, events: Vec<OutputEvent>) {
@@ -451,6 +519,7 @@ impl Output {
             Some(_) => None,
         };
         OutputStatus {
+            as_of: mediabox_core::timeline::now_ns(),
             display: snapshot.map(Snapshot::display_state),
             selected: offer.as_ref().and_then(|offer| offer.select(on_wire)),
             offer,
@@ -486,6 +555,7 @@ impl Output {
                 .as_ref()
                 .filter(|content| Some(&content.identity) == state.identity.as_ref())
                 .map(|content| content.output.clone()),
+            deciding: state.deciding,
             content_matching: state.matching,
             display_sync: state.display_sync,
         }
@@ -679,6 +749,7 @@ impl Output {
                 trial: None,
                 trial_seconds: None,
                 content: changes,
+                as_of: mediabox_core::timeline::now_ns(),
             });
         }
         events.push(OutputEvent::Changed);
@@ -714,6 +785,7 @@ impl Output {
                     trial: None,
                     trial_seconds: None,
                     content: false,
+                    as_of: mediabox_core::timeline::now_ns(),
                 });
             }
             events.push(OutputEvent::Changed);
@@ -854,6 +926,7 @@ impl Output {
                 trial: Some(id),
                 trial_seconds: Some(OUTPUT_TRIAL_SECONDS),
                 content: false,
+                as_of: mediabox_core::timeline::now_ns(),
             });
             (id, events)
         };
@@ -1103,6 +1176,7 @@ impl Output {
                 trial: None,
                 trial_seconds: None,
                 content: false,
+                as_of: mediabox_core::timeline::now_ns(),
             });
         }
         events.push(OutputEvent::Reverted {
@@ -1389,6 +1463,8 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
             label: selected.label,
             colour: selected.sdr,
             hdr: false,
+            hdr_metadata: Vec::new(),
+            sink_relinks: false,
         })
     }
 

@@ -51,7 +51,8 @@ pub enum Focus {
 pub struct Session {
     pub authenticated: bool,
     pub email: String,
-    pub addons: u64,
+    /// None: not known.
+    pub addons: Option<u64>,
     /// The account's own picture on Stremio, when it has one.
     pub avatar: Option<String>,
 }
@@ -76,8 +77,7 @@ impl Session {
                 .to_string(),
             addons: provider
                 .and_then(|p| p.get("addonCount"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+                .and_then(Value::as_u64),
             avatar: provider
                 .and_then(|p| p.get("avatar"))
                 .and_then(Value::as_str)
@@ -943,7 +943,7 @@ mod tests {
         let session = Session::from_status(Some(&connected()));
         assert!(session.authenticated);
         assert_eq!(session.email, "someone@example.com");
-        assert_eq!(session.addons, 7);
+        assert_eq!(session.addons, Some(7));
     }
 
     /// The whole reason the screen exists: an address has to be enterable with

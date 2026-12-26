@@ -86,8 +86,13 @@ impl Playing {
 /// which reloads the same with it or without it. A live player from before
 /// reads the first word alone; one from after takes no argument as a
 /// request whose generation is not known.
-fn reload_request(generation: u64) -> Value {
-    json!({"command": ["ao-reload", generation], "request_id": 41})
+fn reload_request(generation: u64, live: bool) -> Value {
+    if live {
+        json!({"command": ["ao-reload", generation], "request_id": 41})
+    } else {
+        // mpv's own takes none (`cmd_ao_reload`).
+        json!({"command": ["ao-reload"], "request_id": 41})
+    }
 }
 
 pub struct PlayerManager {
@@ -257,6 +262,11 @@ impl PlayerManager {
         self.follow().clone()
     }
 
+    /// Whether the film is still held at its opening (`MEDIABOX_PLAYER_HOLD`).
+    pub fn holding(&self) -> bool {
+        self.holding.load(Ordering::SeqCst)
+    }
+
     /// Whether live channel `epoch` is past its opening (`gate_open`).
     pub fn live_open(&self, epoch: u64) -> bool {
         epoch != 0 && self.opened_epoch.load(Ordering::SeqCst) == epoch
@@ -281,7 +291,8 @@ impl PlayerManager {
             }
             self.follow().requested += 1;
             mediabox_core::timeline!("ao-reload", "film={film} epoch={epoch} gen={generation}");
-            let answer = self.ask_within(reload_request(generation), std::time::Duration::from_secs(3)).await;
+            let live = self.playing().await.is_some_and(|playing| playing.live().is_some());
+            let answer = self.ask_within(reload_request(generation, live), std::time::Duration::from_secs(3)).await;
             let error = answer.as_ref().and_then(|answer| answer.get("error")).and_then(Value::as_str).unwrap_or("no answer").to_string();
             let ours = self.film() == film && self.epoch() == epoch;
             mediabox_core::timeline!("ao-reload-done", "film={film} epoch={epoch} gen={generation} ok={} same={}", u8::from(error == "success"), u8::from(ours));
@@ -411,6 +422,9 @@ impl PlayerManager {
         if playing.live().is_some() {
             return self.apply_live_audio(after).await.map(|()| crate::audio::Taken::Player);
         }
+        // Not in the middle of the sound device opened again for a change
+        // of the wire (`make_sound_current`), nor that in the middle of this.
+        let _one = self.sound_one.lock().await;
         let set = |name: &str, value: Value| json!({"command": ["set_property", name, value], "request_id": 30});
         if before.mpv_device() != after.mpv_device() && after.device.is_some() {
             // The device is what the route is: not taken, not in force.
@@ -518,7 +532,7 @@ impl PlayerManager {
         let _one = self.sound_one.lock().await;
         let after = self.mode_changes.load(Ordering::SeqCst);
         let answer = self
-            .ask_within(reload_request(after), std::time::Duration::from_secs(3))
+            .ask_within(reload_request(after, true), std::time::Duration::from_secs(3))
             .await
             .ok_or("no answer")?;
         match answer.get("error").and_then(Value::as_str) {
@@ -634,7 +648,9 @@ impl PlayerManager {
         }
     }
 
-    /// Start the player on `url`, replacing whatever was playing.
+    /// Start the player on `url`, replacing whatever was playing. `numbered`
+    /// is told the film's number before its player runs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         url: &str,
@@ -643,9 +659,10 @@ impl PlayerManager {
         display_sync: bool,
         audio_track: Option<u32>,
         live: Option<(u64, &mediabox_core::AudioPlan)>,
+        numbered: impl FnOnce(u64) + Send,
     ) -> Result<(), String> {
         self.stop().await;
-        self.film.fetch_add(1, Ordering::SeqCst);
+        numbered(self.film.fetch_add(1, Ordering::SeqCst) + 1);
         // A new player opens the sound device on the mode on the wire now.
         self.sound_opened_after.store(self.mode_changes.load(Ordering::SeqCst), Ordering::SeqCst);
         // Live television is not held: the control plane matches the
@@ -771,7 +788,7 @@ impl PlayerManager {
     ) -> Result<(), String> {
         self.start_live_with(
             audio,
-            |plan| async move { self.start(url, 0, playing, display_sync, None, Some((epoch, &plan))).await },
+            |plan| async move { self.start(url, 0, playing, display_sync, None, Some((epoch, &plan)), |_| ()).await },
             called_off,
             (LIVE_SOCKET_PATIENCE, LIVE_SOUND_PATIENCE),
         )

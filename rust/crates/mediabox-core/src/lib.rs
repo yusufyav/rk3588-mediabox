@@ -39,7 +39,7 @@ pub mod timeline;
 pub mod ts_trace;
 pub mod usblink;
 pub use output::{
-    AppliedOutput, ColourCell, ContentMatch, ContentOutput, DisplayGeneration, DisplayIdentity, DisplayState, LegacyResolution,
+    AppliedOutput, ColourCell, ContentMatch, ContentOutput, Deciding, DisplayGeneration, DisplayIdentity, DisplayState, LegacyResolution,
     LegacySetting, OUTPUT_SETTING_SCHEMA, OUTPUT_TRIAL_SECONDS, Observed, ObservedOutput,
     OutputEvent, OutputGroup, OutputLink, OutputModeOffer, OutputOffer, OutputSetting,
     OutputStatus, OutputTrial, OwnerReport, Refusal, ResolutionChoice, Route, SelectedOutput,

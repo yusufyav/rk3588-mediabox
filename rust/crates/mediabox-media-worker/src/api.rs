@@ -922,7 +922,7 @@ impl MediaCore {
         let library = self.library.status().map_err(|fault| internal(&fault.0))?;
         Ok(json!({
             "available": true,
-            "provider": self.stremio.session_status()?.as_json(),
+            "provider": self.stremio.session_status_now()?.as_json(),
             // OpenSubtitles.com as the settings set it up; no key, no password.
             "opensubtitles": self.subtitles.opensubtitles_settings(),
             "capabilityProfile": self.profile.name,

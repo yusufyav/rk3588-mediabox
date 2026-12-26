@@ -1,0 +1,874 @@
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 0dd3644..276c252 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3018,6 +3018,10 @@ void CVideoPlayer::HandleMessages()
+ 
+       FlushBuffers(DVD_NOPTS_VALUE, true, true);
+       m_renderManager.Flush(false, false);
++      // The same player goes on without CloseFile, so without the renderer's
++      // UnInit: a colour announced for the file before is taken back here.
++      if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem())
++        winSystem->CancelAnnouncedVideo();
+       m_pDemuxer.reset();
+       m_pSubtitleDemuxer.reset();
+       m_subtitleDemuxerMap.clear();
+@@ -4314,6 +4318,34 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
+   return true;
+ }
+ 
++namespace
++{
++// What the container says about a stream's picture, as far as the output's
++// colour is chosen from it. The fields the decoders fall back on when the
++// bitstream names none.
++void FillPictureParams(VideoPicture& picture, const CDVDStreamInfo& hint)
++{
++  picture.Reset();
++  picture.iWidth = picture.iDisplayWidth = hint.width;
++  picture.iHeight = picture.iDisplayHeight = hint.height;
++  picture.color_space = hint.colorSpace;
++  picture.color_range = hint.colorRange == AVCOL_RANGE_JPEG;
++  picture.color_primaries = hint.colorPrimaries;
++  picture.color_transfer = hint.colorTransferCharacteristic;
++  picture.hdrType = hint.hdrType;
++  if (hint.masteringMetadata)
++  {
++    picture.displayMetadata = *hint.masteringMetadata;
++    picture.hasDisplayMetadata = true;
++  }
++  if (hint.contentLightMetadata)
++  {
++    picture.lightMetadata = *hint.contentLightMetadata;
++    picture.hasLightMetadata = true;
++  }
++}
++} // namespace
++
+ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+ {
+   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+@@ -4375,7 +4407,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+                                                    (hint.fpsrate * (hint.interlaced ? 2 : 1)));
+ 
+       RESOLUTION res = CResolutionUtils::ChooseBestResolution(static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty());
++
++      // The mode is changed for this stream, so its colour goes with it. What
++      // the decoder finds later replaces this on the first picture.
++      VideoPicture announced{};
++      FillPictureParams(announced, hint);
++      const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res);
++      CServiceBroker::GetWinSystem()->AnnounceVideo(&announced, info);
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
++      // Still there if the mode was already set; it is not for a later change.
++      CServiceBroker::GetWinSystem()->AnnounceVideo(nullptr, info);
++
+       m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
+     }
+   }
+@@ -4391,7 +4433,12 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+       m_pCCDemuxer.reset();
+ 
+     if (!player->OpenStream(hint))
++    {
++      // Sound may go on without it, or another video stream be tried.
++      if (m_CurrentVideo.id < 0)
++        CServiceBroker::GetWinSystem()->CancelAnnouncedVideo();
+       return false;
++    }
+ 
+     player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 1de1ded..4cadb76 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -413,6 +413,11 @@ void CRenderManager::UnInit()
+   m_captureBlit.reset();
+   DeleteRenderer();
+ 
++  // Playback may end before a renderer was configured, with the mode already
++  // changed in this video's colour.
++  if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem())
++    winSystem->CancelAnnouncedVideo();
++
+   m_renderState = STATE_UNCONFIGURED;
+   m_picture.Reset();
+   m_bRenderGUI = false;
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 477632d..5c7aea0 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -244,6 +244,23 @@ public:
+    *
+    */
+   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
++
++  /*!
++   * \brief Name the video the change to a mode is about to be asked for, so
++   * that its colour goes out in the same request as the mode. Any thread; the
++   * picture is copied, without its buffer.
++   *
++   * \param videoPicture the video, or nullptr to withdraw one whose mode was
++   * already set
++   * \param res the mode asked for; a change to another mode does not take it
++   */
++  virtual void AnnounceVideo(const VideoPicture* videoPicture, const RESOLUTION_INFO& res) {}
++
++  /*!
++   * \brief The announced video does not play: withdraw it, and undo its colour
++   * at the next flip unless a renderer has taken over. Any thread.
++   */
++  virtual void CancelAnnouncedVideo() {}
+   virtual bool IsHDRDisplay() { return false; }
+   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
+   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 49d08d5..342c668 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -12,6 +12,7 @@
+ #include "OptionalsReg.h"
+ #include "ServiceBroker.h"
+ #include "VideoSyncGbm.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+ #include "cores/VideoPlayer/VideoReferenceClock.h"
+ #include "drm/DRMAtomic.h"
+ #include "drm/DRMLegacy.h"
+@@ -280,12 +281,19 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+   // Notify other subsystems that we will change resolution
+   OnLostDevice();
+ 
++  m_modeRefused = false;
+   if (!m_DRM->SetMode(res))
+   {
+     CLog::Log(LOGERROR, "CWinSystemGbm::{} - failed to set DRM mode", __FUNCTION__);
+     return false;
+   }
+ 
++  // The plan for the new mode is what the colour is chosen from, so this comes
++  // after SetMode; the commit below carries both.
++  bool announcedColour = m_announcedColourHeld;
++  AddAnnouncedColour(res);
++  announcedColour |= m_announcedColourHeld;
++
+   struct gbm_bo* bo = nullptr;
+ 
+   if (!std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
+@@ -305,9 +313,40 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+   // subsequent eglSwapBuffers; otherwise mesa logs a spurious
+   // EGL_BAD_SURFACE on the next frame while userspace surface and kernel
+   // CRTC are out of sync. Legacy DRM already committed in SetVideoMode.
+-  if (result && std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
++  if (auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM); result && drm)
++  {
+     FlipPage(true, false, false);
+ 
++    const CDRMAtomic::Commit commit = drm->LastCommit();
++    if (commit != CDRMAtomic::Commit::REFUSED)
++    {
++      m_DRM->KeepMode();
++      m_takenMode = res;
++    }
++    else if (m_DRM->RestoreMode())
++    {
++      CLog::LogF(LOGERROR, "the display refused the mode; the one before it stands");
++      m_modeRefused = true;
++      result = false;
++    }
++
++    if (announcedColour && commit == CDRMAtomic::Commit::TAKEN_IN_FALLBACK_COLOUR)
++    {
++      // SDR is on the wire, not the announced colour. The first picture asks
++      // again.
++      m_hdrBlob.Reset();
++      m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
++      m_colorimetry = KODI::UTILS::Colorimetry::DEFAULT;
++      m_announcedColourHeld = false;
++    }
++    else if (announcedColour && commit == CDRMAtomic::Commit::REFUSED)
++    {
++      // What the wire has is what it had. The GUI's colour goes with the next
++      // flip, at the mode that stands.
++      QueueGuiColour();
++    }
++  }
++
+   auto delay =
+       std::chrono::milliseconds(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+                                     "videoscreen.delayrefreshchange") *
+@@ -326,6 +365,16 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+     m_videoLayerBridge->Disable();
+   }
+ 
++  bool cancelled;
++  {
++    std::unique_lock lock(m_announcedSection);
++    cancelled = std::exchange(m_announcedCancelled, false);
++  }
++  if (cancelled)
++    DropAnnouncedColour();
++  if (m_guiColourDue && !m_guiColourQueued && m_guiColourRetry.IsTimePast())
++    QueueGuiColour();
++
+   struct gbm_bo* bo = nullptr;
+ 
+   if (rendered)
+@@ -335,6 +384,14 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ 
+   m_DRM->FlipPage(bo, rendered, videoLayer, async);
+ 
++  if (std::exchange(m_guiColourQueued, false))
++  {
++    auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++    m_guiColourDue = drm && drm->LastCommit() == CDRMAtomic::Commit::REFUSED;
++    if (m_guiColourDue)
++      m_guiColourRetry.Set(500ms);
++  }
++
+   // !videoLayer alone cannot gate teardown: FlipPage also runs with videoLayer
+   // false during a mode switch or renderer swap. use_count reaches 1 only when
+   // CRendererDRMPRIME drops its bridge reference, which happens at video stop.
+@@ -432,6 +489,124 @@ bool CWinSystemGbm::SetVideoOutput(const VideoPicture* videoPicture)
+                       : m_DRM->FindGuiPlane(current->GetFormat(), current->GetModifier());
+ }
+ 
++void CWinSystemGbm::AnnounceVideo(const VideoPicture* videoPicture, const RESOLUTION_INFO& res)
++{
++  std::unique_ptr<VideoPicture> announced;
++  if (videoPicture)
++  {
++    announced = std::make_unique<VideoPicture>();
++    announced->SetParams(*videoPicture);
++  }
++
++  std::unique_lock lock(m_announcedSection);
++  m_announcedVideo = std::move(announced);
++  m_announcedMode = res.strId;
++}
++
++void CWinSystemGbm::CancelAnnouncedVideo()
++{
++  std::unique_lock lock(m_announcedSection);
++  m_announcedVideo.reset();
++  m_announcedCancelled = true;
++}
++
++void CWinSystemGbm::AddAnnouncedColour(const RESOLUTION_INFO& res)
++{
++  std::unique_ptr<VideoPicture> video;
++  {
++    std::unique_lock lock(m_announcedSection);
++    if (m_announcedVideo && m_announcedMode == res.strId)
++    {
++      video = std::move(m_announcedVideo);
++      // Said of a video before this one.
++      m_announcedCancelled = false;
++    }
++  }
++
++  if (!video)
++  {
++    // A mode change for something else, such as going back to the desktop.
++    DropAnnouncedColour();
++    return;
++  }
++
++  // The same two calls the renderer makes on its first picture. Made only
++  // there, they changed the link a second time: the mode went out in the GUI's
++  // colour, and an HDR film's 4:2:2 has another TMDS clock than that, so the
++  // driver took HDMI down again half a second later -- with the passthrough
++  // audio sink just opened on it. A first picture that asks for what is
++  // already there changes nothing: the driver compares content. One that says
++  // something else than the container did is a change of its own, of the
++  // infoframes or of the link, as the driver decides.
++  //
++  // Under it goes the colour SDR has at this mode, for the driver to be given
++  // if it refuses the video's: a refused colour must not take the mode along.
++  CLog::LogF(LOGDEBUG, "the mode change carries the colour of the video it is made for");
++  SetColorimetry(nullptr);
++  SetHDR(nullptr);
++  if (auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
++    drm->KeepColourAsFallback();
++  SetColorimetry(video.get());
++  SetHDR(video.get());
++  m_announcedColourHeld = true;
++}
++
++bool CWinSystemGbm::AnnouncedColourToDrop()
++{
++  if (m_guiColourDue && (m_guiColourQueued || m_guiColourRetry.IsTimePast()))
++    return true;
++
++  std::unique_lock lock(m_announcedSection);
++  if (!m_announcedColourHeld)
++    m_announcedCancelled = false;
++  return m_announcedCancelled;
++}
++
++void CWinSystemGbm::DropAnnouncedColour()
++{
++  if (!m_announcedColourHeld)
++    return;
++
++  CLog::LogF(LOGDEBUG, "no renderer took over the announced video; back to the GUI's colour");
++  QueueGuiColour();
++}
++
++void CWinSystemGbm::QueueGuiColour()
++{
++  SetColorimetry(nullptr);
++  SetHDR(nullptr);
++  m_guiColourDue = true;
++  m_guiColourQueued = true;
++}
++
++void CWinSystemGbm::ClearHDR(const OUTPUTPLAN::Decision& plan)
++{
++  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return;
++
++  auto connector = drm->GetConnector();
++  if (connector && connector->SupportsProperty("HDR_OUTPUT_METADATA"))
++  {
++    CLog::LogF(LOGDEBUG, "clearing HDR_OUTPUT_METADATA");
++    drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
++    drm->SetActive(true);
++
++    m_hdrBlob.Reset();
++  }
++
++  // Hold ten bits here too, rather than descending to eight when HDR ends.
++  // The driver prefers YCbCr 4:2:2 for ten-bit BT.2020, but only when the
++  // previously committed link was 8 bit or already 4:2:2 -- so a link that
++  // never drops to 8 bit never trips the rule, and HDR arrives as RGB at
++  // full chroma and full depth.
++  if (plan.colours && plan.colours->sdr)
++    SetColourDepth(plan.colours->sdr->bits);
++  else
++    SetDeepColor(true);
++  m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
++}
++
+ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
+ {
+   ApplyColorimetry(videoPicture, PlannedOutput());
+@@ -1160,6 +1335,11 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ {
+   LogColorState(videoPicture ? "SetHDR:enter:picture" : "SetHDR:enter:null");
+ 
++  // Whoever calls this answers for the connector's colour from here on.
++  m_announcedColourHeld = false;
++  m_guiColourDue = false;
++  m_guiColourQueued = false;
++
+   auto settingsComponent = CServiceBroker::GetSettingsComponent();
+   if (!settingsComponent)
+     return false;
+@@ -1192,25 +1372,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ 
+   if (!videoPicture)
+   {
+-    if (connector->SupportsProperty("HDR_OUTPUT_METADATA"))
+-    {
+-      CLog::LogF(LOGDEBUG, "clearing HDR_OUTPUT_METADATA");
+-      drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
+-      drm->SetActive(true);
+-
+-      m_hdrBlob.Reset();
+-    }
+-
+-    // Hold ten bits here too, rather than descending to eight when HDR ends.
+-    // The driver prefers YCbCr 4:2:2 for ten-bit BT.2020, but only when the
+-    // previously committed link was 8 bit or already 4:2:2 -- so a link that
+-    // never drops to 8 bit never trips the rule, and HDR arrives as RGB at
+-    // full chroma and full depth.
+-    if (plan.colours && plan.colours->sdr)
+-      SetColourDepth(plan.colours->sdr->bits);
+-    else
+-      SetDeepColor(true);
+-    m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
++    ClearHDR(plan);
+     LogColorState("SetHDR:exit:cleared");
+     return false;
+   }
+@@ -1219,7 +1381,10 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+   if (videoPicture->color_transfer != AVCOL_TRC_SMPTE2084 &&
+       videoPicture->color_transfer != AVCOL_TRC_ARIB_STD_B67)
+   {
+-    m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
++    // The mode may have gone out with the HDR its container named, which the
++    // decoded picture does not have.
++    ClearHDR(plan);
++    LogColorState("SetHDR:exit:sdr-picture");
+     return false;
+   }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 96b7927..b713172 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -68,6 +68,8 @@ public:
+   KODI::UTILS::Colorimetry GetColorimetry() const override { return m_colorimetry; }
+   KODI::UTILS::Eotf GetEotf() const override { return m_eotf; }
+   bool SetHDR(const VideoPicture* videoPicture) override;
++  void AnnounceVideo(const VideoPicture* videoPicture, const RESOLUTION_INFO& res) override;
++  void CancelAnnouncedVideo() override;
+ 
+   // The HDR GUI compositor writes transfer-encoded pixels into the scanout
+   // buffer. Tell display hardware that the output plane is already HDR so it
+@@ -171,6 +173,16 @@ public:
+ protected:
+   void OnLostDevice();
+ 
++  // A video was cancelled whose colour is, or may be, still on the connector:
++  // a flip is due though nothing was drawn. Render thread only.
++  bool AnnouncedColourToDrop();
++
++  // The display refused the last mode SetFullScreen asked for, and the one
++  // before it stands: m_takenMode.
++  bool m_modeRefused = false;
++  // The mode the display last took.
++  RESOLUTION_INFO m_takenMode;
++
+   std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
+ 
+   std::shared_ptr<CDRMUtils> m_DRM;
+@@ -193,6 +205,32 @@ private:
+   // when it was chosen without one.
+   std::string m_colourPlan;
+ 
++  // Takes HDR off the connector and sets the depth SDR has at this mode.
++  void ClearHDR(const OUTPUTPLAN::Decision& plan);
++
++  // Adds the colour of the video announced for `res` to the request that
++  // carries that mode, before it is committed.
++  void AddAnnouncedColour(const RESOLUTION_INFO& res);
++
++  // Puts the GUI's colour back if an announced video's is still held.
++  void DropAnnouncedColour();
++
++  // The announced video and the mode it is for, and whether one was cancelled:
++  // written by any thread, taken by the render thread.
++  CCriticalSection m_announcedSection;
++  std::unique_ptr<VideoPicture> m_announcedVideo;
++  std::string m_announcedMode;
++  bool m_announcedCancelled = false;
++  // The connector carries an announced video's colour and no renderer has set
++  // or cleared it since. Render thread only.
++  bool m_announcedColourHeld = false;
++
++  // Puts the GUI's colour in the next request, and again until a commit with
++  // it is taken or a renderer answers for the colour. Render thread only.
++  void QueueGuiColour();
++  bool m_guiColourDue = false;
++  bool m_guiColourQueued = false;
++  XbmcThreads::EndTime<> m_guiColourRetry;
+   std::unique_ptr<UTILS::CDisplayInfo> m_info;
+ };
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index 6f19a9d..9f8430e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -112,7 +112,9 @@ bool CWinSystemGbmEGLContext::CreateNewWindow(const std::string& name,
+     return false;
+   }
+ 
+-  if (!m_DRM->SetMode(res))
++  // Going back from a refused mode, the one that stands is set already: its
++  // timing itself, which its place in the connector's list may no longer find.
++  if (!m_modeRefused && !m_DRM->SetMode(res))
+   {
+     CLog::Log(LOGERROR, "CWinSystemGbmEGLContext::{} - failed to set DRM mode", __FUNCTION__);
+     return false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLContext.cpp
+index 2f4e0e4..4f72f4b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLContext.cpp
+@@ -96,7 +96,8 @@ bool CWinSystemGbmGLContext::SetFullScreen(bool fullScreen,
+                                            RESOLUTION_INFO& res,
+                                            bool blankOtherDisplays)
+ {
+-  if (res.iWidth != m_nWidth || res.iHeight != m_nHeight)
++  const bool resized = res.iWidth != m_nWidth || res.iHeight != m_nHeight;
++  if (resized)
+   {
+     CLog::Log(LOGDEBUG, "CWinSystemGbmGLContext::{} - resolution changed, creating a new window",
+               __FUNCTION__);
+@@ -109,7 +110,18 @@ bool CWinSystemGbmGLContext::SetFullScreen(bool fullScreen,
+     throw std::runtime_error("eglSwapBuffers failed");
+   }
+ 
+-  CWinSystemGbm::SetFullScreen(fullScreen, res, blankOtherDisplays);
++  if (!CWinSystemGbm::SetFullScreen(fullScreen, res, blankOtherDisplays) && m_modeRefused)
++  {
++    // Still on the mode before: the surface goes back to its size.
++    RESOLUTION_INFO before = m_takenMode;
++    const bool window = !resized || CreateNewWindow("", fullScreen, before);
++    m_modeRefused = false;
++    if (window)
++      CRenderSystemGL::ResetRenderSystem(before.iWidth, before.iHeight);
++    else
++      CLog::LogF(LOGERROR, "no window at the size before, {}x{}", before.iWidth, before.iHeight);
++    return false;
++  }
+   CRenderSystemGL::ResetRenderSystem(res.iWidth, res.iHeight);
+ 
+   return true;
+@@ -158,6 +170,10 @@ void CWinSystemGbmGLContext::PresentRender(bool rendered, bool videoLayer)
+ 
+     CWinSystemGbm::FlipPage(rendered, videoLayer, async);
+   }
++  else if (AnnouncedColourToDrop())
++  {
++    CWinSystemGbm::FlipPage(false, false, false);
++  }
+   else
+   {
+     KODI::TIME::Sleep(10ms);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 20f2f1d..4cb94f9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -113,7 +113,8 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+                                              RESOLUTION_INFO& res,
+                                              bool blankOtherDisplays)
+ {
+-  if (res.iWidth != m_nWidth || res.iHeight != m_nHeight)
++  const bool resized = res.iWidth != m_nWidth || res.iHeight != m_nHeight;
++  if (resized)
+   {
+     CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext::{} - resolution changed, creating a new window",
+               __FUNCTION__);
+@@ -126,7 +127,18 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+     throw std::runtime_error("eglSwapBuffers failed");
+   }
+ 
+-  CWinSystemGbm::SetFullScreen(fullScreen, res, blankOtherDisplays);
++  if (!CWinSystemGbm::SetFullScreen(fullScreen, res, blankOtherDisplays) && m_modeRefused)
++  {
++    // Still on the mode before: the surface goes back to its size.
++    RESOLUTION_INFO before = m_takenMode;
++    const bool window = !resized || CreateNewWindow("", fullScreen, before);
++    m_modeRefused = false;
++    if (window)
++      CRenderSystemGLES::ResetRenderSystem(before.iWidth, before.iHeight);
++    else
++      CLog::LogF(LOGERROR, "no window at the size before, {}x{}", before.iWidth, before.iHeight);
++    return false;
++  }
+   CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
+ 
+   return true;
+@@ -175,6 +187,10 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+ 
+     CWinSystemGbm::FlipPage(rendered, videoLayer, async);
+   }
++  else if (AnnouncedColourToDrop())
++  {
++    CWinSystemGbm::FlipPage(false, false, false);
++  }
+   else
+   {
+     KODI::TIME::Sleep(10ms);
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index c38b718..0bd3ee6 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -21,6 +21,7 @@
+ #include <errno.h>
+ #include <string.h>
+ #include <thread>
++#include <utility>
+ 
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
+@@ -29,7 +30,11 @@
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
+-void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer)
++void CDRMAtomic::DrmAtomicCommit(int fb_id,
++                                 int flags,
++                                 bool rendered,
++                                 bool videoLayer,
++                                 const std::map<uint32_t, uint64_t>& fallbackColour)
+ {
+   // Declared at function scope so the blob outlives drmModeAtomicCommit.
+   // DRM requires the blob to remain alive for the duration of the commit;
+@@ -37,6 +42,8 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   // referencing an invalid id and the kernel rejects with EINVAL.
+   CDRMPropertyBlob modeBlob;
+ 
++  bool asAsked = true;
++
+   // Decided from what the caller put on the connector, before the modeset
+   // below adds the connector's CRTC_ID: a modeset alone is still rehearsed.
+   const bool rehearse = ATOMIC::RehearseWithTestOnly(m_req->PropertyNames(m_connector));
+@@ -80,17 +87,17 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
+   {
+     if (!AddProperty(m_connector, "CRTC_ID", m_crtc->GetCrtcId()))
+-      return;
++      return AbandonRequest();
+ 
+     modeBlob = CDRMPropertyBlob(m_fd, m_mode, sizeof(*m_mode));
+     if (!modeBlob.IsValid())
+-      return;
++      return AbandonRequest();
+ 
+     if (!AddProperty(m_crtc, "MODE_ID", modeBlob.Get()))
+-      return;
++      return AbandonRequest();
+ 
+     if (!AddProperty(m_crtc, "ACTIVE", m_active ? 1 : 0))
+-      return;
++      return AbandonRequest();
+   }
+ 
+   // In Direct-To-Plane (dual plane) mode m_gui_plane is the output
+@@ -151,6 +158,7 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+     auto oldRequest = m_atomicRequestQueue.front().get();
+     CDRMAtomicRequest::LogAtomicDiff(m_req, oldRequest);
+     m_req = oldRequest;
++    asAsked = false;
+ 
+     // update the old atomic request with the new fb id to avoid tearing
+     if (rendered)
+@@ -158,6 +166,26 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   }
+ 
+   ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);
++  if (ret == 0 && asAsked)
++    m_lastCommit = Commit::TAKEN;
++  if (ret < 0 && !fallbackColour.empty())
++  {
++    // The planes, the mode and the fence stay as they are in the request: a
++    // plane it turns off is still turned off.
++    CLog::LogF(LOGERROR, "commit failed: {} - once more in the fallback colour", strerror(errno));
++    if (auto request = m_req->WithConnectorColour(m_connector, fallbackColour))
++    {
++      m_atomicRequestQueue.back() = std::move(request);
++      m_req = m_atomicRequestQueue.back().get();
++      ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);
++      if (ret == 0)
++        m_lastCommit = Commit::TAKEN_IN_FALLBACK_COLOUR;
++    }
++    else
++    {
++      CLog::LogF(LOGERROR, "the request could not be made again");
++    }
++  }
+   if (ret < 0)
+   {
+     CLog::LogF(LOGERROR, "atomic commit failed: {}", strerror(errno));
+@@ -186,18 +214,35 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   m_req = m_atomicRequestQueue.back().get();
+ }
+ 
++void CDRMAtomic::AbandonRequest()
++{
++  CLog::LogF(LOGERROR, "the atomic request could not be completed");
++  if (m_inFenceFd != -1)
++  {
++    close(m_inFenceFd);
++    m_inFenceFd = -1;
++  }
++  m_need_modeset = true;
++  m_atomicRequestQueue.back() = std::make_unique<CDRMAtomicRequest>();
++  m_req = m_atomicRequestQueue.back().get();
++}
++
+ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async)
+ {
+   struct drm_fb* drm_fb = nullptr;
+   uint32_t flags = 0;
++  // Until the kernel says otherwise, on every way out; and the fallback is
++  // this flip's alone.
++  m_lastCommit = Commit::REFUSED;
++  const std::map<uint32_t, uint64_t> fallbackColour = std::exchange(m_fallbackColour, {});
+ 
+   if (rendered)
+   {
+-    drm_fb = CDRMUtils::DrmFbGetFromBo(bo);
++    drm_fb = bo ? CDRMUtils::DrmFbGetFromBo(bo) : nullptr;
+     if (!drm_fb)
+     {
+       CLog::LogF(LOGERROR, "Failed to get a new FBO");
+-      return;
++      return AbandonRequest();
+     }
+ 
+     if (async && !m_need_modeset)
+@@ -211,7 +256,8 @@ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, boo
+     CLog::LogF(LOGDEBUG, "Execute modeset at next commit");
+   }
+ 
+-  DrmAtomicCommit(!drm_fb ? 0 : drm_fb->fb_id, flags, rendered, videoLayer);
++  DrmAtomicCommit(!drm_fb ? 0 : drm_fb->fb_id, flags, rendered, videoLayer,
++                  fallbackColour);
+ }
+ 
+ bool CDRMAtomic::InitDrm()
+@@ -354,6 +400,53 @@ std::vector<std::string> CDRMAtomic::CDRMAtomicRequest::PropertyNames(CDRMObject
+   return names;
+ }
+ 
++void CDRMAtomic::KeepColourAsFallback()
++{
++  m_fallbackColour = m_req->ConnectorColour(m_connector);
++}
++
++std::map<uint32_t, uint64_t> CDRMAtomic::CDRMAtomicRequest::ConnectorColour(
++    CDRMObject* connector) const
++{
++  std::map<uint32_t, uint64_t> colour;
++  if (auto items = m_atomicRequestItems.find(connector); items != m_atomicRequestItems.end())
++  {
++    for (const auto& [propertyId, value] : items->second)
++    {
++      if (ATOMIC::IsConnectorColourProperty(connector->GetPropertyName(propertyId)))
++        colour[propertyId] = value;
++    }
++  }
++  return colour;
++}
++
++std::unique_ptr<CDRMAtomic::CDRMAtomicRequest> CDRMAtomic::CDRMAtomicRequest::WithConnectorColour(
++    CDRMObject* connector, const std::map<uint32_t, uint64_t>& colour) const
++{
++  auto request = std::make_unique<CDRMAtomicRequest>();
++  bool whole = true;
++  const auto add = [&request, &whole](CDRMObject* object, uint32_t propertyId, uint64_t value)
++  {
++    if (!request->AddProperty(object, object->GetPropertyName(propertyId).c_str(), value))
++      whole = false;
++  };
++
++  for (const auto& [object, properties] : m_atomicRequestItems)
++  {
++    for (const auto& [propertyId, value] : properties)
++    {
++      if (object != connector ||
++          !ATOMIC::IsConnectorColourProperty(object->GetPropertyName(propertyId)))
++        add(object, propertyId, value);
++    }
++  }
++  for (const auto& [propertyId, value] : colour)
++    add(connector, propertyId, value);
++  if (!whole)
++    request.reset();
++  return request;
++}
++
+ void CDRMAtomic::CDRMAtomicRequest::CacheProperties()
+ {
+   for (const auto& [object, properties] : m_atomicRequestItems)
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index a5c58cf..ef32bf5 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -38,15 +38,40 @@ public:
+   bool SupportsFencing() override { return true; }
+   bool AddProperty(CDRMObject* object, const char* name, uint64_t value);
+ 
++  // What became of the last commit.
++  enum class Commit
++  {
++    REFUSED,
++    TAKEN,
++    // Refused as it was, and taken with the fallback colour (below) in it.
++    TAKEN_IN_FALLBACK_COLOUR,
++  };
++  Commit LastCommit() const { return m_lastCommit; }
++
++  // Keeps the connector colour in the request now, before another is put over
++  // it: if the next commit is refused it is made once more, the same in all
++  // else, with this colour.
++  void KeepColourAsFallback();
++
+   // Probe whether any DRM device supports atomic modesetting, with no
+   // connector required. Used to decide atomic-vs-legacy before falling back.
+   static bool SupportsAtomicModesetting();
+ 
+ private:
+-  void DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer);
++  // `fallbackColour`: see KeepColourAsFallback; empty for none.
++  void DrmAtomicCommit(int fb_id,
++                       int flags,
++                       bool rendered,
++                       bool videoLayer,
++                       const std::map<uint32_t, uint64_t>& fallbackColour);
++  // Lets go of a request that could not be completed, and its fence. The mode
++  // it was to set is asked for again by the next one.
++  void AbandonRequest();
+ 
+   bool m_need_modeset{true};
+   bool m_active = true;
++  Commit m_lastCommit = Commit::REFUSED;
++  std::map<uint32_t, uint64_t> m_fallbackColour;
+ 
+   class CDRMAtomicRequest
+   {
+@@ -61,6 +86,12 @@ private:
+     void CacheProperties();
+     void LogAtomicRequest();
+     std::vector<std::string> PropertyNames(CDRMObject* object) const;
++    // The colour properties `connector` has in this request.
++    std::map<uint32_t, uint64_t> ConnectorColour(CDRMObject* connector) const;
++    // This request with `colour` for the connector's colour, all else the same.
++    // Null if any part of it could not be added.
++    std::unique_ptr<CDRMAtomicRequest> WithConnectorColour(
++        CDRMObject* connector, const std::map<uint32_t, uint64_t>& colour) const;
+ 
+     static void LogAtomicDiff(CDRMAtomicRequest* current, CDRMAtomicRequest* old);
+ 
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index 426b3c8..0133793 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -15,6 +15,7 @@
+ #include "windowing/Resolution.h"
+ #include "windowing/gbm/GBMUtils.h"
+ 
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -99,6 +100,20 @@ public:
+   virtual std::vector<RESOLUTION_INFO> GetModes();
+   virtual bool SetMode(const RESOLUTION_INFO& res);
+ 
++  // The display took the mode set now: it is what RestoreMode goes back to.
++  // A copy, for the connector's own list is read anew when a display returns.
++  void KeepMode() { m_kept = {*m_mode, m_width, m_height}; }
++  // Back to the mode last kept, if there is one.
++  bool RestoreMode()
++  {
++    if (!m_kept)
++      return false;
++    m_mode = &m_kept->mode;
++    m_width = m_kept->width;
++    m_height = m_kept->height;
++    return true;
++  }
++
+   void SetInFenceFd(int fd) { m_inFenceFd = fd; }
+   int TakeOutFenceFd()
+   {
+@@ -119,6 +134,13 @@ protected:
+   CDRMPlane* m_video_plane{nullptr};
+   CDRMPlane* m_gui_plane{nullptr};
+   drmModeModeInfo* m_mode = nullptr;
++  struct KeptMode
++  {
++    drmModeModeInfo mode;
++    int width;
++    int height;
++  };
++  std::optional<KeptMode> m_kept;
+ 
+   int m_width = 0;
+   int m_height = 0;

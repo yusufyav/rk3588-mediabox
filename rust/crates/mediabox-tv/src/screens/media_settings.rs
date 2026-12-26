@@ -1267,7 +1267,7 @@ mod tests {
     use super::*;
 
     fn session(signed: bool) -> Session {
-        Session { authenticated: signed, email: if signed { "a@b.c".into() } else { String::new() }, addons: 3, avatar: None }
+        Session { authenticated: signed, email: if signed { "a@b.c".into() } else { String::new() }, addons: Some(3), avatar: None }
     }
 
     fn ctx<'a>(prefs: &'a MediaPreferences, session: &'a Session) -> Context<'a> {

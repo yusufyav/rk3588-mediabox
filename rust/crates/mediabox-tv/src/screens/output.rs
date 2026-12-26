@@ -1991,6 +1991,8 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
                 label: "3840x2160p60".into(),
                 colour: Some(ColorMode::new(ColorFormat::Ycbcr420, 8)),
                 hdr: false,
+                hdr_metadata: Vec::new(),
+                sink_relinks: false,
             }),
             setting: OutputSetting { edid_sha256: offer.edid_sha256.clone(), ..setting },
             offer: Some(offer),

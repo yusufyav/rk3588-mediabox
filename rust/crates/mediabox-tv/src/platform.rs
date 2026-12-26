@@ -1323,6 +1323,8 @@ struct SplitDisplay {
     /// (`mediabox_platform::output`), computed once from the kernel's mode
     /// list and the EDID.
     offer: Option<mediabox_core::OutputOffer>,
+    /// `mediabox_platform::source::sink_relinks`, for the daemon.
+    sink_relinks: bool,
     presentation: RefCell<Presentation>,
     /// The interface's own plane, found once it is showing a frame.
     primary: Cell<Option<control::plane::Handle>>,
@@ -1719,6 +1721,8 @@ impl SplitDisplay {
             );
         }
 
+        let sink_relinks = connector_edid(&kms, connector.handle())
+            .is_some_and(|edid| mediabox_platform::source::sink_relinks(&edid));
         let identity = offer.as_ref().map(|offer| mediabox_core::DisplayIdentity {
             connector: offer.connector.clone(),
             edid_sha256: offer.edid_sha256.clone(),
@@ -1795,6 +1799,7 @@ impl SplitDisplay {
             timing: Cell::new(timing_of(&mode)),
             colour: Cell::new(colour),
             offer,
+            sink_relinks,
             applied: Cell::new(None),
             refused_colour: RefCell::new(None),
             signalled: Cell::new(None),
@@ -2171,7 +2176,7 @@ impl SplitDisplay {
                 // Its colour goes without a rehearsal (`atomic_modeset`).
                 let atomic = kept
                     || colour.is_some()
-                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour) {
+                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour, None) {
                         Ok(()) => {
                             self.applied.set(colour);
                             eprintln!("mediabox-tv.platform first frame: mode and colour in one commit");
@@ -2335,6 +2340,17 @@ impl SplitDisplay {
                 None => {}
             }
         }
+        // A mode change on its way carries the film's colour itself
+        // (`commit_switch`), and while a film is held to have its display
+        // matched no colour goes by itself: not its HDR, and not the way back
+        // to SDR from the film before it. Committed here, at the clock on the
+        // wire now, it is a change of its own, and the mode a second one
+        // (measured 2026-12-22: three changes of the wire in 0.4 s at an HDR
+        // film's opening). What was asked last (`asked`) goes with the mode,
+        // or when the matching is over.
+        if self.switch.borrow().is_some() || film_deciding_now() {
+            return;
+        }
         // The format and depth on the wire: for SDR the colour chosen for this
         // mode (already checked against it) or what `Auto` sends; for an HDR
         // film the HDR10 colour the offer names.
@@ -2428,6 +2444,10 @@ impl SplitDisplay {
                     Err(e) => return refuse(format!("HDR metadata blob: {e}"), for_good(&e)),
                 }
             }
+            // Nor is it SDR with the HDR before it still on the connector.
+            None if metadata.is_none() && self.signalled.get().is_some() => {
+                return refuse("the connector's HDR_OUTPUT_METADATA could not be read".into(), false);
+            }
             None => None,
         };
         // All of it in one atomic commit, unrehearsed -- the rule for every
@@ -2482,6 +2502,10 @@ impl SplitDisplay {
             timing.label()
         );
         self.signalled.set(wanted);
+        // The daemon's record of the wire is this process's to keep true.
+        if self.presentation.borrow().current.is_some() {
+            self.report();
+        }
     }
 
     /// Asks for `mode`, with `colour` on the wire, from the next frame.
@@ -2551,8 +2575,23 @@ impl SplitDisplay {
         // committed in the middle of it would be on the old mode's grid.
         self.wait_for_page_flip()?;
         let mut stage = self.hold();
-        // A colour in it goes without a rehearsal (see `atomic_modeset`).
-        let modeset = self.atomic_modeset(frame.framebuffer, mode, colour);
+        // An HDR film's colour goes in the mode's own commit, where the new
+        // mode carries it: one change of the wire, as Kodi's (its connector
+        // properties wait in the same atomic request as the modeset,
+        // DRMAtomic.cpp). Committed SDR first and HDR on the next frame, the
+        // television took two changes 0.35 s apart, the HDR picture between
+        // them on an SDR RGB link (measured 2026-12-22). Refused, the mode
+        // goes as it did, and HDR is asked on top.
+        let hdr = self.hdr_for(&mode);
+        let mut modeset = self.atomic_modeset(frame.framebuffer, mode, colour, hdr);
+        let hdr = match (&modeset, hdr) {
+            (Err(error), Some(_)) => {
+                eprintln!("mediabox-tv.platform the mode with HDR10 in it refused ({error}); the mode alone");
+                modeset = self.atomic_modeset(frame.framebuffer, mode, colour, None);
+                None
+            }
+            (_, hdr) => hdr,
+        };
         if modeset.is_ok() {
             stage.waiting_for_flip = false;
             stage.flip_ui_seq = None;
@@ -2575,8 +2614,16 @@ impl SplitDisplay {
                 drop(pending);
                 drop(current);
                 drop(self.retired.borrow_mut().take());
-                self.applied.set(colour);
-                self.signalled.set(None);
+                match hdr {
+                    Some((film, hdr_colour)) => {
+                        self.applied.set(Some(hdr_colour));
+                        self.signalled.set(Some(film));
+                    }
+                    None => {
+                        self.applied.set(colour);
+                        self.signalled.set(None);
+                    }
+                }
                 OUTPUT_ERROR.with(|cell| cell.borrow_mut().take());
                 let (width, height) = mode.size();
                 mediabox_core::timeline!(
@@ -2586,11 +2633,16 @@ impl SplitDisplay {
                     self.frame_period().as_nanos()
                 );
                 eprintln!(
-                    "mediabox-tv.platform output now {} {}",
+                    "mediabox-tv.platform output now {} {}{}",
                     self.timing.get().label(),
-                    colour.map(|mode| mode.label()).unwrap_or_else(|| "sürücünün seçimi".into())
+                    self.applied.get().map(|mode| mode.label()).unwrap_or_else(|| "sürücünün seçimi".into()),
+                    match hdr {
+                        Some((film, _)) => format!(", HDR10 eotf {} in the same commit", film.eotf),
+                        None => String::new(),
+                    }
                 );
-                // An HDR film, if one is playing, is signalled again on top.
+                // An HDR film, if one is playing and not in that commit, is
+                // signalled on top; one in it is already as asked.
                 self.signal_output_colour(self.asked.get());
             }
             Err(error) => {
@@ -2674,6 +2726,7 @@ impl SplitDisplay {
         framebuffer: control::framebuffer::Handle,
         mode: control::Mode,
         colour: Option<mediabox_core::ColorMode>,
+        hdr: Option<(crate::video::HdrStatic, mediabox_core::ColorMode)>,
     ) -> Result<(), String> {
         use control::property::Value;
         let current = self
@@ -2741,19 +2794,44 @@ impl SplitDisplay {
         // ycbcr420=3; depth in bits); SDR is `Colorspace` Default and no HDR
         // metadata. A profile with no vendor ABI writes neither vendor
         // property: the driver's own choice is safer than a guessed number.
+        // An HDR film's (`hdr`): its HDR10 colour, BT.2020 (`Colorspace`
+        // BT2020_RGB=9 for RGB, BT2020_YCC=10 otherwise, as
+        // `signal_output_colour` sends) and its mastering metadata.
+        let metadata = match hdr {
+            Some((film, _)) => Some(OwnedBlob {
+                kms: &self.kms,
+                value: self.kms.create_property_blob(&film.blob()).map_err(|e| format!("HDR metadata blob: {e}"))?,
+            }),
+            None => None,
+        };
+        let (colour, space, metadata_value) = match (hdr, &metadata) {
+            (Some((_, hdr_colour)), Some(blob)) => (
+                Some(hdr_colour),
+                if hdr_colour.format == mediabox_core::ColorFormat::Rgb { 9 } else { 10 },
+                blob.value.into(),
+            ),
+            _ => (colour, 0, 0),
+        };
         let mut carries_colour = false;
         if let Some(colour) = colour {
             for (name, value) in [
                 ("color_format", self.source.color_format_value(colour.format)),
                 ("color_depth", self.source.color_depth_value(colour.bits)),
-                ("Colorspace", Some(0)),
-                ("HDR_OUTPUT_METADATA", Some(0)),
+                ("Colorspace", Some(space)),
+                ("HDR_OUTPUT_METADATA", Some(metadata_value)),
             ] {
-                if let Some(value) = value
-                    && let Some(property) = find_property(&self.kms, connector, name)
-                {
-                    request.add_property(connector, property, Value::UnsignedRange(value));
-                    carries_colour = true;
+                // The profile leaves the vendor's two to the driver.
+                let Some(value) = value else { continue };
+                match find_property(&self.kms, connector, name) {
+                    Some(property) => {
+                        request.add_property(connector, property, Value::UnsignedRange(value));
+                        carries_colour = true;
+                    }
+                    // HDR with a part of it missing is not HDR: the caller
+                    // sends the mode without it, and says so. Nor is SDR with
+                    // the HDR before it still on the connector.
+                    None if hdr.is_some() || self.signalled.get().is_some() => return Err(format!("the connector's {name} could not be read")),
+                    None => {}
                 }
             }
         }
@@ -2789,8 +2867,21 @@ impl SplitDisplay {
                 .atomic_commit(flags, request)
                 .map_err(|e| format!("commit: {e}"))
         });
+        drop(metadata);
         drop(blob);
         result
+    }
+
+    /// The HDR10 an HDR film playing now would have on `mode`, by the same
+    /// decision `signal_output_colour` makes: the film's static metadata and
+    /// the colour the offer names for it at that mode. `None` for SDR, no
+    /// film, or a mode that does not carry it.
+    fn hdr_for(&self, mode: &control::Mode) -> Option<(crate::video::HdrStatic, mediabox_core::ColorMode)> {
+        let film = self.asked.get().filter(|hdr| hdr.is_hdr())?;
+        let offer = self.offer.as_ref()?;
+        let offered = offer.modes().find(|offered| same_mode(mode, offered))?;
+        let colour = offer.hdr_colour(&self.setting.borrow(), offered)?;
+        Some((film, colour))
     }
 
     /// The output and sink this process drives: what a report, and an
@@ -2817,6 +2908,8 @@ impl SplitDisplay {
             label: timing.label(),
             colour: self.applied.get(),
             hdr: self.signalled.get().is_some(),
+            hdr_metadata: self.signalled.get().map(|hdr| hdr.blob().to_vec()).unwrap_or_default(),
+            sink_relinks: self.sink_relinks,
         }));
     }
 
@@ -4469,8 +4562,28 @@ impl Platform for SplitPlatform {
                 break;
             }
             self.drain_pointer();
-            if let Some((setting, trial)) = OUTPUT_WANTED.with(|wanted| wanted.borrow_mut().take()) {
+            // A mode a film's frame rate chose, asked before the film's first
+            // picture is known, waits for it (a moment): that picture's HDR,
+            // if it has any, then goes in the mode's own commit.
+            let deciding = film_deciding_now();
+            let waits = OUTPUT_WANTED.with(|wanted| wanted.borrow().as_ref().is_some_and(|(_, _, content)| *content))
+                && deciding
+                && self.window.display.stage.lock().hdr_seen.is_none()
+                && CONTENT_WAITING.with(|since| {
+                    let since = since.get().unwrap_or_else(|| {
+                        let now = std::time::Instant::now();
+                        since.set(Some(now));
+                        now
+                    });
+                    since.elapsed() < FIRST_PICTURE_PATIENCE
+                });
+            if !waits && let Some((setting, trial, _)) = OUTPUT_WANTED.with(|wanted| wanted.borrow_mut().take()) {
+                CONTENT_WAITING.with(|since| since.set(None));
                 self.window.switch_output(setting, trial);
+            }
+            if FILM_DECIDED.with(|due| due.replace(false)) {
+                let display = &self.window.display;
+                display.signal_output_colour(display.asked.get());
             }
             if OUTPUT_REPORT_DUE.with(|due| due.replace(false))
                 && self.window.display.presentation.borrow().current.is_some()
@@ -4891,7 +5004,10 @@ fn report(report: mediabox_core::OwnerReport) {
 
 thread_local! {
     /// A setting to put on the wire, from the daemon, and its trial.
-    static OUTPUT_WANTED: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
+    /// With whether a film's frame rate chose it (`content`).
+    static OUTPUT_WANTED: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>, bool)>> = const { RefCell::new(None) };
+    /// The last setting the daemon was heard to want, and its trial.
+    static OUTPUT_ASKED: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
     /// The daemon asked to hear about the display again: it has started since
     /// the last report and knows nothing.
     static OUTPUT_REPORT_DUE: Cell<bool> = const { Cell::new(false) };
@@ -4904,9 +5020,97 @@ thread_local! {
 }
 
 /// Put `setting` (trial `trial`, if it is one) on the wire from the next pass
-/// of the event loop.
-pub fn apply_output(setting: mediabox_core::OutputSetting, trial: Option<u64>) {
-    OUTPUT_WANTED.with(|wanted| *wanted.borrow_mut() = Some((setting, trial)));
+/// of the event loop. `content`: a film's frame rate chose it.
+///
+/// The daemon's `Apply` comes with a `Changed`, and the status read for it
+/// asks for the same setting again (`follow_output`): that does not take
+/// away that a film chose it.
+pub fn apply_output(setting: mediabox_core::OutputSetting, trial: Option<u64>, content: bool) {
+    OUTPUT_WANTED.with(|wanted| {
+        let mut wanted = wanted.borrow_mut();
+        let content = content
+            || wanted.as_ref().is_some_and(|(pending, pending_trial, chosen)| {
+                *chosen && *pending == setting && *pending_trial == trial
+            });
+        OUTPUT_ASKED.with(|asked| *asked.borrow_mut() = Some((setting.clone(), trial)));
+        *wanted = Some((setting, trial, content));
+    });
+}
+
+/// The daemon's newest account of the display has `setting` (trial `trial`)
+/// in force: it goes on the wire unless it is there and nothing else waits to
+/// replace it. What waits was asked before, and gives way.
+///
+/// `polled`: the account came with the whole status, read every few seconds.
+/// It is followed when it says something new, and not to ask again for what
+/// the kernel refused; nor before this process has a frame up.
+pub fn follow_output(setting: mediabox_core::OutputSetting, trial: Option<u64>, content: bool, polled: bool) {
+    let said = Some((setting.clone(), trial));
+    let there = on_wire();
+    if polled && (there.is_none() || OUTPUT_ASKED.with(|asked| *asked.borrow() == said)) {
+        return;
+    }
+    if there != said || OUTPUT_WANTED.with(|wanted| wanted.borrow().is_some()) {
+        apply_output(setting, trial, content);
+    } else {
+        OUTPUT_ASKED.with(|asked| *asked.borrow_mut() = said);
+    }
+}
+
+/// How long the owner waits on the daemon's word that a film's display is
+/// matched (`film_deciding`) before it signals the film's HDR by itself.
+const FILM_DECIDING_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a mode a film's frame rate chose waits for the film's first
+/// picture, so that its HDR goes in the mode's commit.
+const FIRST_PICTURE_PATIENCE: Duration = Duration::from_secs(2);
+
+thread_local! {
+    /// The matching the daemon holds a film for (`OutputEvent::FilmDeciding`),
+    /// and since when.
+    static FILM_DECIDING: Cell<Option<(u64, std::time::Instant)>> = const { Cell::new(None) };
+    /// The newest one heard of: what is said late about an earlier one, or
+    /// again about this one, starts nothing.
+    static MATCHING_HEARD: Cell<u64> = const { Cell::new(0) };
+    /// The matching is over and the film's colour, kept back meanwhile, is due.
+    static FILM_DECIDED: Cell<bool> = const { Cell::new(false) };
+    /// Since when a mode a film chose has waited for its first picture.
+    static CONTENT_WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// The daemon holds a film while it matches its display, or no longer does.
+pub fn film_deciding(now: mediabox_core::Deciding) {
+    let mediabox_core::Deciding { matching, deciding } = now;
+    let heard = MATCHING_HEARD.with(Cell::get);
+    MATCHING_HEARD.with(|newest| newest.set(heard.max(matching)));
+    if deciding {
+        if matching > heard {
+            FILM_DECIDING.with(|now| now.set(Some((matching, std::time::Instant::now()))));
+            CONTENT_WAITING.with(|since| since.set(None));
+        }
+    // Over, and so is any before it whose own end was not heard.
+    } else if FILM_DECIDING.with(Cell::get).is_some_and(|(held, _)| held <= matching) {
+        film_decided();
+    }
+}
+
+fn film_decided() {
+    FILM_DECIDING.with(|now| now.set(None));
+    FILM_DECIDED.with(|due| due.set(true));
+}
+
+/// Whether a film's display is being matched now; past its patience, it is
+/// taken as over (and the film's colour as due).
+fn film_deciding_now() -> bool {
+    match FILM_DECIDING.with(Cell::get) {
+        Some((_, since)) if since.elapsed() < FILM_DECIDING_PATIENCE => true,
+        Some(_) => {
+            eprintln!("mediabox-tv.platform no word on the film's display in time; its colour goes on now");
+            film_decided();
+            false
+        }
+        None => false,
+    }
 }
 
 thread_local! {
@@ -4929,7 +5133,7 @@ pub fn opening_over() {
             let mut wanted = wanted.borrow_mut();
             if wanted.is_none() {
                 eprintln!("mediabox-tv.platform the opening is over; the setting chosen in Settings goes on");
-                *wanted = Some((setting, None));
+                *wanted = Some((setting, None, false));
             }
         });
     }

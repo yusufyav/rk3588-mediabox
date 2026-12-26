@@ -275,6 +275,70 @@ in `/root/mediabox-verify/quietos-s2/`.
    playing.
 5. The table above says what is left to try on the device.
 
+## A debrid download server that stops taking connections fails the opening
+
+**Seen** on the Plus, 2026-12-22 23:35:29 and 23:35:56: the same AVI (MPEG-4
+Part 2) did not open twice in the product's player. The worker's relay to
+`42-4.download.real-debrid.com` (94.140.5.5) timed out on a ranged read after
+the first one had answered (`range=bytes=4610- failed: timed out`), then on
+the second opening could not connect at all (`no address of the host took the
+connection (94.140.5.5: timed out; 94.140.5.5: timed out)`). The interface gave
+up with `no frame in 25s`. The same file played at 23:37:12 (hardware decode,
+23.976 Hz). Measured afterwards, from the Plus and from the developer's
+machine: that server connects in 50 ms (403 without a token). The name
+resolved every time; DNS had no part in it.
+
+**Not done:**
+- The relay tries the one server once. It does not ask the addon/debrid
+  service again for a fresh link (often another server) when that server
+  stops taking connections.
+- What the person sees is the generic "no picture"; nothing says the debrid
+  server is not answering.
+
+**Not established:** how Stremio/Kodi behave on the same stall. The Kodi
+opening at 23:36:30 came after the server had recovered.
+
+## Resolver answers lost between the Pi-hole and systemd-resolved
+
+**Seen** 2026-12-22 23:30:20–46: a source host did not resolve (`EAI_AGAIN`)
+for 26 s and the opening failed (`PROBE_FAILED`, open budget spent). The
+Pi-hole log answers every query at once; the Plus asks again every 5 s.
+systemd-resolved (`127.0.0.53`) counts 16 timeouts this boot. Wi-Fi at the
+time: −48 dBm, no receive errors, UDP error counters 0. Whether the reply
+reaches the box is not established: a capture of the DNS packets both ways was
+started on the Plus, and its log (in `/run`) is gone without a result noted.
+
+**Seen again** 2026-12-24 20:46:58–47:44: `git` on the Plus could not resolve
+github.com; the Pi-hole answered its queries every 5 s from the cache. Minutes
+later (20:51–20:53) one SSH connection from the developer's machine stood
+still with both ends retransmitting (backoff 8 and 9, nothing acknowledged),
+while other SSH connections and ping between the same two hosts worked at the
+same moment. So single flows are lost on this network, not only DNS. Wi-Fi:
+−46 dBm, 5180 MHz, 160 MHz HE. Which hop drops them (the box's Wi-Fi driver,
+the access point) is not established.
+
+## An HDR film's opening, the rest
+
+The opening now goes out in one commit (mode, YCbCr 4:2:2 10-bit and HDR10
+together; ftrace 2026-12-22). Still open: the film's end still changes the
+wire twice (SDR at 24 Hz, then the mode back to 60 Hz, 13 ms apart); the sink
+swap test (two sinks, two ports, cold and hot plug). In Kodi (`0015`, `0016`)
+one opening was measured, 11 s of film on 2026-12-24: one mode change, the
+sound opened once. A longer viewing was not.
+
+## The board after a return from Kodi, and the account's status
+
+Installed on the Plus on 2026-12-24. **Not measured there:** the board reached
+by Back from the title's page after Kodi ("İzlemeye devam edin" there, no empty
+shelf), and the home screen in a real loss of the internet.
+
+**Not done:**
+- The web interface shows 0 addons for a status that is still pending
+  (`addonCount: null`, a first answer slower than 3 s) and does not ask again
+  until the page is opened anew.
+- The full status read after an OpenSubtitles setting is changed is not held
+  to the account it was asked under (`account_era`), as the poll is.
+
 ## An external subtitle can come on after the choice has changed (C-14)
 
 **Seen** in the code, not on a screen; in `main` (48ee531) as well.

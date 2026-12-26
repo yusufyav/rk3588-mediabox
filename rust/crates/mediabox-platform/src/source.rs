@@ -93,6 +93,17 @@ impl SourceProfile {
     }
 }
 
+/// Whether the vendor driver takes the link down for a change of colour at the
+/// same clock on this sink: its `RECONNECT` quirk (dw-hdmi-qp.c,
+/// `hdmi_quirk_list`), by the EDID's vendor, product, serial and date. The
+/// second entry is written `BIT(RECONNECT)` there and may not take effect; it
+/// is held to what it says.
+pub fn sink_relinks(edid: &[u8]) -> bool {
+    const KONKA_638: [u8; 10] = [0x2D, 0xE1, 0x30, 0x00, 0x02, 0x00, 0x00, 0x00, 0x2F, 0x19];
+    const TCL_848C: [u8; 10] = [0x50, 0x6C, 0x48, 0x08, 0x11, 0x10, 0x01, 0x00, 0x10, 0x1C];
+    edid.get(8..18).is_some_and(|sink| sink == KONKA_638 || sink == TCL_848C)
+}
+
 /// Rockchip RK3588 under the vendor 6.1 kernel, HDMI through the Synopsys
 /// DesignWare HDMI QP transmitter -- the stack this product ships.
 ///

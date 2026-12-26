@@ -687,6 +687,15 @@ pub struct AppliedOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<ColorMode>,
     pub hdr: bool,
+    /// The HDR metadata signalled, as the kernel was given it; empty without
+    /// HDR. Two of them are told apart: a change of it is a change of colour
+    /// to the driver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hdr_metadata: Vec<u8>,
+    /// The driver takes the link down for any change of colour on this sink
+    /// (`mediabox_platform::source::sink_relinks`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sink_relinks: bool,
 }
 
 /// A value read from somewhere that may not be there. Unknown is an answer.
@@ -811,6 +820,10 @@ pub struct OutputTrial {
 /// The display, as the daemon knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputStatus {
+    /// When this was so, on the monotonic clock: an answer that arrives after
+    /// something newer is known by it, across restarts of the daemon too.
+    #[serde(default)]
+    pub as_of: u64,
     /// What the observer sees. `None` until it has published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<DisplayState>,
@@ -835,6 +848,10 @@ pub struct OutputStatus {
     /// wire until it ends. The kept setting above is what comes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<ContentOutput>,
+    /// The last film's matching, under way or over
+    /// ([`OutputEvent::FilmDeciding`]), for an owner that missed the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deciding: Option<Deciding>,
     /// Whether a film's frame rate chooses the refresh.
     #[serde(default = "matching_default")]
     pub content_matching: bool,
@@ -856,6 +873,15 @@ fn matching_default() -> bool {
     true
 }
 
+/// The matching of a film's display. `matching` numbers it: the monotonic
+/// clock when it began, so a later one is greater, across restarts of the
+/// daemon too, and what is said late about an earlier one is told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deciding {
+    pub matching: u64,
+    pub deciding: bool,
+}
+
 /// What the daemon tells the interfaces about the display, on the event
 /// stream beside the remote's presses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,6 +900,9 @@ pub enum OutputEvent {
         /// one at the matched mode, for the length of the film.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         content: bool,
+        /// When it was decided, on [`OutputStatus::as_of`]'s clock.
+        #[serde(default)]
+        as_of: u64,
     },
     /// The trial was kept.
     Kept { trial: u64 },
@@ -887,6 +916,13 @@ pub enum OutputEvent {
     },
     /// The daemon's answer changed: a new generation, an owner's report.
     Changed,
+    /// A film is held while its display is matched to it (`deciding`), or
+    /// that is over: matched, nothing to match, or given up. While it is, the
+    /// owner does not change the wire for the film by itself -- its HDR goes
+    /// with the mode, in the one commit (dw-hdmi-qp sets up AVI and HDR
+    /// infoframes together on a modeset; a colour change at the same clock is
+    /// an AV-muted update of its own).
+    FilmDeciding(Deciding),
 }
 
 /// What only the display's owner on this machine tells the daemon: what it
@@ -1069,6 +1105,8 @@ mod tests {
             label: key.timing().label(),
             colour: Some(ColorMode::new(ColorFormat::Rgb, 8)),
             hdr: false,
+            hdr_metadata: Vec::new(),
+            sink_relinks: false,
         };
         let observed = |mode: Observed<String>| ObservedOutput {
             mode,

@@ -95,7 +95,7 @@ export component Account inherits Rectangle {
         if root.stremio: Text {
             width: 100%;
             text: signed-in
-                ? "Bu cihaz " + account-email + " hesabının " + addons + " eklentisini kullanıyor."
+                ? "Bu cihaz " + account-email + (addons < 0 ? " hesabını kullanıyor." : " hesabının " + addons + " eklentisini kullanıyor.")
                 : "Hesap bağlı değilken cihaz Stremio'nun varsayılan koleksiyonunu kullanır: afiş ve özet gelir, akış çoğu başlıkta gelmez.";
             color: Theme.muted;
             font-size: Metrics.text-meta * 0.94;

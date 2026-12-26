@@ -498,7 +498,8 @@ pub struct SessionStatus {
     pub authenticated: bool,
     pub user_id: Option<String>,
     pub email: Option<String>,
-    pub addon_count: usize,
+    /// None: no list has been read yet, which is not none installed.
+    pub addon_count: Option<usize>,
     pub streaming_server_reachable: bool,
     pub streaming_server_version: Option<String>,
     pub api_reachable: bool,
@@ -508,6 +509,9 @@ pub struct SessionStatus {
     /// Whether it outlives this process (`SessionStore::saved`). Told only
     /// when it does not.
     pub saved: bool,
+    /// Whether it is what was known before, the read asked for having not
+    /// come back yet. Told only when it is.
+    pub pending: bool,
 }
 
 impl SessionStatus {
@@ -527,6 +531,9 @@ impl SessionStatus {
         });
         if !self.saved {
             status["sessionSaved"] = Value::Bool(false);
+        }
+        if self.pending {
+            status["pending"] = Value::Bool(true);
         }
         status
     }

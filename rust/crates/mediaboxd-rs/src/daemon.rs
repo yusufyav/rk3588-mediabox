@@ -1159,9 +1159,14 @@ impl AppState {
         };
         let display_sync = self.output.display_sync();
         let audio_track = player_audio_track(&session);
+        // Said before the player runs: its first picture, and that picture's
+        // HDR, can be there before anything after this line is.
+        let mut deciding = None;
         if let Err(error) = self
             .player
-            .start(&local, start_seconds, playing, display_sync, audio_track, None)
+            .start(&local, start_seconds, playing, display_sync, audio_track, None, |film| {
+                deciding = Some(self.output.film_deciding(film));
+            })
             .await
         {
             self.stop_session(&session_id).await;
@@ -1195,8 +1200,10 @@ impl AppState {
         tokio::spawn(follow_film(
             Arc::clone(&self.player),
             Arc::clone(&self.output),
-            self.player.film(),
+            deciding.as_ref().map_or_else(|| self.player.film(), crate::output::FilmDeciding::film),
             None,
+            probed_rate(&session),
+            deciding,
         ));
         self.subtitles
             .begin(self.player.film(), session_id.clone(), subtitle_watch, duration_seconds);
@@ -1521,7 +1528,7 @@ impl AppState {
             here,
             Some(Arc::clone(&self.live)),
         ));
-        tokio::spawn(follow_film(Arc::clone(&self.player), Arc::clone(&self.output), here, Some(Arc::clone(&self.live))));
+        tokio::spawn(follow_film(Arc::clone(&self.player), Arc::clone(&self.output), here, Some(Arc::clone(&self.live)), None, None));
         tokio::spawn(follow_live(
             Arc::clone(&self.live),
             Arc::clone(&self.player),
@@ -3779,9 +3786,10 @@ pub const OUTPUT_SOUND_HEALTH: &str = "/run/mediabox/output-sound.json";
 /// Why a change of the wire did not have the sound opened again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundSkip {
-    /// No live channel plays.
+    /// Nothing plays.
     NotPlaying,
-    /// The channel is still opening: its gate checks its sound itself.
+    /// The channel is still opening: its gate checks its sound itself; or
+    /// the film is still held, its sound not let go yet.
     Opening,
     /// The sound goes somewhere the change did not touch (a headset, a USB
     /// device, another connector's).
@@ -3796,8 +3804,9 @@ pub fn route_touched(plan: &mediabox_core::AudioPlan, connector: &str) -> bool {
 
 /// Every change of the wire its owner reports (`output::ModeApplied`) --
 /// a film's match, a person's trial, its end kept or taken back or timed
-/// out, a colour format -- has the live channel's sound opened again on
-/// it, at once and once (`PlayerManager::make_sound_current`): the commit
+/// out, a colour format -- has the live channel's or the let-go film's
+/// sound opened again on it, at once and once
+/// (`PlayerManager::make_sound_current`): the commit
 /// stopped HDMI's sound stream and nothing else says so (measured
 /// 2026-11-11: a trial's 60 Hz kept the channel silent for its 15 s).
 pub async fn follow_output_modes(
@@ -3845,16 +3854,28 @@ pub async fn follow_output_modes(
 }
 
 /// One change of the wire, followed: the sound made current, or why not.
+///
+/// A film too, once it is let go: one whose display changed under it (a
+/// container that gives no rate, matched from frames shown; a trial; its end)
+/// had mpv go on writing to the stream the commit stopped. Kodi, on the same
+/// file (Ray Gunn, measured 2026-12-22), closes its sink on OnLostDisplay and
+/// opens it again on OnResetDisplay. A film still held is not touched: its
+/// device may be prepared as the commit goes in (measured), but nothing is
+/// played on it until it is let go, after the mode is on.
 async fn follow_one(
     player: &PlayerManager,
     audio: &crate::audio::Audio,
     change: &crate::output::ModeApplied,
 ) -> Result<crate::player::SoundOutcome, SoundSkip> {
-    if player.playing().await.and_then(|playing| playing.live()).is_none() {
+    let Some(playing) = player.playing().await else {
         return Err(SoundSkip::NotPlaying);
-    }
+    };
     let (film, epoch) = (player.film(), player.epoch());
-    if !player.live_open(epoch) {
+    let opening = match playing.live() {
+        Some(_) => !player.live_open(epoch),
+        None => player.holding(),
+    };
+    if opening {
         return Err(SoundSkip::Opening);
     }
     if !route_touched(&audio.in_force(), &change.connector) {
@@ -3999,6 +4020,32 @@ fn after_rematch(applied: bool, same_film: bool) -> AfterRematch {
     }
 }
 
+/// The frame rate the worker's probe read from the film's file (ffprobe's
+/// `r_frame_rate` of its default video track, else its first), from the
+/// session's `media`.
+///
+/// A Matroska file without a default duration has mpv give no
+/// `container-fps`. Ray Gunn (2026-12-22, HEVC 4K, E-AC-3): mpv none, ffprobe
+/// 24/1 (its `avg_frame_rate` 293/12 = 24.417, the rate Kodi's demuxer takes
+/// for Matroska and finds no mode for). Matched from frames shown instead,
+/// the display changed 9 s into the film under its Dolby Digital; the Sony's
+/// Kodi, never changing its mode, played it clean. From the probe it changes
+/// once, held, before the film's sound is let go (the device may already be
+/// open: measured, it was prepared as the commit went in, and played only
+/// after). A probe can read a rate the frames do not keep (`r_frame_rate` is
+/// the stream's time base guess); the frames shown are checked once after,
+/// and a clearly other rate is matched then.
+fn probed_rate(session: &Value) -> Option<f64> {
+    // The track the worker decides by (`MediaInfo::primary_video`): the
+    // default one, else the first.
+    let tracks = session.get("media")?.get("video")?.as_array()?;
+    let track = tracks
+        .iter()
+        .find(|track| track.get("default").and_then(Value::as_bool) == Some(true))
+        .or_else(|| tracks.first())?;
+    track.get("fps")?.as_f64()
+}
+
 /// The display for the length of one film: matched to its frame rate before a
 /// frame moves, and put back when it ends.
 ///
@@ -4010,7 +4057,9 @@ fn after_rematch(applied: bool, same_film: bool) -> AfterRematch {
 /// the display, commits it. The film is let go once the owner has reported
 /// the mode committed and the television has had a moment to lock to it.
 ///
-/// A container that does not say (a raw elementary stream, a live source) is
+/// A container that does not say is matched, still held, from the worker's
+/// probe of the file (`probed_rate`). One the probe could not read either (a
+/// raw elementary stream, a live source) is
 /// let go at once and measured instead: `estimated-vf-fps`, from frames the
 /// player has actually shown, once a few seconds of them exist. The display
 /// then changes under a playing film -- rarer, and later, but right.
@@ -4029,6 +4078,9 @@ async fn follow_film(
     output: Arc<crate::output::Output>,
     film: u64,
     receiver: Option<Arc<crate::live::LiveManager>>,
+    probed: Option<f64>,
+    // The owner keeps the film's HDR for the mode's commit while this is open.
+    mut deciding: Option<crate::output::FilmDeciding>,
 ) {
     use std::time::Duration;
     // Live television: its display was matched at its opening, before its
@@ -4041,7 +4093,6 @@ async fn follow_film(
     }
     let tick = Duration::from_millis(100);
     let rate = |value: Option<Value>| value.and_then(|value| value.as_f64()).and_then(mediabox_core::Cadence::from_fps);
-
     let mut cadence = None;
     for _ in 0..80 {
         if player.film() != film {
@@ -4051,9 +4102,18 @@ async fn follow_film(
             cadence = Some((found, "container-fps"));
             break;
         }
+        // The file is open and its container gives no rate: the worker's
+        // probe of the same file does, before a frame moves.
+        if let Some(found) = probed.and_then(mediabox_core::Cadence::from_fps)
+            && player.property("file-format").await.is_some()
+        {
+            cadence = Some((found, "the probe's r_frame_rate"));
+            break;
+        }
         tokio::time::sleep(tick).await;
     }
     if cadence.is_none() {
+        drop(deciding.take());
         player.release(film).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         for _ in 0..40 {
@@ -4093,7 +4153,38 @@ async fn follow_film(
         }
         None => eprintln!("mediaboxd-rs: film {film}: no frame rate to match"),
     }
+    drop(deciding.take());
     player.release(film).await;
+    if let Some((probed, "the probe's r_frame_rate")) = cadence {
+        // Matched again only on a rate the frames keep: the same reading
+        // three times running, a second apart. A film that ends meanwhile
+        // goes on to its end below, where its display is put back.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut seen: Option<(mediabox_core::Cadence, u32)> = None;
+        for _ in 0..12 {
+            if player.film() != film {
+                break;
+            }
+            let shown = rate(player.property("estimated-vf-fps").await);
+            seen = match (shown, seen) {
+                (Some(shown), Some((before, count))) if shown == before => Some((shown, count + 1)),
+                (Some(shown), _) => Some((shown, 1)),
+                (None, _) => None,
+            };
+            if let Some((shown, 3)) = seen {
+                if shown != probed && player.film() == film {
+                    eprintln!(
+                        "mediaboxd-rs: film {film}: the frames run at {} fps, not the probe's {}; matched again",
+                        shown.label(),
+                        probed.label()
+                    );
+                    rematch_live(&player, &output, film, shown).await;
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 
     // Until it ends. The player going quiet twice running is the end too:
     // a film that finishes exits by itself and nobody calls stop.

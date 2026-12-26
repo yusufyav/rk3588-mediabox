@@ -1566,7 +1566,7 @@ fn render_media_status(
                 provider
                     .get("addonCount")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0),
+                    .map_or_else(|| "?".into(), |count| count.to_string()),
                 if provider.get("authenticated").and_then(Value::as_bool) == Some(true) {
                     "açık"
                 } else {

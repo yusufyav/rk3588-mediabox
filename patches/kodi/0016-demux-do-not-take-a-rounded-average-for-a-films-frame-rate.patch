@@ -1,0 +1,105 @@
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 4ce795d..a581c85 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -37,6 +37,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -109,6 +110,61 @@ bool AttachmentIsFont(const AVDictionaryEntry* dict)
+   }
+   return false;
+ }
++
++// The average frame rate FFmpeg gives a video for which it had to make up the
++// packet durations: the duration of a frame at `rate`, cut down to whole ticks
++// of `timeBase` (compute_frame_duration), as a rate again, moved to the nearest
++// one of FFmpeg's own list within 1 % (avformat_find_stream_info). Zero where
++// FFmpeg does not go that way.
++AVRational AverageOfMadeUpDurations(const AVRational& rate, const AVRational& timeBase)
++{
++  if (rate.num <= 0 || rate.den <= 0 || timeBase.num <= 0 || timeBase.den <= 0 ||
++      av_cmp_q(timeBase, AVRational{1, 1000}) > 0)
++    return {0, 1};
++
++  const int64_t ticks = av_rescale_q_rnd(1, av_inv_q(rate), timeBase, AV_ROUND_DOWN);
++  if (ticks <= 0 || ticks > INT64_MAX / timeBase.num)
++    return {0, 1};
++
++  AVRational average;
++  av_reduce(&average.num, &average.den, timeBase.den, ticks * timeBase.num, 60000);
++  const double cut = av_q2d(average);
++
++  double bestError = 0.01;
++  const auto consider = [&](const AVRational& listed)
++  {
++    const double error = std::abs(cut / av_q2d(listed) - 1.0);
++    if (error < bestError)
++    {
++      bestError = error;
++      average = listed;
++    }
++  };
++  // get_std_framerate, in its order
++  for (int twelfths = 1; twelfths <= 30 * 12; ++twelfths)
++    consider({twelfths, 12});
++  for (int whole = 31; whole <= 60; ++whole)
++    consider({whole, 1});
++  for (int whole : {80, 120, 240})
++    consider({whole, 1});
++  for (int ntsc : {24, 30, 60, 12, 15, 48})
++    consider({ntsc * 1000, 1001});
++  return average;
++}
++
++// Whether the average frame rate of `stream` measures nothing, being only the
++// rate its video states in the codec's headers after the above. 24 fps at 1 ms
++// ticks becomes 41 ms and 24.417, for which there is no display mode; the mode
++// changed six seconds into the film, once the rate had been measured from the
++// frames shown, and took HDMI and its passthrough audio down. The stated rate
++// also has to be the one FFmpeg guesses (av_guess_frame_rate).
++bool IsAverageMadeUp(const AVStream& stream, const AVRational& guessed)
++{
++  const AVRational& stated = stream.codecpar->framerate;
++  return guessed.num > 0 && guessed.den > 0 && stated.num > 0 && stated.den > 0 &&
++         av_cmp_q(stated, guessed) == 0 &&
++         av_cmp_q(stream.avg_frame_rate, AverageOfMadeUpDurations(stated, stream.time_base)) == 0;
++}
+ } // namespace
+ 
+ std::string CDemuxStreamAudioFFmpeg::GetStreamName()
+@@ -1715,11 +1771,17 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+         if (m_bAVI && pStream->codecpar->codec_id == AV_CODEC_ID_H264)
+           st->bPTSInvalid = true;
+ 
++        st->interlaced = pStream->codecpar->field_order == AV_FIELD_TT ||
++                         pStream->codecpar->field_order == AV_FIELD_BB ||
++                         pStream->codecpar->field_order == AV_FIELD_TB ||
++                         pStream->codecpar->field_order == AV_FIELD_BT;
++
+         AVRational frameRate = av_guess_frame_rate(m_pFormatContext, pStream, nullptr);
+ 
+         // av_guess_frame_rate prefers r_frame_rate, which is the peak rate for VFR
+         // content; average fps is more accurate where the container provides it
+-        if (m_bMatroska && pStream->avg_frame_rate.num > 0 && pStream->avg_frame_rate.den > 0)
++        if (m_bMatroska && pStream->avg_frame_rate.num > 0 && pStream->avg_frame_rate.den > 0 &&
++            (st->interlaced || !IsAverageMadeUp(*pStream, frameRate)))
+           frameRate = pStream->avg_frame_rate;
+ 
+         if (frameRate.num > 0 && frameRate.den > 0)
+@@ -1728,11 +1790,6 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+           st->iFpsScale = frameRate.den;
+         }
+ 
+-        st->interlaced = pStream->codecpar->field_order == AV_FIELD_TT ||
+-                         pStream->codecpar->field_order == AV_FIELD_BB ||
+-                         pStream->codecpar->field_order == AV_FIELD_TB ||
+-                         pStream->codecpar->field_order == AV_FIELD_BT;
+-
+         st->iWidth = pStream->codecpar->width;
+         st->iHeight = pStream->codecpar->height;
+         st->fAspect = SelectAspect(pStream, st->bForcedAspect);

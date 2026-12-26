@@ -664,6 +664,12 @@ impl App {
             board_gate::Press::Cancelled => {
                 self.board_wait_timer.stop();
                 eprintln!("mediabox-tv.board opening cancelled");
+                // Back a second time from a title's page: past the board that
+                // was coming, as it would be from the board itself.
+                if self.route() == Route::Detail {
+                    self.stack.pop();
+                    self.step_back();
+                }
                 return;
             }
             board_gate::Press::Pass => {
@@ -2221,8 +2227,9 @@ impl App {
     fn pointer_click(&mut self, zone: pointer::Zone, index: usize) {
         // The board asked for and not up yet: a click is on the screen it
         // lands on, not a key kept for the board. The wait ends here, so
-        // what the click activates is its own target, and only that.
-        if self.board_gate.cancel() {
+        // what the click activates is its own target, and only that. The way
+        // back is the remote's Back, which ends the wait itself (`act`).
+        if zone != pointer::Zone::Back && self.board_gate.cancel() {
             self.board_wait_timer.stop();
             eprintln!("mediabox-tv.board opening cancelled");
         }
@@ -2752,7 +2759,11 @@ impl App {
     fn output_answered(&mut self, answer: Result<Value, String>) {
         match answer {
             Ok(output) => {
-                follow_output(&output);
+                // Older than what has been heard since: neither followed nor
+                // shown.
+                if !follow_output(&output, false) {
+                    return;
+                }
                 if let Some(status) = self.status.as_mut().and_then(Value::as_object_mut) {
                     status.insert("output".into(), output);
                 }
@@ -2772,7 +2783,9 @@ impl App {
                 trial,
                 trial_seconds,
                 content,
+                as_of,
             } => {
+                let newest = output_heard(as_of);
                 if content {
                     eprintln!("mediabox-tv.output the film's frame rate chose the next mode");
                 }
@@ -2786,7 +2799,14 @@ impl App {
                     );
                     return;
                 }
-                platform::apply_output(setting, trial);
+                if !newest {
+                    // Sent before something already heard. The daemon says what
+                    // is in force, and how long a trial has left
+                    // (`screens::output::Output::load` asks about it).
+                    spawn_output(mediabox_core::Request::OutputStatus);
+                    return;
+                }
+                platform::apply_output(setting, trial, content);
                 if let Some(seconds) = trial_seconds {
                     self.settings.output.trial(seconds);
                     self.output_seconds = (0, false);
@@ -2806,6 +2826,7 @@ impl App {
                 spawn_output(mediabox_core::Request::OutputStatus);
             }
             OutputEvent::Changed => spawn_output(mediabox_core::Request::OutputStatus),
+            OutputEvent::FilmDeciding(now) => platform::film_deciding(now),
         }
     }
 
@@ -3116,6 +3137,12 @@ impl App {
             return;
         }
         mediabox_core::timeline!("board-open", "ready=0 prepare_us={} check_us={}", prepared.as_micros(), (checked - prepared).as_micros());
+        self.await_board();
+    }
+
+    /// The screen on the panel stays until the board's first screen is in,
+    /// or `board_gate::WAIT` is over (`board_settle`).
+    fn await_board(&mut self) {
         self.board_gate.begin(Instant::now());
         self.board_wait_timer.start(slint::TimerMode::SingleShot, board_gate::WAIT, || {
             with_app(|app| {
@@ -3131,9 +3158,12 @@ impl App {
         if !self.board_gate.waiting() {
             return false;
         }
-        let home = matches!(self.route(), Route::Home | Route::Boot);
-        let ready = home && self.board_first_screen();
-        match self.board_gate.settle(ready, deadline, home) {
+        // From the home screen's tile, or by Back from a title's page over a
+        // board that has not been up yet (`back`).
+        let back = self.route() == Route::Detail;
+        let asked = back || matches!(self.route(), Route::Home | Route::Boot);
+        let ready = asked && self.board_first_screen();
+        match self.board_gate.settle(ready, deadline, asked) {
             board_gate::Settle::Idle => false,
             board_gate::Settle::Wait => {
                 self.board_want_art();
@@ -3149,7 +3179,11 @@ impl App {
                 eprintln!("mediabox-tv.board up ready={ready} waited_ms={} keys={}", waited.as_millis(), keys.len());
                 self.board_art_state("up");
                 self.board_up_at = Some(Instant::now());
-                self.open(Route::Media);
+                if back {
+                    self.step_back();
+                } else {
+                    self.open(Route::Media);
+                }
                 for key in keys {
                     self.act(key);
                 }
@@ -6234,6 +6268,20 @@ impl App {
         serde_json::from_value(self.status.as_ref()?.get("audio")?.clone()).ok()
     }
 
+    /// The daemon's whole status, kept. Its account of the display is one more
+    /// in the same order as the others (`follow_output`): older than what has
+    /// been heard, the one kept stays.
+    fn keep_status(&mut self, mut fresh: Value) {
+        if let Some(output) = fresh.get("output")
+            && !follow_output(output, true)
+            && let Some(kept) = self.status.as_ref().and_then(|status| status.get("output")).cloned()
+            && let Some(fresh) = fresh.as_object_mut()
+        {
+            fresh.insert("output".into(), kept);
+        }
+        self.status = Some(fresh);
+    }
+
     fn output_status(&self) -> Option<mediabox_core::OutputStatus> {
         serde_json::from_value(self.status.as_ref()?.get("output")?.clone()).ok()
     }
@@ -8221,7 +8269,7 @@ impl App {
     /// as a notice.
     fn opensubtitles_answered(&mut self, said: String, kept: bool, ticket: Option<u64>, status: Option<Value>) {
         if let Some(status) = status {
-            self.status = Some(status);
+            self.keep_status(status);
         }
         // Only the form that asked, still waiting: not one opened since,
         // nor Stremio's.
@@ -8297,7 +8345,7 @@ impl App {
         let form = self.account.kind == screens::account::Kind::Stremio && self.account.awaits(ticket);
         match answer {
             Ok(status) => {
-                self.status = Some(status);
+                self.keep_status(status);
                 if form {
                     self.account.signed_in(self.status.as_ref(), lost);
                 } else {
@@ -9791,6 +9839,20 @@ impl App {
     }
 
     fn back(&mut self) {
+        // The board under a title's page that came first (back from Kodi):
+        // it goes up whole, as it does from the home screen.
+        if self.route() == Route::Detail
+            && self.stack.below() == Some(Route::Media)
+            && !self.media.presented()
+            && !self.board_first_screen()
+        {
+            self.await_board();
+            return;
+        }
+        self.step_back();
+    }
+
+    fn step_back(&mut self) {
         // What was typed on the sign-in form goes in `paint`, with the
         // panel's copies, whichever way the form is left.
         if self.stack.pop() {
@@ -9888,7 +9950,7 @@ impl App {
                     fresh.insert("fan".into(), kept);
                 }
             }
-            self.status = Some(fresh);
+            self.keep_status(fresh);
         }
         if diagnostics.is_some() {
             self.diag = diagnostics;
@@ -10089,10 +10151,12 @@ impl App {
             next = screens::shelves::hold_viewport(self.media.shown(), next, self.media.row() + 3);
         }
         self.media.set_shelves(next);
-        // Loaded behind the home screen: the first screen's posters are
-        // decoded from disk now, so that opening the board is not waiting
-        // on them.
-        if self.board_prewarmed && matches!(self.route(), Route::Home | Route::Boot) {
+        // Loaded behind the home screen, or behind a title's page before it
+        // was ever up: the first screen's posters are decoded from disk now,
+        // so that opening the board is not waiting on them.
+        if (self.board_prewarmed && matches!(self.route(), Route::Home | Route::Boot))
+            || (self.route() == Route::Detail && !self.media.presented())
+        {
             self.media.sync_artwork(&mut self.images, &self.views);
         }
 
@@ -10145,7 +10209,11 @@ impl App {
         // would to any page they had left for a moment.
         if let Some((kind, id)) = take_kodi_return() {
             eprintln!("mediabox-tv.kodi back from kodi: {kind} {id}");
-            self.open_media();
+            // Under it, and not painted: a board taken to be on the panel is
+            // not given the shelves that come after (`show_board`), and
+            // "İzlemeye devam edin" was missing from it (2026-12-24).
+            self.prepare_media();
+            self.stack.push(Route::Media);
             self.open_detail_for(&state::Item::bare(&kind, &id));
             return;
         }
@@ -11967,7 +12035,7 @@ impl App {
         window.set_account_shifted(account.keys.shifted());
         window.set_account_signed_in(account.session.authenticated);
         window.set_account_who(account.session.email.clone().into());
-        window.set_account_addons(account.session.addons as i32);
+        window.set_account_addons(account.session.addons.map_or(-1, |count| count as i32));
         window.set_account_busy(account.busy);
         window.set_account_notice(account.notice.clone().into());
         window.set_account_submit_label(
@@ -14715,41 +14783,82 @@ fn spawn_output(request: mediabox_core::Request) {
 /// What this process committed, to the daemon. Called by the platform after
 /// every mode set; the daemon takes it for the output and sink the observer
 /// sees, and the web page and `mediaboxctl` read it as the applied state.
+/// One at a time, in the order committed: two commits a frame apart, reported
+/// on threads of their own, could leave the daemon with the earlier one. One
+/// not answered in time does not hold the ones after it: what is on the wire
+/// by then is reported afresh, behind them.
 fn report_output(report: mediabox_core::OwnerReport) {
-    detached("mediabox-tv-output-report", async move {
-        let client = rpc::Client::new(socket_path());
-        if let Err(error) = client.owner_report(&report).await {
-            eprintln!("mediabox-tv.output report failed: {error}");
-        }
+    const REPORT_PATIENCE: Duration = Duration::from_secs(2);
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<mediabox_core::OwnerReport>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<mediabox_core::OwnerReport>();
+        detached("mediabox-tv-output-report", async move {
+            let client = rpc::Client::new(socket_path());
+            while let Ok(report) = receive.recv() {
+                match tokio::time::timeout(REPORT_PATIENCE, client.owner_report(&report)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => eprintln!("mediabox-tv.output report failed: {error}"),
+                    Err(_) => {
+                        eprintln!("mediabox-tv.output report not answered in {} s", REPORT_PATIENCE.as_secs());
+                        let _ = slint::invoke_from_event_loop(platform::report_output_again);
+                    }
+                }
+            }
+        });
+        send
     });
+    let _ = queue.send(report);
+}
+
+/// Notes the daemon's word on the display from `as_of`
+/// (`OutputStatus::as_of`), and says whether it is the newest so far.
+fn output_heard(as_of: u64) -> bool {
+    thread_local! {
+        static NEWEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    NEWEST.with(|newest| {
+        let is = as_of >= newest.get();
+        newest.set(newest.get().max(as_of));
+        is
+    })
 }
 
 /// The daemon's account of the display, followed: the setting it says is in
 /// force here -- the trial's, or the kept one -- is put on the wire when it
 /// is not what is there. A daemon that restarted mid-trial took the trial
 /// back, and this is how the wire hears of it; an `Apply` lost on the way is
-/// made up for the same way.
-fn follow_output(output: &Value) {
+/// made up for the same way. False for an account older than one already
+/// heard, which is not followed. `polled`: see `platform::follow_output`.
+fn follow_output(output: &Value, polled: bool) -> bool {
     let Ok(status) = serde_json::from_value::<mediabox_core::OutputStatus>(output.clone()) else {
-        return;
+        return true;
     };
-    let Some(ours) = platform::identity() else { return };
+    // An event about it may have been missed; one already heard, or an answer
+    // older than it, changes nothing.
+    if let Some(now) = status.deciding {
+        platform::film_deciding(now);
+    }
+    // Asked before a setting that has come since: what it says is in force
+    // no longer is.
+    if !output_heard(status.as_of) {
+        return false;
+    }
+    let Some(ours) = platform::identity() else { return true };
     if status.display.as_ref().and_then(|display| display.identity()) != Some(ours.clone()) {
-        return;
+        return true;
     }
     // A trial first, then a film's frame rate, then what is kept: the same
     // order the daemon puts them on the wire in.
-    let (wanted, trial) = match (&status.trial, &status.content) {
-        (Some(trial), _) => (trial.setting.clone(), Some(trial.id)),
-        (None, Some(content)) => (content.setting.clone(), None),
-        (None, None) => (status.setting.clone(), None),
+    let (wanted, trial, content) = match (&status.trial, &status.content) {
+        (Some(trial), _) => (trial.setting.clone(), Some(trial.id), false),
+        (None, Some(content)) => (content.setting.clone(), None, true),
+        (None, None) => (status.setting.clone(), None, false),
     };
     if wanted.edid_sha256 != ours.edid_sha256 {
-        return;
+        return true;
     }
-    if platform::on_wire() != Some((wanted.clone(), trial)) {
-        platform::apply_output(wanted, trial);
-    }
+    platform::follow_output(wanted, trial, content, polled);
+    true
 }
 
 /// Save a fan curve for the next boot, or `None` to go back to this product's
@@ -14966,32 +15075,47 @@ fn spawn_launch(id: String, name: String) {
     });
 }
 
-/// The machine's own readings, on a slow timer.
+/// The machine's own readings, on a slow timer: one thread for all four.
 ///
-/// One thread for all four answers: they are drawn on the same screens and
-/// asking for them separately would put four round trips a second apart on the
-/// same panel.
+/// Each is asked and shown on its own, so what one of them waits for holds back
+/// no other. `status` goes through the media worker, and shown together with
+/// it the launcher's applications came 30 s after the first frame while the
+/// internet was away (the Plus, 2026-12-24).
 fn spawn_machine_poll() {
-    detached("mediabox-tv-vitals", async move {
-        let client = rpc::Client::new(socket_path());
+    /// One of the readings, asked again and again.
+    async fn each<T: Send + 'static, F: Future<Output = rpc::Result<T>>>(
+        ask: impl Fn(rpc::Client) -> F,
+        show: fn(&mut App, bool, Option<T>),
+    ) {
         loop {
             let asked_at = PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst);
-            let (display, status, diagnostics, kodi) = tokio::join!(
-                client.applications(),
-                client.status(),
-                client.diagnostics(),
-                client.kodi_status(),
-            );
-            let display = display.ok();
-            let status = status.ok();
-            let diagnostics = diagnostics.ok();
-            let kodi = kodi.ok();
+            let era = account_era();
+            let answer = ask(rpc::Client::new(socket_path())).await.ok();
             let _ = slint::invoke_from_event_loop(move || {
+                // Asked under the account before: the status its change was
+                // answered with is newer, and is the one kept.
+                let answer = answer.filter(|_| account_era() == era);
                 let overtaken = asked_at != PANEL_MOVES.load(std::sync::atomic::Ordering::SeqCst);
-                with_app(|app| app.machine_read(overtaken, display, status, diagnostics, kodi));
+                with_app(|app| show(app, overtaken, answer));
             });
             tokio::time::sleep(vitals::EVERY).await;
         }
+    }
+    detached("mediabox-tv-vitals", async move {
+        tokio::join!(
+            each(|client| async move { client.applications().await }, |app, overtaken, display| {
+                app.machine_read(overtaken, display, None, None, None)
+            }),
+            each(|client| async move { client.status().await }, |app, overtaken, status| {
+                app.machine_read(overtaken, None, status, None, None)
+            }),
+            each(|client| async move { client.diagnostics().await }, |app, overtaken, diagnostics| {
+                app.machine_read(overtaken, None, None, diagnostics, None)
+            }),
+            each(|client| async move { client.kodi_status().await }, |app, overtaken, kodi| {
+                app.machine_read(overtaken, None, None, None, kodi)
+            }),
+        );
     });
 }
 

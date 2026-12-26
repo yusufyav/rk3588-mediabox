@@ -384,6 +384,19 @@ Display mode: 3840x2160p24        # 1080p24 film, playing in Kodi
 plane src 1920x1080 -> dst 3840x2160
 ```
 
+A film's mode and its colour go out in one commit, in both players. An HDR
+film's link has another TMDS clock than the interface's, and this driver takes
+HDMI down for that, so a colour sent after the mode is a second drop, with the
+audio sink opening in the middle of it. Kodi names the stream's colour before
+it asks for the mode (`patches/kodi/0015`), from what the container says; its
+renderer asks again at the first picture, and where the two agree the driver,
+comparing content, has nothing to change. Where they do not, the first picture's
+is a change of its own -- of the infoframes under an AV mute, or of the link, as
+the driver decides -- and a container that names no transfer at all leaves HDR
+to the first picture, a second drop as before. The interface's
+player waits for the first picture instead, at most two seconds, and for the
+daemon's matching at most ten; past either, HDR goes by itself.
+
 Kodi's colour comes from the same place (`patches/kodi/0013`): the plan has a
 line per mode, `colour 3840x2160@296703/5500x2250 rgb:8 ycbcr422:10` -- size,
 clock and totals, because 2160p23.976 and 2160p29.97 share a clock and 1080i60
