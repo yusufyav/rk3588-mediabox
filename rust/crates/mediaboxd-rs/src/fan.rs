@@ -29,14 +29,20 @@
 //! with it. A file that is merely absent is skipped. So the file is either the
 //! whole new overlay or the old one, never half of either: it is written beside
 //! the old one, flushed, and renamed over it.
+//!
+//! A box with no device tree has none of this; its fan is [`crate::fan_chip`]'s.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::fan_chip::{self, ChipPaths};
 use crate::staged::{Staged, read_if_there, stage};
-use mediabox_core::{FanBoardFix, FanCurve, FanCurveError, FanStatus};
+use mediabox_core::{
+    FAN_CHIP_DEFAULT, FanBoardFix, FanChipError, FanCurve, FanCurveError, FanPoint, FanProfile,
+    FanStatus, fan_chip_resolve,
+};
 use serde_json::{Value, json};
 
 /// The `user_overlays` entry, and file name, of the curve this module writes.
@@ -69,6 +75,9 @@ pub struct FanPaths {
     /// `/proc/sys/kernel/random/boot_id`: a saved curve is pending until the
     /// boot it was saved in has ended.
     pub boot_id: PathBuf,
+    /// Where a Super I/O chip drives the fan instead, and then the only paths
+    /// used. Never on a board with a device tree.
+    pub chip: Option<ChipPaths>,
 }
 
 impl FanPaths {
@@ -80,6 +89,7 @@ impl FanPaths {
             overlay_dir: "/boot/overlay-user".into(),
             state: "/var/lib/mediabox/fan-curve.json".into(),
             boot_id: "/proc/sys/kernel/random/boot_id".into(),
+            chip: ChipPaths::system(),
         }
     }
 
@@ -93,6 +103,7 @@ impl FanPaths {
             overlay_dir: root.join("boot/overlay-user"),
             state: root.join("var/lib/mediabox/fan-curve.json"),
             boot_id: root.join("proc/sys/kernel/random/boot_id"),
+            chip: None,
         }
     }
 
@@ -105,6 +116,8 @@ impl FanPaths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FanError {
     Invalid(FanCurveError),
+    /// As `Invalid`, by the rules of a chip's own curve.
+    Chip(FanChipError),
     Unavailable(String),
     BootConfig(String),
     Write(String),
@@ -114,7 +127,7 @@ impl FanError {
     /// The control plane's error code for it.
     pub fn code(&self) -> &'static str {
         match self {
-            FanError::Invalid(_) => "FAN_CURVE_INVALID",
+            FanError::Invalid(_) | FanError::Chip(_) => "FAN_CURVE_INVALID",
             FanError::Unavailable(_) => "FAN_UNAVAILABLE",
             FanError::BootConfig(_) => "FAN_BOOT_CONFIG",
             FanError::Write(_) => "FAN_WRITE_ERROR",
@@ -126,6 +139,7 @@ impl std::fmt::Display for FanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FanError::Invalid(error) => write!(f, "{error}"),
+            FanError::Chip(error) => write!(f, "{error}"),
             FanError::Unavailable(why) | FanError::BootConfig(why) | FanError::Write(why) => {
                 write!(f, "{why}")
             }
@@ -156,6 +170,48 @@ impl FanController {
         status(&self.paths)
     }
 
+    /// What a request asks for, as a curve of this box's.
+    pub fn resolve(
+        &self,
+        profile: FanProfile,
+        points: Option<Vec<FanPoint>>,
+    ) -> Result<FanCurve, FanError> {
+        match self.paths.chip {
+            Some(_) => fan_chip_resolve(profile, points).map_err(FanError::Chip),
+            None => FanCurve::resolve(profile, points).map_err(FanError::Invalid),
+        }
+    }
+
+    /// Whether a chip drives the fan and a curve is live at once: then
+    /// [`FanController::start_chip`] is the daemon's start of it, and
+    /// [`FanController::seed_default`] is not.
+    pub fn on_chip(&self) -> bool {
+        self.paths.chip.is_some()
+    }
+
+    /// Blocks until the chip's driver is there or has been waited for long
+    /// enough, then puts the saved curve back, or gives the default to a box
+    /// nobody has chosen one on.
+    pub fn start_chip(&self) {
+        if let Some(chip) = &self.paths.chip {
+            fan_chip::start(chip, |step| {
+                let _writing = self.writing.lock().expect("fan write mutex");
+                step();
+            });
+        }
+    }
+
+    /// Blocks for good: each time the chip's driver is loaded again, the saved
+    /// curve goes back in, as at the start.
+    pub fn follow_chip(&self, events: &mediabox_platform::observer::Uevents) {
+        if let Some(chip) = &self.paths.chip {
+            fan_chip::follow(chip, events, |step| {
+                let _writing = self.writing.lock().expect("fan write mutex");
+                step();
+            });
+        }
+    }
+
     /// Save a curve for the next boot.
     ///
     /// Both files, and a copy of the overlay to go back to, are written out
@@ -166,6 +222,10 @@ impl FanController {
     /// boot loads. Saving the curve that is already saved writes nothing, and
     /// so does not make a reboot pending.
     pub fn set(&self, curve: FanCurve) -> Result<FanStatus, FanError> {
+        if let Some(chip) = &self.paths.chip {
+            let _writing = self.writing.lock().expect("fan write mutex");
+            return fan_chip::set(chip, curve);
+        }
         // Checked here whatever the caller checked: this is the function that
         // writes the boot configuration.
         curve.validate().map_err(FanError::Invalid)?;
@@ -231,7 +291,15 @@ impl FanController {
     /// It is saved like any other curve: the same overlay file, nothing else.
     /// The Plus's carrier fix is a different file with a different job and
     /// is not touched, and neither is `user_overlays`.
+    ///
+    /// Where a chip drives the fan, [`FAN_CHIP_DEFAULT`], at once. The
+    /// firmware's own curve is a choice like the others there, not this.
     pub fn reset(&self) -> Result<FanStatus, FanError> {
+        if let Some(chip) = &self.paths.chip {
+            let _writing = self.writing.lock().expect("fan write mutex");
+            let curve = fan_chip_resolve(FAN_CHIP_DEFAULT, None).map_err(FanError::Chip)?;
+            return fan_chip::set(chip, curve);
+        }
         let status = self.set(FanCurve::product_default())?;
         eprintln!("mediaboxd.fan curve reset to the product default");
         Ok(status)
@@ -345,7 +413,7 @@ fn soc_temperature(sys: &Path) -> Option<f64> {
     Some(millicelsius as f64 / 1000.0)
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     Some(
         text.trim_matches(|c: char| c.is_whitespace() || c == '\0')
@@ -411,6 +479,9 @@ fn user_overlays(boot_env: &Path) -> Vec<String> {
 /// The one reading of it: the settings screen, the control client and the
 /// diagnostics snapshot all come through here.
 pub fn status(paths: &FanPaths) -> FanStatus {
+    if let Some(chip) = &paths.chip {
+        return fan_chip::status(chip);
+    }
     let board = read_trimmed(&paths.model).filter(|model| !model.is_empty());
     let temperature_c = soc_temperature(&paths.sys);
     let Some(fan) = discover(&paths.sys) else {
@@ -518,13 +589,14 @@ pub fn status(paths: &FanPaths) -> FanStatus {
         boot_config_ready: boot_loads_curve(paths),
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         error: None,
+        chip: None,
     }
 }
 
 /// The diagnostics snapshot's fan section: the same reading, in the snapshot's
 /// own spelling.
 pub fn diagnostics(status: &FanStatus) -> Value {
-    json!({
+    let mut section = json!({
         "available": status.available,
         "temperatureC": status.temperature_c,
         "pwm": status.pwm,
@@ -539,7 +611,14 @@ pub fn diagnostics(status: &FanStatus) -> Value {
         "pendingReboot": status.pending_reboot,
         "warning": status.warning,
         "error": status.error,
-    })
+    });
+    if let Some(chip) = &status.chip {
+        // The chip has no steps; its own numbers are below.
+        section["coolingLevels"] = Value::Null;
+        section["rpm"] = json!(status.rpm);
+        section["chip"] = json!(chip);
+    }
+    section
 }
 
 // ---------------------------------------------------------- the saved curve

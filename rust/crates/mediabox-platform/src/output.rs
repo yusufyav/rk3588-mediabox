@@ -149,6 +149,7 @@ fn link(sink: &SinkVideo, source: &SourceCaps) -> OutputLink {
         source_max_khz: source.max_tmds_khz,
         source_max_bits: source.max_bpc,
         source_hdr10: source.hdr10,
+        hdr_film_resizes: source.hdr_film_resizes,
         source_profile: String::new(),
     }
 }

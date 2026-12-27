@@ -1,0 +1,56 @@
+From: MediaBox
+Subject: af_lavcac3enc: pass compressed audio on instead of failing on it
+
+The product starts the player with --audio-spdif and this filter together: a
+source the receiver takes is sent as it is, any other multichannel one is
+encoded. The filter lets what it does not encode through (minch), but only
+after its input conversion, and that knows the encoder's PCM formats alone. An
+AC-3 source passed through as spdif-ac3 failed there:
+
+  unsupported conversion: spdif-ac3 -> floatp
+  Disabling filter lavcac3enc.00 because it has failed.
+
+and the frame that failed was lost. Look at the frame before the conversion.
+
+Only an Intel build has this patch (scripts/intel/build.sh).
+--- a/audio/filter/af_lavcac3enc.c
++++ b/audio/filter/af_lavcac3enc.c
+@@ -67,7 +67,8 @@
+ struct priv {
+     struct f_opts *opts;
+ 
+-    struct mp_pin *in_pin;
++    struct mp_pin *conv_pin; // to the conversion for the encoder
++    struct mp_pin *in_pin;   // from it
+     struct mp_aframe *cur_format;
+     struct mp_aframe *in_frame;
+     struct mp_aframe_pool *out_pool;
+@@ -164,6 +165,19 @@
+     if (!mp_pin_in_needs_data(f->ppins[1]))
+         return;
+ 
++    // Compressed audio is passed through before the conversion, which can only
++    // refuse it.
++    if (mp_pin_can_transfer_data(s->conv_pin, f->ppins[0])) {
++        struct mp_frame input = mp_pin_out_read(f->ppins[0]);
++        if (input.type == MP_FRAME_AUDIO &&
++            af_fmt_is_spdif(mp_aframe_get_format(input.data)))
++        {
++            mp_pin_in_write(f->ppins[1], input);
++            return;
++        }
++        mp_pin_in_write(s->conv_pin, input);
++    }
++
+     bool err = true;
+     struct mp_aframe *out = NULL;
+     AVPacket *pkt = s->lavc_pkt;
+@@ -392,7 +406,7 @@
+     // At least currently, the AC3 encoder doesn't export sample rates.
+     mp_autoconvert_add_srate(conv, 48000);
+ 
+-    mp_pin_connect(conv->f->pins[0], f->ppins[0]);
++    s->conv_pin = conv->f->pins[0];
+ 
+     struct mp_filter *fs = mp_fixed_aframe_size_create(f, AC3_FRAME_SIZE, true);
+     if (!fs)

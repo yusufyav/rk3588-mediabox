@@ -1,5 +1,6 @@
 use crate::output::Output;
 use crate::fan::FanController;
+use crate::held_film::HeldFilm;
 use crate::kodi::KodiClient;
 use crate::leds::LedController;
 use crate::lifecycle::{ApplicationManager, KodiLifecycle, SurfaceManager};
@@ -279,9 +280,9 @@ impl AppState {
             }
             Request::FanStatus => Response::success(self.fan.status()),
             Request::FanCurveSet { profile, points } => {
-                match mediabox_core::FanCurve::resolve(profile, points) {
+                match self.fan.resolve(profile, points) {
                     Ok(curve) => fan_result(self.fan.set(curve)),
-                    Err(error) => Response::failure("FAN_CURVE_INVALID", error.to_string()),
+                    Err(error) => Response::failure(error.code(), error.to_string()),
                 }
             }
             Request::FanCurveReset => fan_result(self.fan.reset()),
@@ -1072,6 +1073,7 @@ impl AppState {
             },
             ac3_encode: if timed { None } else { plan.ac3_encode },
             language: Some(self.subtitles.preferences().audio_language()),
+            hdr_formats: self.output.hdr_film_formats(),
         }
     }
 
@@ -1087,6 +1089,10 @@ impl AppState {
         if url.is_none() && stream.is_none() {
             return Response::failure("INVALID_REQUEST", "url veya stream alanı gerekli");
         }
+        // Where a film is held for its display, the one playing now leaves its
+        // own to this one: opened before the start, which calls off another
+        // that is still being opened and has the same to leave.
+        let mut opening = self.output.hdr_film_formats().is_some().then(|| self.output.film_opening());
         let starting = self.playback.begin_start();
         // The source column's mark of the stream, kept once it plays.
         let played = stream.as_ref().and_then(|stream| stream.get("playedKey")).cloned();
@@ -1094,10 +1100,33 @@ impl AppState {
         self.stop_here(crate::playback::Intent::Replace).await;
         self.stop_film_sessions().await;
 
-        let created = self
-            .media
-            .session_start_here(url.as_deref(), stream, start_seconds, &self.here_audio())
-            .await;
+        let here = self.here_audio();
+        // The display is set for the film's colours before it is let go
+        // (`follow_held_film`).
+        let own_colours = here.hdr_formats.is_some();
+        let again = here.hdr_formats.as_ref().is_some_and(Vec::is_empty).then(|| stream.clone());
+        let mut created =
+            while_opening(&mut opening, &starting, self.media.session_start_here(url.as_deref(), stream, start_seconds, &here))
+                .await;
+        // Refused for its HDR while the display had not been read: asked again
+        // if it has been since, and otherwise that is what is said. Only a
+        // profile that leaves HDR to the display gives that reason.
+        if let (Some(stream), Err(error)) = (again, &created)
+            && error.to_string().contains("HDR_FORMAT_UNSUPPORTED")
+            && !starting.called_off()
+        {
+            let here = self.here_audio();
+            if here.hdr_formats.as_ref().is_some_and(|formats| !formats.is_empty()) {
+                let asked = self.media.session_start_here(url.as_deref(), stream, start_seconds, &here);
+                created = while_opening(&mut opening, &starting, asked).await;
+            }
+        }
+        if let Err(error) = &created
+            && error.to_string().contains("HDR_FORMAT_UNSUPPORTED")
+            && !self.output.display_read()
+        {
+            return Response::failure("DISPLAY_NOT_READ", DISPLAY_NOT_READ);
+        }
         let session = match created {
             Ok(value) => value,
             Err(error) => {
@@ -1157,6 +1186,7 @@ impl AppState {
             title: title.filter(|title| !title.trim().is_empty()),
             duration: duration_seconds.filter(|seconds| *seconds > 0),
         };
+        let kept = own_colours.then(|| playing.clone());
         let display_sync = self.output.display_sync();
         let audio_track = player_audio_track(&session);
         // Said before the player runs: its first picture, and that picture's
@@ -1166,6 +1196,9 @@ impl AppState {
             .player
             .start(&local, start_seconds, playing, display_sync, audio_track, None, |film| {
                 deciding = Some(self.output.film_deciding(film));
+                if let Some(opening) = opening.as_mut() {
+                    opening.numbered();
+                }
             })
             .await
         {
@@ -1197,14 +1230,43 @@ impl AppState {
             self.player.film(),
             None,
         ));
-        tokio::spawn(follow_film(
-            Arc::clone(&self.player),
-            Arc::clone(&self.output),
-            deciding.as_ref().map_or_else(|| self.player.film(), crate::output::FilmDeciding::film),
-            None,
-            probed_rate(&session),
-            deciding,
-        ));
+        if let Some(kept) = kept
+            && let Some(deciding) = deciding.take()
+        {
+            let told = crate::held_film::told(&session);
+            let record = crate::film_record::FilmRecord {
+                url: local,
+                film: deciding.film(),
+                playing: film,
+                session_id: session_id.clone(),
+                source,
+                origin: kept.origin().unwrap_or_default().to_string(),
+                title: kept.title,
+                duration: kept.duration,
+                position: start_seconds,
+                watch: subtitle_watch.clone(),
+                display_sync,
+                told: told.curve.map(str::to_string),
+                matrix: told.matrix,
+                dvb_hlg: told.dvb_hlg,
+                probed: probed_rate(&session),
+                held: true,
+                shown: None,
+            };
+            tokio::spawn(crate::held_film::follow_held_film(
+                HeldFilm::new(Arc::clone(&self.player), Arc::clone(&self.output), deciding, opening.take(), record),
+                Arc::clone(&self.playback),
+            ));
+        } else {
+            tokio::spawn(follow_film(
+                Arc::clone(&self.player),
+                Arc::clone(&self.output),
+                deciding.as_ref().map_or_else(|| self.player.film(), crate::output::FilmDeciding::film),
+                None,
+                probed_rate(&session),
+                deciding,
+            ));
+        }
         self.subtitles
             .begin(self.player.film(), session_id.clone(), subtitle_watch, duration_seconds);
         Response::success(json!({
@@ -1213,6 +1275,95 @@ impl AppState {
             "sessionId": session_id,
             "startSeconds": start_seconds,
         }))
+    }
+
+    /// At start, before anybody is served: the film a daemon before this one
+    /// left playing, taken up where it is -- its picture, its sound and Back
+    /// go on, and the display stays as it was set for it. True when there is
+    /// one: the interface then has the display already.
+    ///
+    /// Only on a source whose display is set for each film
+    /// (`OutputLink::hdr_film_resizes`): there the kept setting, put back
+    /// under a film nobody remembers, takes its picture away.
+    pub async fn adopt_film(&self) -> bool {
+        // No board does: not so much as a file is looked for there.
+        if !cfg!(target_arch = "x86_64") {
+            return false;
+        }
+        let stack = mediabox_platform::Stack::discover(&mediabox_platform::Roots::system());
+        stack.source.caps.hdr_film_resizes && self.take_up(self.player.records().read()).await
+    }
+
+    pub(crate) async fn take_up(&self, record: Option<crate::film_record::FilmRecord>) -> bool {
+        let record = match record {
+            Some(record) if self.player.plays(&record.url).await => record,
+            other => {
+                self.lost_film(other).await;
+                return false;
+            }
+        };
+        let (film, playing) = (record.film, record.playing);
+        eprintln!("mediaboxd-rs: film {film}: playing since before this start; taken up, held={}", record.held);
+        self.player.adopt(&record).await;
+        if let Some(shown) = record.shown {
+            self.output.film_adopted(film, shown.hdr, shown.cadence);
+        }
+        let position = self.player.position().await.unwrap_or(record.position);
+        self.playback.adopt(playing, crate::playback::Start {
+            player: crate::playback::PlayerKind::Here,
+            content: crate::playback::Content::Film {
+                watch: record.watch.clone(),
+                session: Some(record.session_id.clone()),
+            },
+            duration: record.duration,
+            position,
+        });
+        tokio::spawn(crate::playback::follow_mpv(
+            Arc::clone(&self.playback),
+            Arc::clone(&self.player),
+            playing,
+            film,
+            None,
+        ));
+        let (session, watch, duration) = (record.session_id.clone(), record.watch.clone(), record.duration);
+        if record.held {
+            self.subtitles.begin(film, session, watch, duration);
+        } else {
+            self.subtitles.adopt(film, session, watch, duration);
+        }
+        tokio::spawn(crate::held_film::follow_held_film(
+            HeldFilm::taken_up(Arc::clone(&self.player), Arc::clone(&self.output), record),
+            Arc::clone(&self.playback),
+        ));
+        true
+    }
+
+    /// The player a daemon before this one left, where its film cannot be
+    /// taken up: there is no record of it, or another film's, or it does not
+    /// answer. Nobody could follow it or stop it later, so it does not stay,
+    /// whether it answers or not; whoever watched is told, and the worker's
+    /// sessions are let go.
+    async fn lost_film(&self, record: Option<crate::film_record::FilmRecord>) {
+        if self.player.unit_lives().await {
+            // Its own word first; the record's only for one that is silent.
+            let address = self.player.property("path").await;
+            let number = match self.player.film_number().await {
+                None if address.is_none() => record.as_ref().map(|record| record.playing),
+                said => said,
+            };
+            eprintln!("mediaboxd-rs: a player nobody follows is running (film {number:?}); stopped");
+            self.player.stop().await;
+            if let Some(number) = number {
+                self.playback.lost(number, "Denetim hizmeti yeniden başladı ve film sürdürülemedi.");
+            }
+            if let Some(session) = address.as_ref().and_then(Value::as_str).and_then(proxy_session) {
+                self.stop_session(&session).await;
+            }
+        }
+        if let Some(record) = record {
+            self.stop_session(&record.session_id).await;
+        }
+        self.player.records().clear();
     }
 
     /// Live channel `epoch` (`service_id`) opened in the player: its display
@@ -1843,6 +1994,13 @@ fn is_proxy_address(address: &str) -> bool {
     reqwest::Url::parse(address)
         .map(|parsed| parsed.path().starts_with("/media/session/"))
         .unwrap_or(false)
+}
+
+/// The session one of those addresses is of.
+fn proxy_session(address: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(address).ok()?;
+    let id = parsed.path().strip_prefix("/media/session/")?.split('/').next()?;
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// A media session's id, as the core names it.
@@ -2499,6 +2657,7 @@ mod tests {
                 card_id: "rockchiphdmi0".into(),
                 card_index: Some(1),
                 pcm: "hdmi:CARD=rockchiphdmi0,DEV=0".into(),
+                pcm_device: None,
                 bitstream: true,
                 connector: Some("HDMI-A-1".into()),
                 display: true,
@@ -2807,6 +2966,7 @@ mod tests {
             passthrough: vec!["ac3".into()],
             ac3_encode: Some(mediabox_core::Ac3Encode { kbps: None, min_channels: 3 }),
             language: Some("tr".into()),
+            hdr_formats: None,
         };
         let _ = media.session_start_here(Some("https://debrid.example/a.mkv"), None, 0, &here).await;
         let _ = media
@@ -3279,6 +3439,7 @@ mod tests {
             card_id: "rockchiphdmi1".into(),
             card_index: Some(2),
             pcm: "hdmi:CARD=rockchiphdmi1,DEV=0".into(),
+            pcm_device: None,
             bitstream: false,
             connector: Some("HDMI-A-2".into()),
             display: true,
@@ -3294,6 +3455,7 @@ mod tests {
             card_id: "bluealsa".into(),
             card_index: None,
             pcm: "bluealsa:DEV=20:AF:1B:19:E8:D2,PROFILE=a2dp".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,
@@ -3731,6 +3893,29 @@ fn called_off_live(rid: u64, at: &str) -> Response {
     called_off()
 }
 
+/// `work`, a step of opening a film, with the display kept for that film
+/// (`Output::film_opening`) -- until the opening is called off: Back is
+/// answered then, not when the step is over.
+async fn while_opening<T>(
+    opening: &mut Option<crate::output::Opening>,
+    starting: &crate::playback::Starting<'_>,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    while let Some(open) = opening.as_mut() {
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        if starting.called_off() {
+            *opening = None;
+        } else {
+            open.say();
+        }
+    }
+    work.await
+}
+
 pub(crate) async fn rematch_live(
     player: &PlayerManager,
     output: &crate::output::Output,
@@ -4045,6 +4230,10 @@ fn probed_rate(session: &Value) -> Option<f64> {
         .or_else(|| tracks.first())?;
     track.get("fps")?.as_f64()
 }
+
+/// Said when an HDR film is refused and no display has been read.
+const DISPLAY_NOT_READ: &str =
+    "Bu kaynak HDR; bağlı ekranın HDR gösterip göstermediği henüz okunamadı. Ekran açıkken yeniden deneyin.";
 
 /// The display for the length of one film: matched to its frame rate before a
 /// frame moves, and put back when it ends.

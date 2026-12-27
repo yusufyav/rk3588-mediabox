@@ -83,6 +83,10 @@ pub enum Want {
     /// The devices changed (a headset came or went): the setting's plan on
     /// the devices found now, if it names another device.
     Route,
+    /// The display is on another output, or takes other sound there
+    /// ([`follow_display`]): the plan on the devices found now, if it opens
+    /// another PCM or sends other formats, but never one with no device.
+    Display,
 }
 
 /// A change not made, and what that left.
@@ -205,6 +209,9 @@ pub struct Audio {
     /// interface's requests, the volume keys and the headsets' coming and
     /// going alike.
     changes: tokio::sync::Mutex<()>,
+    /// The machine's outputs share one sound card, as the platform's last
+    /// discovery had it ([`follow_display`]).
+    shared_card: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Audio {
@@ -227,6 +234,7 @@ impl Audio {
             route: Mutex::new(None),
             fault: Mutex::new(None),
             changes: tokio::sync::Mutex::new(()),
+            shared_card: Default::default(),
         }
     }
 
@@ -254,11 +262,14 @@ impl Audio {
     /// card the plan names.
     pub fn system() -> Self {
         let roots = mediabox_platform::Roots::system();
-        Self::new(
+        let shared_card = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let found_shared = std::sync::Arc::clone(&shared_card);
+        let audio = Self::new(
             roots.state("audio.json"),
             move || {
                 let roots = mediabox_platform::Roots::system();
                 let platform = mediabox_platform::Platform::discover();
+                found_shared.store(!platform.stack().device_tree, std::sync::atomic::Ordering::Relaxed);
                 let mut found = mediabox_platform::sound::devices(
                     &platform,
                     &roots,
@@ -268,7 +279,14 @@ impl Audio {
                 found
             },
             set_softvol,
-        )
+        );
+        Self { shared_card, ..audio }
+    }
+
+    /// Whether the outputs share one sound card. Known once the devices were
+    /// looked for; false until then.
+    pub fn shared_card(&self) -> bool {
+        self.shared_card.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn setting(&self) -> AudioSetting {
@@ -402,10 +420,20 @@ impl Audio {
                 }
                 (wanted, Say::HeadsetOwn)
             }
-            Want::Route => {
+            Want::Route | Want::Display => {
                 let after = mediabox_core::audio::plan(&kept, &devices);
+                if want == Want::Display && after.device.is_none() {
+                    // Not "nothing to change": the display is there, and is
+                    // to be looked for again ([`follow_display`]).
+                    return Err(ChangeError::NotApplied("ekranın ses aygıtı henüz bulunamadı".into()));
+                }
                 let id = |plan: &AudioPlan| plan.device.as_ref().map(|device| device.id.clone());
-                if id(&after) == id(&before) {
+                // The level is not the route's, and moves nothing here.
+                let same_sound = || {
+                    let pcm = |plan: &AudioPlan| plan.device.as_ref().map(|device| device.pcm.clone());
+                    pcm(&after) == pcm(&before) && after.passthrough == before.passthrough && after.ac3_encode == before.ac3_encode
+                };
+                if id(&after) == id(&before) && (want == Want::Route || same_sound()) {
                     return Ok(None);
                 }
                 return Ok(Some(Resolved { wanted: kept.clone(), kept, before, after, say: Say::Level }));
@@ -573,12 +601,11 @@ fn set_softvol(plan: &AudioPlan) {
         // Not there yet: softvol makes its control on the first stream
         // through it. One stream of nothing -- a card busy with a film
         // already has one -- and again.
-        let dev = device.pcm.rsplit_once("DEV=").map(|(_, n)| n).unwrap_or("0");
         let _ = std::process::Command::new("/usr/bin/aplay")
             .args([
                 "-q",
                 "-D",
-                &format!("mediabox_volume:CARD={},DEV={dev}", device.card_id),
+                &device.volume_pcm(),
                 "-t",
                 "raw",
                 "-f",
@@ -690,20 +717,107 @@ fn headset_level(line: &str) -> Option<(String, u8)> {
 /// -- and the next coming or going of a headset, or the next channel
 /// started or changed, tries it again.
 pub async fn reroute(audio: &std::sync::Arc<Audio>, player: &dyn PlanTaker, kodi: &crate::kodi::KodiClient) {
+    reroute_as(audio, player, kodi, Want::Route, &mut None).await;
+}
+
+/// [`reroute`] for `want`; false when the route wanted was not taken. Why not
+/// is logged when it is not what `said` holds, the last try's.
+async fn reroute_as(
+    audio: &std::sync::Arc<Audio>,
+    player: &dyn PlanTaker,
+    kodi: &crate::kodi::KodiClient,
+    want: Want,
+    said: &mut Option<String>,
+) -> bool {
     let label = |plan: &AudioPlan| plan.device.as_ref().map(|d| d.label.clone()).unwrap_or_else(|| "yok".into());
-    match audio.change(player, Want::Route).await {
-        Ok(None) => {}
+    let why = match audio.change(player, want).await {
+        Ok(None) => None,
         Ok(Some(change)) => {
             eprintln!("mediaboxd.audio route: {} -> {}", label(&change.before), label(&change.after));
             kodi_follow(kodi, &change.after).await;
             let restore = std::sync::Arc::clone(audio);
             let _ = tokio::task::spawn_blocking(move || restore.restore()).await;
+            None
         }
-        Err(ChangeError::Failed(why)) => eprintln!("mediaboxd.audio route: yeni yol uygulanamadı, ses durumu bilinmiyor: {why}"),
+        Err(ChangeError::Failed(why)) => Some(format!("ses durumu bilinmiyor: {why}")),
         Err(error) => {
             let in_force = audio.active_device().map(|d| d.label).unwrap_or_else(|| "yok".into());
-            eprintln!("mediaboxd.audio route: yeni yol uygulanamadı, ses {in_force} üzerinde kaldı: {}", error.message());
+            Some(format!("ses {in_force} üzerinde kaldı: {}", error.message()))
         }
+    };
+    if let Some(why) = &why
+        && said.as_ref() != Some(why)
+    {
+        eprintln!("mediaboxd.audio route: yeni yol uygulanamadı, {why}");
+    }
+    *said = why;
+    said.is_none()
+}
+
+/// Sound follows the television from one HDMI output to the other.
+///
+/// The route is worked out when the daemon starts and moved when a headset
+/// comes or goes; a television moved to the box's other output while it runs
+/// left the sound on the empty one (an N150, 2026-12-26). At every word from
+/// the display observer while the display has a sound of its own, the route
+/// in force is held against it, and worked out again when it is another
+/// device's. What is compared is the route, not what was tried last: a player
+/// that did not take the new one is asked again, and a display that went and
+/// came back is looked at anew. On the same output the sound may be another's
+/// too -- a receiver that takes other formats, the same sink on another PCM --
+/// so at each change of the display the plan is looked at as well; one not
+/// taken then waits for the next change, not to stop the sound over and over.
+/// While the display has no sound of its own, or
+/// has gone by the time it is looked for, the route in force stands
+/// (`Want::Display`).
+pub async fn follow_display(
+    audio: std::sync::Arc<Audio>,
+    player: std::sync::Arc<crate::player::PlayerManager>,
+    kodi: std::sync::Arc<crate::kodi::KodiClient>,
+    output: std::sync::Arc<crate::output::Output>,
+) {
+    /// Between tries of a route the player did not take, or whose device was
+    /// not found yet, twice as long each time, for a change nothing else will
+    /// be heard about.
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+    const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut events = output.subscribe();
+    let mut retry = None;
+    let mut said = None;
+    let mut look = true;
+    loop {
+        let tied = output
+            .status()
+            .display
+            .filter(|display| display.audio.device.is_some())
+            .and_then(|display| display.transmitter);
+        let here = tied.is_some();
+        let elsewhere = tied.is_some_and(|transmitter| {
+            audio.active_device().is_none_or(|device| device.id != format!("display:{transmitter}"))
+        });
+        if !elsewhere {
+            said = None;
+        }
+        retry = if elsewhere && !reroute_as(&audio, &*player, &kodi, Want::Display, &mut said).await {
+            Some(retry.map_or(RETRY, |last: std::time::Duration| (last * 2).min(RETRY_MAX)))
+        } else {
+            if !elsewhere && here && look {
+                reroute_as(&audio, &*player, &kodi, Want::Display, &mut said).await;
+            }
+            None
+        };
+        let word = async {
+            match retry {
+                Some(wait) => tokio::time::timeout(wait, events.recv()).await.ok(),
+                None => Some(events.recv().await),
+            }
+        };
+        use tokio::sync::broadcast::error::RecvError;
+        look = match word.await {
+            Some(Err(RecvError::Closed)) => return,
+            Some(Ok(mediabox_core::OutputEvent::Changed) | Err(RecvError::Lagged(_))) => true,
+            _ => false,
+        };
     }
 }
 
@@ -940,8 +1054,7 @@ async fn kodi_follow(kodi: &crate::kodi::KodiClient, plan: &AudioPlan) {
     let pcm = if bluetooth {
         "mediabox_bluetooth".to_string()
     } else {
-        let dev = device.pcm.rsplit_once("DEV=").map(|(_, n)| n).unwrap_or("0");
-        format!("mediabox_volume:CARD={},DEV={dev}", device.card_id)
+        device.volume_pcm()
     };
     if bluetooth {
         let _ = set("audiooutput.passthrough", json!(false)).await;
@@ -977,6 +1090,7 @@ mod tests {
             card_id: "rockchiphdmi1".into(),
             card_index: Some(2),
             pcm: "hdmi:CARD=rockchiphdmi1,DEV=0".into(),
+            pcm_device: None,
             bitstream: true,
             connector: Some("HDMI-A-2".into()),
             display: true,
@@ -1109,6 +1223,7 @@ mod tests {
             card_id: "bluealsa".into(),
             card_index: None,
             pcm: "bluealsa:DEV=20:AF:1B:19:E8:D2,PROFILE=a2dp".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,
@@ -1146,6 +1261,7 @@ mod tests {
             card_id: "bluealsa".into(),
             card_index: None,
             pcm: "bluealsa:DEV=20:AF:1B:19:E8:D2,PROFILE=a2dp".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,
@@ -1230,6 +1346,7 @@ mod tests {
             card_id: "bluealsa".into(),
             card_index: None,
             pcm: "bluealsa:DEV=20:AF:1B:19:E8:D2,PROFILE=a2dp".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,

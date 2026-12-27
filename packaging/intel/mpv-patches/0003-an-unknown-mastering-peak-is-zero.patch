@@ -1,0 +1,44 @@
+From: MediaBox
+Subject: vo_mediabox: a PQ film without mastering metadata has no known peak
+
+mpv fills in a peak the stream does not give, for its own tone mapping
+(video/mp_image.c, mp_image_params_guess_csp: the transfer's nominal range,
+10000 cd/m2 for PQ). Sent on, it told the television that the film was
+mastered on a 10000 cd/m2 display, with every other field zero; measured on
+the EQ14 on 2026-12-27.
+
+CTA-861 sends the ST 2086 fields (Data Bytes 3-22: primaries, white point,
+maximum and minimum luminance) as zero when the source does not have them.
+
+mpv's value is told from a stream's by the rest of ST 2086 being absent and
+the peak being exactly the nominal one. MaxCLL and MaxFALL are fields of
+their own and are sent as they are.
+
+Only an Intel build has this patch (scripts/intel/build.sh).
+--- a/video/out/vo_mediabox.c
++++ b/video/out/vo_mediabox.c
+@@ -708,7 +708,14 @@
+     put16(message + 24, cie(hdr->prim.white.x));
+     put16(message + 26, cie(hdr->prim.white.y));
+     /* The infoframe carries the peak in cd/m² and the floor in 0.0001 cd/m². */
+-    put16(message + 28, clamp16(hdr->max_luma));
++    uint16_t peak = clamp16(hdr->max_luma);
++    static const uint8_t none[16];
++    /* mpv's own nominal peak, not the film's: unknown, which is 0. */
++    if (eotf == 2 && peak == 10000 && !clamp16(hdr->min_luma * 10000.0f) &&
++        memcmp(message + 12, none, sizeof(none)) == 0)
++        peak = 0;
++
++    put16(message + 28, peak);
+     put16(message + 30, clamp16(hdr->min_luma * 10000.0f));
+     put16(message + 32, clamp16(hdr->max_cll));
+     put16(message + 34, clamp16(hdr->max_fall));
+@@ -717,7 +724,7 @@
+         MP_WARN(vo, "HDR bilgisi gönderilemedi\n");
+     else
+         MP_VERBOSE(vo, "HDR bilgisi: eotf %u, tepe %u cd/m2, maxcll %u\n",
+-                   eotf, clamp16(hdr->max_luma), clamp16(hdr->max_cll));
++                   eotf, peak, clamp16(hdr->max_cll));
+ }
+
+ static int reconfig(struct vo *vo, struct mp_image *img)

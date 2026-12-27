@@ -87,6 +87,17 @@ const SDR_TRANSFERS: [&str; 6] = [
     "bt2020-12",
 ];
 
+/// The format whose samples the panel would be shown, where the profile does
+/// not carry it: the picture is in the wrong colours, and nothing here maps
+/// it, so it is no risk to rank low but a source this profile cannot play.
+fn base_layer_unsupported(base: HdrFormat, facts: Vec<(&'static str, serde_json::Value)>) -> Reason {
+    r::blocking(
+        r::HDR_FORMAT_UNSUPPORTED,
+        format!("the base layer is {}, which this profile does not carry", base.value()),
+        facts,
+    )
+}
+
 struct DvOutcome {
     verdict: VideoVerdict,
     notes: Vec<Reason>,
@@ -104,11 +115,30 @@ struct DvOutcome {
 fn dolby_vision_decision(track: &VideoTrack, profile: &CapabilityProfile) -> DvOutcome {
     let dv = track.dolby_vision.clone().unwrap_or_default();
     let mut notes = Vec::new();
-    let risky = |notes: Vec<Reason>| DvOutcome {
-        verdict: VideoVerdict::Risky,
-        notes,
-        hdr: HdrFormat::DolbyVision,
-        prefer_alternative: true,
+    // Nothing to show it by for certain. What its samples are is still known
+    // for Profile 5 (PQ) and where the base layer is tagged; a profile that
+    // carries no such picture shows it wrong in any case.
+    let transfer = track.color_transfer.as_deref().unwrap_or("").to_lowercase();
+    let samples = match transfer.as_str() {
+        _ if dv.profile == Some(5) => Some(HdrFormat::Hdr10),
+        "smpte2084" => Some(HdrFormat::Hdr10),
+        "arib-std-b67" => Some(HdrFormat::Hlg),
+        _ => None,
+    };
+    let risky = |mut notes: Vec<Reason>| {
+        let refused = samples.filter(|format| !profile.video.hdr_formats.contains(format));
+        if let Some(format) = refused {
+            notes.insert(0, base_layer_unsupported(format, vec![("dvProfile", json!(dv.profile))]));
+        }
+        // No base layer any format here shows, or none known: wrong colours,
+        // or a guess at them.
+        let unsupported = refused.is_some() || profile.video.refuse_dv_without_base;
+        DvOutcome {
+            verdict: if unsupported { VideoVerdict::Unsupported } else { VideoVerdict::Risky },
+            notes,
+            hdr: HdrFormat::DolbyVision,
+            prefer_alternative: !unsupported,
+        }
     };
 
     if profile.video.dolby_vision_pipeline {
@@ -141,6 +171,14 @@ fn dolby_vision_decision(track: &VideoTrack, profile: &CapabilityProfile) -> DvO
     };
 
     let compat = dv.bl_signal_compatibility_id;
+    // Id 4 has two forms: samples tagged HLG, and DVB's, tagged BT.2020 with
+    // HLG named in an SEI message ffprobe may not apply (Dolby Vision Profiles
+    // and Levels 1.3.2, the compatibility id's VUI table). Both are HLG.
+    let samples = if profile.video.refuse_dv_without_base && compat == Some(DV_COMPAT_HLG) && transfer == "bt2020-10" {
+        Some(HdrFormat::Hlg)
+    } else {
+        samples
+    };
 
     if dv_profile == 5 {
         notes.push(r::risk(
@@ -163,6 +201,31 @@ fn dolby_vision_decision(track: &VideoTrack, profile: &CapabilityProfile) -> DvO
             ));
             return risky(notes);
         }
+        // Samples tagged with something else are that. With no tag they are
+        // what the profile says, and the control plane has the player show
+        // them so (`mediaboxd_rs::held_film`).
+        let base = match samples {
+            Some(tagged) if profile.video.refuse_dv_without_base => tagged,
+            None if profile.video.refuse_dv_without_base && SDR_TRANSFERS.contains(&transfer.as_str()) => HdrFormat::Sdr,
+            _ => HdrFormat::Hdr10,
+        };
+        if !profile.video.hdr_formats.contains(&base) {
+            notes.insert(0, base_layer_unsupported(base, vec![("dvProfile", json!(7))]));
+            return DvOutcome {
+                verdict: VideoVerdict::Unsupported,
+                notes,
+                hdr: base,
+                prefer_alternative: false,
+            };
+        }
+        if base != HdrFormat::Hdr10 {
+            notes.push(r::warning(
+                r::DV_BASE_LAYER_COMPATIBLE,
+                format!("the Dolby Vision base layer is tagged {transfer} and plays as {}", base.value()),
+                vec![("dvProfile", json!(7)), ("colorTransfer", json!(track.color_transfer))],
+            ));
+            return DvOutcome { verdict: VideoVerdict::Direct, notes, hdr: base, prefer_alternative: false };
+        }
         notes.push(r::warning(
             r::DV_PROFILE7_BASE_LAYER_HDR10,
             "Dolby Vision Profile 7 carries an HDR10 base layer; it plays as HDR10 with the enhancement \
@@ -183,8 +246,7 @@ fn dolby_vision_decision(track: &VideoTrack, profile: &CapabilityProfile) -> DvO
     }
 
     if let Some(fallback) = dv_compat_format(compat) {
-        let transfer = track.color_transfer.as_deref().unwrap_or("").to_lowercase();
-        if fallback != HdrFormat::Sdr && SDR_TRANSFERS.contains(&transfer.as_str()) {
+        if fallback != HdrFormat::Sdr && samples.is_none() && SDR_TRANSFERS.contains(&transfer.as_str()) {
             // Re-encodes that keep an HDR source's DOVI record but tag their
             // own samples SDR: the player follows the tag.
             notes.push(r::warning(
@@ -207,19 +269,33 @@ fn dolby_vision_decision(track: &VideoTrack, profile: &CapabilityProfile) -> DvO
                 prefer_alternative: false,
             };
         }
-        if !profile.video.hdr_formats.contains(&fallback) {
-            notes.push(r::risk(
-                r::HDR_FORMAT_UNSUPPORTED,
-                format!(
-                    "the base layer is {}, which this profile does not carry",
-                    fallback.value()
-                ),
-                vec![
-                    ("dvProfile", json!(dv_profile)),
-                    ("blSignalCompatibilityId", json!(compat)),
-                ],
-            ));
+        if fallback == HdrFormat::Sdr && samples.is_some_and(|format| !profile.video.hdr_formats.contains(&format)) {
+            // The other way round: an SDR record over samples tagged HDR.
             return risky(notes);
+        }
+        // The same, tagged with a format that is carried: the samples are what
+        // their tag says. With no tag they are what the record says.
+        let fallback = match samples {
+            Some(tagged) if profile.video.refuse_dv_without_base => tagged,
+            _ => fallback,
+        };
+        if !profile.video.hdr_formats.contains(&fallback) {
+            notes.insert(
+                0,
+                base_layer_unsupported(
+                    fallback,
+                    vec![
+                        ("dvProfile", json!(dv_profile)),
+                        ("blSignalCompatibilityId", json!(compat)),
+                    ],
+                ),
+            );
+            return DvOutcome {
+                verdict: VideoVerdict::Unsupported,
+                notes,
+                hdr: fallback,
+                prefer_alternative: false,
+            };
         }
         notes.push(r::warning(
             r::DV_BASE_LAYER_COMPATIBLE,
@@ -455,6 +531,9 @@ pub fn decide_video(
                     ("colorMatrix", json!(track.color_matrix)),
                 ],
             ));
+        }
+        HdrFormat::Hdr10Plus if !caps.hdr_formats.contains(&HdrFormat::Hdr10) => {
+            blocking.push(base_layer_unsupported(HdrFormat::Hdr10, vec![("hdr", json!(hdr.value()))]));
         }
         HdrFormat::Hdr10Plus => notes.push(r::warning(
             r::HDR10_PLUS_BASE_LAYER_ONLY,

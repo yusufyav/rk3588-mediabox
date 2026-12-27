@@ -117,6 +117,32 @@ struct State {
     content: Option<Content>,
     /// The last film's matching, under way or over (`film_deciding`).
     deciding: Option<mediabox_core::Deciding>,
+    /// The last film known to be HDR, where only an HDR mode shows one
+    /// (`film_is_hdr`).
+    hdr_film: Option<u64>,
+    /// The last film held on such a source, HDR or not, and the match it had
+    /// when its display went (`Away`).
+    held_film: Option<u64>,
+    away: Option<Away>,
+    /// How many films are being opened on such a source (`film_opening`), and
+    /// the one that ended meanwhile: its match stays for the film after it, or
+    /// until there is none.
+    openings: u32,
+    over: Option<u64>,
+    /// A film was taken up from a daemon before this one (`film_adopted`), and
+    /// its owner has not reported since: what it reports first is what was on
+    /// the wire all along.
+    adopted: bool,
+    /// The kept setting on its way back after a film, on such a source, until
+    /// the owner has it on the wire (`go_back_again`). It stays through a film
+    /// opened meanwhile, asking for nothing: that film's end asks afresh.
+    going_back: Option<GoingBack>,
+    /// The source was seen to be such a one: it stays so while there is no
+    /// offer to read it from.
+    hdr_only: bool,
+    /// The newest matching whose film the owner has set the display for
+    /// (`OwnerReport::FilmShown`).
+    film_shown: u64,
     /// Whether films choose the refresh at all.
     matching: bool,
     /// Whether the player is timed to the display.
@@ -223,6 +249,44 @@ struct Content {
     failed: Option<String>,
 }
 
+/// A held film whose display is not there: matched again the moment the same
+/// one is back (`Output::back_again`), so that the kept setting does not go on
+/// the wire in between. A television's cable pulses for a moment when it wakes
+/// or changes input; a paused film has no frame to come back with after it.
+struct Away {
+    film: u64,
+    cadence: Cadence,
+    /// The sink it was matched on, and to what. Neither is known of a film
+    /// taken up from the daemon before: the first sink seen is its.
+    matched: Option<(DisplayIdentity, ContentOutput)>,
+}
+
+/// The kept setting, asked for again where the owner could not put it on the
+/// wire: no film is left whose follower would. The owner itself does not
+/// (`mediabox-tv`, `platform::follow_output`), so this is all there is, and it
+/// is a few times and ever further apart. A display that comes back is asked
+/// afresh; while it is away nothing is.
+struct GoingBack {
+    identity: DisplayIdentity,
+    tries: usize,
+    /// When it is asked for next; `None`: not refused so far, or given up.
+    due: Option<Instant>,
+}
+
+impl GoingBack {
+    const AGAIN: [Duration; 5] = [
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(16),
+        Duration::from_secs(30),
+    ];
+
+    fn to(identity: DisplayIdentity) -> Self {
+        Self { identity, tries: 0, due: None }
+    }
+}
+
 /// How a film's match (`Output::content_start_request`) stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentProgress {
@@ -235,6 +299,21 @@ pub enum ContentProgress {
     /// Another match took its place before it was settled.
     Superseded,
 }
+
+/// How a film stands with the display (`Output::film_progress`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilmProgress {
+    /// A person's trial holds the display; the film is matched when it ends.
+    Trial,
+    Pending,
+    Applied,
+    Failed(String),
+    /// No match is kept for it: none was asked for, or the sink went.
+    Unmatched,
+}
+
+/// Why an HDR film has no mode here (`Output::content_start`).
+pub const NO_HDR_MODE: &str = "bağlı ekranın HDR taşıyan uygun bir kipi yok";
 
 /// A film held while its display is matched. The owner keeps the film's HDR
 /// for the mode's commit while this is open; it is said over on every way
@@ -249,6 +328,10 @@ pub struct FilmDeciding {
 impl FilmDeciding {
     pub fn film(&self) -> u64 {
         self.film
+    }
+
+    pub fn matching(&self) -> u64 {
+        self.matching
     }
 
     pub fn over(&mut self) {
@@ -269,6 +352,46 @@ impl FilmDeciding {
 impl Drop for FilmDeciding {
     fn drop(&mut self) {
         self.over();
+    }
+}
+
+/// A film being opened (`Output::film_opening`), until its display is settled
+/// or it is not to be: then what the film before it left goes back.
+pub struct Opening {
+    output: Arc<Output>,
+    said: Instant,
+    deciding: Option<FilmDeciding>,
+}
+
+impl Opening {
+    /// The owner takes a matching as over after ten seconds without a word.
+    const SAID_AGAIN: Duration = Duration::from_secs(4);
+
+    /// The owner told, in time, that the film is still being opened.
+    pub fn say(&mut self) {
+        if self.deciding.is_some() && self.said.elapsed() >= Self::SAID_AGAIN {
+            self.deciding = Some(self.output.film_deciding(0));
+            self.said = Instant::now();
+        }
+    }
+
+    /// The film has a number, and a matching of its own that is said by it.
+    pub fn numbered(&mut self) {
+        self.deciding = None;
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let events = {
+            let mut state = self.output.state();
+            state.openings -= 1;
+            match state.over {
+                Some(film) if state.openings == 0 => self.output.end_match(&mut state, film),
+                _ => Vec::new(),
+            }
+        };
+        self.output.send(events);
     }
 }
 
@@ -362,6 +485,15 @@ impl Output {
         FilmDeciding { output: Arc::clone(self), film, matching: now.matching, open: true }
     }
 
+    /// A film is being opened: the one before it, ending now, leaves its match
+    /// on the wire, and the owner its colours, so that the display goes from
+    /// the one film's setting to the other's and not by way of the kept one.
+    /// Only where a film is held for its display (`held_film`).
+    pub fn film_opening(self: &Arc<Self>) -> Opening {
+        self.state().openings += 1;
+        Opening { output: Arc::clone(self), said: Instant::now(), deciding: Some(self.film_deciding(0)) }
+    }
+
     fn send(&self, events: Vec<OutputEvent>) {
         for event in events {
             let _ = self.events.send(event);
@@ -372,9 +504,53 @@ impl Output {
     pub fn reconcile(&self) {
         let events = {
             let mut state = self.state();
-            self.follow(&mut state)
+            let mut events = self.follow(&mut state);
+            events.extend(self.go_back_again(&mut state));
+            events
         };
         self.send(events);
+    }
+
+    /// The kept setting asked for once more, if it is due (`GoingBack`) and
+    /// nothing else has the display: a film, one being opened, a trial.
+    fn go_back_again(&self, state: &mut State) -> Vec<OutputEvent> {
+        let now = Instant::now();
+        let Some(back) = &state.going_back else { return Vec::new() };
+        let Some(identity) = &state.identity else { return Vec::new() };
+        if back.identity != *identity {
+            // Another display: the recovery's (`follow`).
+            state.going_back = None;
+            return Vec::new();
+        }
+        if back.due.is_none_or(|due| now < due)
+            || state.snapshot.as_ref().is_none_or(|snapshot| snapshot.offer.is_none())
+            || state.content.is_some()
+            || state.away.is_some()
+            || state.trial.is_some()
+            || state.openings > 0
+            || state.deciding.is_some_and(|last| last.deciding)
+        {
+            return Vec::new();
+        }
+        let tries = back.tries + 1;
+        eprintln!("mediaboxd-rs: the kept display setting is asked for again ({tries}/{})", GoingBack::AGAIN.len());
+        let identity = identity.clone();
+        state.going_back = Some(GoingBack {
+            identity: identity.clone(),
+            tries,
+            due: GoingBack::AGAIN.get(tries).map(|wait| now + *wait),
+        });
+        vec![
+            OutputEvent::Apply {
+                identity,
+                setting: state.kept.clone(),
+                trial: None,
+                trial_seconds: None,
+                content: false,
+                as_of: mediabox_core::timeline::now_ns(),
+            },
+            OutputEvent::Changed,
+        ]
     }
 
     /// Everything that follows from a new snapshot, under the lock; the
@@ -409,8 +585,21 @@ impl Output {
             state.applied = None;
             // A match made for the last sink is not tried on this one; the
             // owner is put back by the recovery below.
-            state.content = None;
+            if let Some(content) = state.content.take()
+                && state.held_film == Some(content.film)
+                && state.over != Some(content.film)
+            {
+                state.away = Some(Away {
+                    film: content.film,
+                    cadence: content.output.cadence,
+                    matched: Some((content.identity, content.output)),
+                });
+            }
+            state.over = None;
             state.suspended = None;
+            if let Some(back) = state.going_back.as_mut() {
+                (back.tries, back.due) = (0, Some(Instant::now()));
+            }
             if let Some(trial) = state.trial.take() {
                 events.extend(self.taken_back(state, trial, false, "ekran değişti"));
             }
@@ -420,8 +609,33 @@ impl Output {
         state.snapshot = Some(snapshot);
         self.resolve_kept(state);
         self.write_plan(state);
+        events.extend(self.back_again(state));
         events.push(OutputEvent::Changed);
         events
+    }
+
+    /// The film whose display went (`State::away`), matched again on the same
+    /// one; the events that say so. Nothing while there is no mode list to
+    /// match against; on another display it is its follower's to match.
+    fn back_again(&self, state: &mut State) -> Vec<OutputEvent> {
+        let Some(identity) = state.identity.clone() else { return Vec::new() };
+        if state.snapshot.as_ref().is_none_or(|snapshot| snapshot.offer.is_none()) {
+            return Vec::new();
+        }
+        let Some(away) = state.away.take() else { return Vec::new() };
+        if away.matched.as_ref().is_some_and(|(sink, _)| *sink != identity) {
+            return Vec::new();
+        }
+        // What is on the wire is not known: sent whatever it is. An owner
+        // that has it there says so and changes nothing.
+        let wire = (state.kept.clone(), false);
+        match self.match_film(state, away.film, away.cadence, Some(wire)) {
+            Ok((_, events)) => events,
+            Err(why) => {
+                eprintln!("mediaboxd-rs: film {}: not matched on its display again: {why}", away.film);
+                Vec::new()
+            }
+        }
     }
 
     /// The kept setting for the sink seen now, migrating a legacy record the
@@ -553,8 +767,11 @@ impl Output {
             content: state
                 .content
                 .as_ref()
-                .filter(|content| Some(&content.identity) == state.identity.as_ref())
-                .map(|content| content.output.clone()),
+                .map(|content| (&content.identity, &content.output))
+                // Back, and its modes not read yet: still the film's.
+                .or(state.away.as_ref().and_then(|away| away.matched.as_ref()).map(|(sink, output)| (sink, output)))
+                .filter(|(sink, _)| Some(*sink) == state.identity.as_ref())
+                .map(|(_, output)| output.clone()),
             deciding: state.deciding,
             content_matching: state.matching,
             display_sync: state.display_sync,
@@ -631,6 +848,75 @@ impl Output {
         Ok((output, request))
     }
 
+    /// The HDR formats a film can go out in on the display seen now, where the
+    /// source can show one no other way (`OutputOffer::hdr_film_formats`):
+    /// none while such a source has no display read.
+    pub fn hdr_film_formats(&self) -> Option<Vec<&'static str>> {
+        let mut state = self.state();
+        let Some(offer) = state.snapshot.as_ref().and_then(|snapshot| snapshot.offer.as_ref()) else {
+            return state.hdr_only.then(Vec::new);
+        };
+        let formats = offer.hdr_film_formats(&state.kept);
+        if formats.is_some() {
+            state.hdr_only = true;
+        }
+        formats
+    }
+
+    /// There is a display, and what it takes has been read.
+    pub fn display_read(&self) -> bool {
+        self.state().snapshot.as_ref().is_some_and(|snapshot| snapshot.offer.is_some())
+    }
+
+    /// Whether film `film` is HDR, on a source that shows one only at a mode
+    /// that carries HDR: matched, it goes to such a mode
+    /// (`OutputOffer::hdr_content_mode`).
+    pub fn film_is_hdr(&self, film: u64, hdr: bool) {
+        let mut state = self.state();
+        state.hdr_film = hdr.then_some(film);
+        state.held_film = Some(film);
+    }
+
+    /// Film `film` was playing under the daemon before this one, its display
+    /// set for `cadence` (`None`: left as it was): matched before anybody can
+    /// ask what is in force, so the owner is never told of the kept setting.
+    /// Called before the control plane serves.
+    pub fn film_adopted(&self, film: u64, hdr: bool, cadence: Option<Cadence>) {
+        let events = {
+            let mut state = self.state();
+            state.hdr_only = true;
+            state.hdr_film = hdr.then_some(film);
+            state.held_film = Some(film);
+            state.adopted = true;
+            state.away = cadence.map(|cadence| Away { film, cadence, matched: None });
+            let mut events = self.follow(&mut state);
+            events.extend(self.back_again(&mut state));
+            events
+        };
+        self.send(events);
+    }
+
+    /// How film `film`'s display stands, whichever request it is on.
+    pub fn film_progress(&self, film: u64) -> FilmProgress {
+        let state = self.state();
+        if state.trial.is_some() && state.suspended.is_some_and(|(suspended, _)| suspended == film) {
+            return FilmProgress::Trial;
+        }
+        match state.content.as_ref().filter(|content| content.film == film) {
+            Some(content) => match (&content.failed, content.output.applied) {
+                (_, true) => FilmProgress::Applied,
+                (Some(why), false) => FilmProgress::Failed(why.clone()),
+                (None, false) => FilmProgress::Pending,
+            },
+            None => FilmProgress::Unmatched,
+        }
+    }
+
+    /// The newest matching whose film the owner has set the display for.
+    pub fn film_shown(&self) -> u64 {
+        self.state().film_shown
+    }
+
     /// How film match `request` stands.
     pub fn content_progress(&self, request: u64) -> ContentProgress {
         let state = self.state();
@@ -664,13 +950,27 @@ impl Output {
         wire: Option<(OutputSetting, bool)>,
     ) -> Result<(ContentOutput, Vec<OutputEvent>), String> {
         state.handover = false;
+        state.away = None;
         let (Some(offer), Some(identity)) = (
             state.snapshot.as_ref().and_then(|snapshot| snapshot.offer.clone()),
             state.identity.clone(),
         ) else {
             return Err("Ekranın mod listesi henüz okunmadı.".into());
         };
-        let matched = offer.content_mode(&state.kept, cadence);
+        // An HDR film goes to a mode that carries it, whether or not the
+        // refresh follows films: at any other its colours are wrong. Where the
+        // kept mode is not one, the mode changes in any case, and to the
+        // film's own refresh.
+        let hdr = state.hdr_film == Some(film);
+        let carried = hdr
+            .then(|| {
+                let stays = !state.matching && offer.select(&state.kept).is_some_and(|kept| kept.hdr.is_some());
+                offer.hdr_content_mode(&state.kept, (!stays).then_some(cadence))
+            })
+            .flatten();
+        let follows = state.matching || carried.is_some();
+        let carried_none = carried.is_none();
+        let matched = carried.or_else(|| offer.content_mode(&state.kept, cadence));
         if let Some(trial) = state.trial.as_ref() {
             eprintln!("mediaboxd-rs: film {film} at {} fps: a display trial is running; matched when it ends", cadence.label());
             let setting = trial.journal.setting.clone();
@@ -679,10 +979,13 @@ impl Output {
             let output = ContentOutput { cadence, cadence_label: cadence.label(), matched, setting, applied: true };
             return Ok((output, vec![OutputEvent::Changed]));
         }
+        if hdr && carried_none {
+            return Err(NO_HDR_MODE.into());
+        }
         let mut setting = state.kept.clone();
         setting.edid_sha256 = offer.edid_sha256.clone();
         let kept_key = offer.select(&state.kept).map(|selected| selected.timing_key);
-        let changes = state.matching
+        let changes = follows
             && matched
                 .as_ref()
                 .is_some_and(|matched| Some(matched.timing_key) != kept_key);
@@ -694,13 +997,19 @@ impl Output {
         // and whether that is on the wire yet or only asked for.
         // A trial that ended before its owner reported it: what the wire
         // carries is not known, and the match is sent whatever it is.
-        let unknown = wire.as_ref().is_some_and(|(_, settled)| !settled);
+        // Nor is it while the kept setting is still on its way back
+        // (`GoingBack`), asked for, refused or given up: the film's setting is
+        // sent, and the owner's report says when it is there.
+        let coming_back = wire.is_none()
+            && state.content.is_none()
+            && state.going_back.as_ref().is_some_and(|back| back.identity == identity);
+        let unknown = coming_back || wire.as_ref().is_some_and(|(_, settled)| !settled);
         let (on_wire, settled) = wire.unwrap_or_else(|| {
             state
                 .content
                 .as_ref()
                 .map(|content| (content.output.setting.clone(), content.output.applied))
-                .unwrap_or_else(|| (state.kept.clone(), true))
+                .unwrap_or_else(|| (state.kept.clone(), !coming_back))
         });
         let target_key = offer.select(&setting).map(|selected| selected.timing_key);
         // A match the owner could not commit is not on the wire, and what is
@@ -726,13 +1035,15 @@ impl Output {
             "mediaboxd-rs: film {film} at {} fps: {}",
             output.cadence_label,
             match &output.matched {
-                _ if !state.matching => "matching is off; the kept mode stays".into(),
+                _ if !follows => "matching is off; the kept mode stays".into(),
                 Some(matched) if changes => format!("{} ({})", matched.label, matched.fit.label()),
+                Some(matched) if coming_back => format!("{} asked for: what is on the wire is not known", matched.label),
                 Some(matched) => format!("{} already on the wire", matched.label),
                 None => "nothing at this size fits; the display is left alone".into(),
             }
         );
         state.requests += 1;
+        state.over = None;
         state.content = Some(Content {
             film,
             identity: identity.clone(),
@@ -764,6 +1075,9 @@ impl Output {
             if state.suspended.is_some_and(|(suspended, _)| suspended == film) && !state.handover {
                 state.suspended = None;
             }
+            if state.away.as_ref().is_some_and(|away| away.film == film) {
+                state.away = None;
+            }
             match &state.content {
                 Some(content) if content.film == film => {}
                 _ => return,
@@ -772,26 +1086,43 @@ impl Output {
                 eprintln!("mediaboxd-rs: film {film} ended; its display stays for the channel after it");
                 return;
             }
-            let content = state.content.take().expect("checked above");
-            let mut events = Vec::new();
-            if content.output.setting != state.kept
-                && state.trial.is_none()
-                && Some(&content.identity) == state.identity.as_ref()
-            {
-                eprintln!("mediaboxd-rs: film {film} ended; the kept display setting goes back");
-                events.push(OutputEvent::Apply {
-                    identity: content.identity,
-                    setting: state.kept.clone(),
-                    trial: None,
-                    trial_seconds: None,
-                    content: false,
-                    as_of: mediabox_core::timeline::now_ns(),
-                });
+            if state.openings > 0 {
+                eprintln!("mediaboxd-rs: film {film} ended; its display stays for the film being opened");
+                state.over = Some(film);
+                return;
             }
-            events.push(OutputEvent::Changed);
-            events
+            self.end_match(&mut state, film)
         };
         self.send(events);
+    }
+
+    /// Film `film`'s match taken back, if it is the one in force: the events
+    /// that put the kept setting on the wire.
+    fn end_match(&self, state: &mut State, film: u64) -> Vec<OutputEvent> {
+        state.over = None;
+        let Some(content) = state.content.take_if(|content| content.film == film) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        // At the kept setting too where it never was seen back before the film:
+        // what the film before left may still be on the wire.
+        if (content.output.setting != state.kept || state.going_back.is_some())
+            && state.trial.is_none()
+            && Some(&content.identity) == state.identity.as_ref()
+        {
+            eprintln!("mediaboxd-rs: film {film} ended; the kept display setting goes back");
+            state.going_back = state.hdr_only.then(|| GoingBack::to(content.identity.clone()));
+            events.push(OutputEvent::Apply {
+                identity: content.identity,
+                setting: state.kept.clone(),
+                trial: None,
+                trial_seconds: None,
+                content: false,
+                as_of: mediabox_core::timeline::now_ns(),
+            });
+        }
+        events.push(OutputEvent::Changed);
+        events
     }
 
     /// The film playing now is a live channel about to give way to another:
@@ -873,6 +1204,22 @@ impl Output {
                     }
                 }
             }
+            // An HDR film playing is not shown in a mode that does not carry
+            // it, nor stopped by a setting tried under it.
+            if state.hdr_film.is_some_and(|film| {
+                state.content.as_ref().is_some_and(|content| content.film == film)
+                    || state.suspended.is_some_and(|(suspended, _)| suspended == film)
+            }) {
+                let mut tried = state.trial.as_ref().map_or(&state.kept, |trial| &trial.journal.setting).clone();
+                tried.resolution = resolution;
+                match colour {
+                    Some(chosen) => tried.colours.insert(mode.timing_key, chosen),
+                    None => tried.colours.remove(&mode.timing_key),
+                };
+                if offer.select(&tried).is_none_or(|selected| selected.hdr.is_none()) {
+                    return Err("Oynayan HDR film bu modda gösterilemez; önce filmi kapatın.".into());
+                }
+            }
             // A person changing the display sets a film's match aside: what
             // they chose is what goes on the wire, for as long as the trial
             // runs; when it ends the film is matched again (`rematch`).
@@ -915,6 +1262,7 @@ impl Output {
                 );
             }
             let id = journal.id;
+            state.going_back = None;
             state.trial = Some(Trial {
                 journal,
                 deadline: Instant::now() + Duration::from_secs(OUTPUT_TRIAL_SECONDS.into()),
@@ -997,7 +1345,9 @@ impl Output {
             let mut state = self.state();
             state.applied = None;
             state.content = None;
+            state.away = None;
             state.suspended = None;
+            state.going_back = None;
             match state.trial.take() {
                 Some(trial) => self.taken_back(&mut state, trial, false, "ekran başka bir uygulamaya geçti"),
                 None => Vec::new(),
@@ -1018,7 +1368,7 @@ impl Output {
             let mut events = self.follow(&mut state);
             let identity = match &report {
                 OwnerReport::Applied(applied) => &applied.identity,
-                OwnerReport::Failed { identity, .. } => identity,
+                OwnerReport::Failed { identity, .. } | OwnerReport::FilmShown { identity, .. } => identity,
             };
             if Some(identity) != state.identity.as_ref() {
                 return Err(format!(
@@ -1082,7 +1432,21 @@ impl Output {
                     {
                         content.output.applied = true;
                     }
-                    if wire_changed(state.applied.as_ref(), &applied) {
+                    // Back: the kept mode, and no film's colours on it. What
+                    // the owner stays on after a refusal is reported too.
+                    if applied.trial.is_none()
+                        && !applied.hdr
+                        && state.going_back.is_some()
+                        && offer.as_ref().and_then(|offer| offer.select(&state.kept)).map(|kept| kept.timing_key)
+                            == Some(applied.timing_key)
+                    {
+                        state.going_back = None;
+                    }
+                    // On the wire since before this daemon: the film's sound
+                    // was opened on it, and is not to be opened again.
+                    let was_there = std::mem::take(&mut state.adopted)
+                        && state.content.as_ref().is_none_or(|content| content.target_key == Some(applied.timing_key));
+                    if !was_there && wire_changed(state.applied.as_ref(), &applied) {
                         state.mode_generation += 1;
                         let reason = match applied.trial {
                             Some(_) => ModeReason::Trial,
@@ -1115,7 +1479,10 @@ impl Output {
                     }
                     state.applied = Some(applied);
                 }
-                OwnerReport::Failed { trial, error, .. } => {
+                OwnerReport::FilmShown { matching, .. } => {
+                    state.film_shown = state.film_shown.max(matching);
+                }
+                OwnerReport::Failed { trial, error, identity } => {
                     eprintln!("mediaboxd-rs: the display's owner could not apply a setting: {error}");
                     // Not a trial's: the film's match, if one waits for it.
                     if trial.is_none()
@@ -1124,7 +1491,19 @@ impl Output {
                     {
                         content.failed = Some(error.clone());
                     }
-                    state.error = Some(format!("Çekirdek bu ayarı kabul etmedi: {error}"));
+                    // Nobody's but the kept setting's, or a film's colours not
+                    // coming off: asked for again (`go_back_again`).
+                    if state.hdr_only && trial.is_none() && state.trial.is_none() && state.content.is_none() {
+                        let back = state.going_back.get_or_insert_with(|| GoingBack::to(identity));
+                        if back.tries == 0 && back.due.is_none() {
+                            back.due = Some(Instant::now() + GoingBack::AGAIN[0]);
+                        }
+                    }
+                    state.error = Some(if state.hdr_only && !mediabox_core::kernel_refused(&error) {
+                        format!("Bu görüntü ayarı kurulamadı: {error}")
+                    } else {
+                        format!("Çekirdek bu ayarı kabul etmedi: {error}")
+                    });
                     if let (Some(running), Some(failed)) =
                         (state.trial.as_ref().map(|trial| trial.journal.id), trial)
                         && running == failed

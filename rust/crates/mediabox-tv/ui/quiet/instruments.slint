@@ -653,6 +653,8 @@ export component ScreenModel inherits Rectangle {
     in property <string> chroma;
     in property <bool> hdr;
     in property <bool> wanted;
+    // The driver does not say in what form the picture is sent.
+    in property <bool> unreported;
     in property <string> heading;
     property <float> u: Quiet.u;
     property <length> full-w: 250px * u;
@@ -761,7 +763,7 @@ export component ScreenModel inherits Rectangle {
         y: 100px * u;
         width: 84px * u;
         height: 40px * u;
-        for i in known ? 8 : 0: Rectangle {
+        for i in known && !unreported ? 8 : 0: Rectangle {
             property <int> sx: mod(i, 4);
             property <int> sy: floor(i / 4);
             property <bool> sampled: chroma == "RGB" || chroma == "4:4:4"
@@ -786,7 +788,7 @@ export component ScreenModel inherits Rectangle {
         x: full-w + 122px * u;
         y: 98px * u;
         width: root.width - self.x;
-        text: !known ? "" : chroma == "" ? "Renk otomatik" : chroma == "RGB" ? "RGB" : "YCbCr " + chroma;
+        text: !known ? "" : unreported ? "Renk biçimini sürücü bildirmiyor" : chroma == "" ? "Renk otomatik" : chroma == "RGB" ? "RGB" : "YCbCr " + chroma;
         color: Quiet.app;
         font-size: 16px * u;
         overflow: elide;
@@ -813,6 +815,7 @@ export component DisplayBand inherits QuietSurface {
     in property <float> load-fill;
     in property <bool> unsaved;
     in property <bool> trying;
+    in property <string> same;
     property <float> u: Quiet.u;
     property <length> cable-x: 30px * u;
 
@@ -850,7 +853,7 @@ export component DisplayBand inherits QuietSurface {
         x: root.width * 0.56;
         y: 84px * u;
         width: root.width * 0.44 - 30px * u;
-        text: "Ayar ile hattaki görüntü aynı";
+        text: same;
         color: Quiet.dim;
         font-size: 16px * u;
         horizontal-alignment: right;
@@ -934,6 +937,10 @@ export component CoolingStrip inherits QuietSurface {
     in property <string> profile;
     in property <string> state;
     in property <string> state-tone;
+    in property <string> heat-label: "SOC SICAKLIĞI";
+    // The mark where the kernel slows the SoC down, on a board where that is
+    // known.
+    in property <bool> throttles: true;
     property <float> u: Quiet.u;
     property <length> d: root.height - 28px * u;
 
@@ -944,7 +951,7 @@ export component CoolingStrip inherits QuietSurface {
         width: d;
         height: d;
         value: celsius < 0 ? -1 : clamp((celsius - 30) / 60, 0, 1);
-        mark: 0.75;
+        mark: root.throttles ? 0.75 : -1;
         tint: Heat.of(celsius);
         Icon {
             x: (parent.width - self.width) / 2;
@@ -957,7 +964,7 @@ export component CoolingStrip inherits QuietSurface {
     StripWord {
         x: 40px * u + d;
         height: 100%;
-        label: "SOC SICAKLIĞI";
+        label: root.heat-label;
         value: root.temperature;
     }
     FanDial {

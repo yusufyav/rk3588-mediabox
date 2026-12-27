@@ -23,8 +23,9 @@ use mediabox_core::{
 };
 use std::collections::BTreeMap;
 use mediabox_core::{
-    FAN_CURVE_MAX_POINTS, FAN_CURVE_MIN_POINTS, FAN_PWM_MAX, FAN_TEMP_MAX_C, FanBoardFix, FanCurve,
-    FanProfile, FanStatus, fan_pwm_allowed, fan_pwm_from_percent, fan_pwm_percent,
+    FAN_CHIP_DEFAULT, FAN_CURVE_MAX_POINTS, FAN_CURVE_MIN_POINTS, FAN_PWM_MAX, FAN_TEMP_MAX_C,
+    FanBoardFix, FanChip, FanChipCurve, FanCurve, FanProfile, FanStatus, fan_chip_preset,
+    fan_pwm_allowed, fan_pwm_from_percent, fan_pwm_percent,
 };
 use serde_json::Value;
 use wasm_bindgen::JsCast;
@@ -1282,6 +1283,7 @@ fn Display() -> impl IntoView {
                 .observed
                 .as_ref()
                 .and_then(|observed| observed.bus_format.as_known().cloned());
+            let unreported = found.format_not_reported();
             let wire_mode = offer.mode(&wire_label).cloned();
             let link = offer.link.clone();
             let ceiling = if link.max_character_rate_khz > 0 {
@@ -1342,7 +1344,11 @@ fn Display() -> impl IntoView {
                     <div class="fan-reading">
                         <span class="k">"Renk"</span>
                         <span class="v">
-                            {wire_colour.map(format_short).unwrap_or_else(|| "—".into())}
+                            {match wire_colour {
+                                Some(colour) => format_short(colour),
+                                None if unreported => "sürücü bildirmiyor".into(),
+                                None => "—".into(),
+                            }}
                             <small>
                                 {wire_colour.map(|c| format!("{} bit", c.bits)).unwrap_or_default()}
                                 {wire_bus.clone().map(|bus| format!(" · {bus}")).unwrap_or_default()}
@@ -1865,6 +1871,10 @@ fn Audio(caps: Option<Value>) -> impl IntoView {
 /// label is left out.
 ///
 /// A duty, never a speed: neither board has a tachometer wire.
+///
+/// On a box whose Super I/O chip drives the fan ([`FanStatus::chip`]) the page
+/// edits what that chip can hold, two points and the line between them, shows
+/// the fan's speed, and a saved curve is running at once.
 #[component]
 fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
     let toaster = expect_context::<Toaster>();
@@ -1881,12 +1891,18 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
     let note = RwSignal::new(String::new());
 
     // The draft starts once, from the saved curve or else the running one.
-    // Later polls do not move it under the person editing it.
+    // Later polls do not move it under the person editing it. On a chip one
+    // nobody has touched follows them: the default goes into the chip some
+    // seconds after the first start, and the television's choice at once.
     Effect::new(move |_| {
-        if draft.with_untracked(Option::is_some) {
+        let status = fan.get();
+        let follows = status.as_ref().is_some_and(|status| status.chip.is_some())
+            && !typing.get_untracked()
+            && draft.with_untracked(|draft| base.with_untracked(|base| draft == base));
+        if draft.with_untracked(Option::is_some) && !follows {
             return;
         }
-        if let Some(status) = fan.get() {
+        if let Some(status) = status {
             let start = status.configured.clone().or(status.curve.clone());
             base.set(start.clone());
             draft.set(start);
@@ -1894,6 +1910,29 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
     });
 
     let available = Memo::new(move |_| fan.with(|s| s.as_ref().map(|s| s.available)));
+    // Its firmware's curve and channel; the readings beside them change with
+    // every poll and are read where they are shown.
+    let chip = Memo::new(move |_| {
+        fan.with(|s| s.as_ref().and_then(|s| s.chip.as_ref()).map(|chip| chip.firmware))
+    });
+    let on_chip = Memo::new(move |_| chip.with(Option::is_some));
+    let firmware_shown = Memo::new(move |_| {
+        on_chip.get()
+            && draft.with(|d| d.as_ref().is_some_and(|c| c.profile == FanProfile::Board))
+    });
+    // On a chip, a change it could not run is put back, with the reason.
+    // Elsewhere the curve's own editing keeps the rules.
+    let put_back = move |curve: &mut FanCurve, before: FanCurve| -> bool {
+        let Some(why) = chip
+            .get_untracked()
+            .and_then(|firmware| FanChipCurve::from_curve(curve, &firmware).err())
+        else {
+            return false;
+        };
+        *curve = before;
+        note.set(fan_sentence(&why.to_string()));
+        true
+    };
     let count = Memo::new(move |_| draft.with(|d| d.as_ref().map_or(0, |c| c.points.len())));
     let unsaved = Memo::new(move |_| draft.with(Option::is_some) && draft.get() != base.get());
     // The saved curve is not what is running, with no restart to explain it:
@@ -1925,6 +1964,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         let (Some(before), Some(after)) = (before, draft.get()) else {
             return Vec::new();
         };
+        if let Some(firmware) = chip.get() {
+            return vec![fan_chip_line(&before, &firmware)];
+        }
         after
             .changed_ranges(&before, 80)
             .into_iter()
@@ -1933,7 +1975,14 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
     });
     let differs = Memo::new(move |_| previous.with(|p| !p.is_empty()));
     let valid =
-        Memo::new(move |_| draft.with(|d| d.as_ref().is_some_and(|c| c.validate().is_ok())));
+        Memo::new(move |_| {
+            draft.with(|d| {
+                d.as_ref().is_some_and(|c| match chip.get() {
+                    Some(firmware) => FanChipCurve::from_curve(c, &firmware).is_ok(),
+                    None => c.validate().is_ok(),
+                })
+            })
+        });
     let read = move |show: fn(&FanStatus) -> String| {
         move || fan.with(|status| status.as_ref().map(show).unwrap_or_else(|| "—".into()))
     };
@@ -1950,7 +1999,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             )
         } else {
             let (low, high) = curve.temperature_bounds(index);
-            let why = if index + 1 == curve.points.len() && high == FAN_TEMP_MAX_C {
+            let why = if on_chip.get_untracked() {
+                ""
+            } else if index + 1 == curve.points.len() && high == FAN_TEMP_MAX_C {
                 " (kısma 75 °C'de başlar)"
             } else {
                 " (komşu noktaların arası)"
@@ -1967,6 +2018,7 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                 return;
             };
             let value = text.trim().parse::<u32>().ok();
+            let before = curve.clone();
             let accepted = match (duty, value) {
                 (false, Some(celsius)) => curve.set_temperature(index, celsius),
                 (true, Some(percent)) => {
@@ -1975,13 +2027,22 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                 _ => false,
             };
             if accepted {
-                note.set(String::new());
+                if !put_back(curve, before) {
+                    note.set(String::new());
+                }
             } else if duty
                 && value
                     .and_then(fan_pwm_from_percent)
                     .is_some_and(|pwm| !fan_pwm_allowed(pwm))
             {
-                note.set("%1–19 fanın durabildiği aralık: 0 ya da en az %20 yazın.".into());
+                note.set(
+                    if on_chip.get_untracked() {
+                        "%20 altı fanı durdurabilir: en az %20 yazın."
+                    } else {
+                        "%1–19 fanın durabildiği aralık: 0 ya da en az %20 yazın."
+                    }
+                    .into(),
+                );
             } else {
                 note.set(limit(curve, index, duty));
             }
@@ -1995,16 +2056,19 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             let Some(curve) = d else {
                 return;
             };
+            let before = curve.clone();
             let moved = if duty {
                 curve.step_pwm(index, up)
             } else {
                 curve.step_temperature(index, up)
             };
-            note.set(if moved {
-                String::new()
-            } else {
-                limit(curve, index, duty)
-            });
+            if !(moved && put_back(curve, before)) {
+                note.set(if moved {
+                    String::new()
+                } else {
+                    limit(curve, index, duty)
+                });
+            }
             shown = cell_text(curve, index, duty);
         });
         shown
@@ -2028,14 +2092,19 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
 
     // ------------------------------------------------------------ the daemon
 
-    let save = Callback::new(move |()| {
-        let Some(curve) = draft.get_untracked() else {
-            return;
-        };
+    let give = move |curve: FanCurve| {
         if busy.get_untracked() {
             return;
         }
-        if let Err(error) = curve.validate() {
+        let refused = match chip.get_untracked() {
+            // The firmware's own, which the control plane keeps.
+            Some(_) if curve.profile == FanProfile::Board => None,
+            Some(firmware) => FanChipCurve::from_curve(&curve, &firmware)
+                .err()
+                .map(|error| error.to_string()),
+            None => curve.validate().err().map(|error| error.to_string()),
+        };
+        if let Some(error) = refused {
             toaster.warn(format!("Eğri kaydedilmedi: {error}"));
             return;
         }
@@ -2049,12 +2118,23 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         draft.set(Some(saved));
                     }
                     fan.set(Some(status));
-                    toaster.say("Fan eğrisi kaydedildi");
+                    toaster.say(if firmware_shown.get_untracked() {
+                        "Fan BIOS'un eğrisinde"
+                    } else if on_chip.get_untracked() {
+                        "Fan eğrisi uygulandı"
+                    } else {
+                        "Fan eğrisi kaydedildi"
+                    });
                 }
                 Err(error) => toaster.warn(format!("Fan eğrisi kaydedilemedi: {}", error.message)),
             }
             busy.set(false);
         });
+    };
+    let save = Callback::new(move |()| {
+        if let Some(curve) = draft.get_untracked() {
+            give(curve);
+        }
     });
 
     let reset = Callback::new(move |()| {
@@ -2066,11 +2146,21 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             match api::typed::<FanStatus>(api::fan_curve_reset()).await {
                 Ok(status) => {
                     prompt.set(status.pending_reboot);
+                    let own = status
+                        .chip
+                        .as_ref()
+                        .and_then(|_| fan_chip_preset(FAN_CHIP_DEFAULT))
+                        .unwrap_or_else(FanCurve::product_default);
+                    let live = status.chip.is_some();
                     fan.set(Some(status));
-                    base.set(Some(FanCurve::product_default()));
-                    draft.set(Some(FanCurve::product_default()));
+                    base.set(Some(own.clone()));
+                    draft.set(Some(own));
                     selected.set(0);
-                    toaster.say("Varsayılan fan eğrisine dönülecek");
+                    toaster.say(if live {
+                        "Varsayılan eğri uygulandı: Dengeli"
+                    } else {
+                        "Varsayılan fan eğrisine dönülecek"
+                    });
                 }
                 Err(error) => toaster.warn(format!("Varsayılana dönülemedi: {}", error.message)),
             }
@@ -2102,8 +2192,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
     const R: f64 = 24.0;
     const T: f64 = 22.0;
     const B: f64 = 64.0;
-    const MAX_C: f64 = 80.0;
-    let gx = |c: f64| L + (c / MAX_C).clamp(0.0, 1.0) * (W - L - R);
+    // To 100 °C where a chip drives the fan: a firmware's curve is full at 90.
+    let max_c = move || if on_chip.get() { FAN_CHIP_MAX_C } else { 80.0 };
+    let gx = move |c: f64| L + (c / max_c()).clamp(0.0, 1.0) * (W - L - R);
     let gf = |f: f64| T + (1.0 - f) * (H - T - B);
     let gy = move |pwm: u32| gf(f64::from(pwm) / f64::from(FAN_PWM_MAX));
     let path = move |corners: &[(f64, f64)]| {
@@ -2118,7 +2209,10 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         }
         path
     };
-    let line = move |curve: &FanCurve| path(&curve.polyline(MAX_C));
+    let line = move |curve: &FanCurve| match chip.get() {
+        Some(firmware) => path(&fan_chip_line(curve, &firmware)),
+        None => path(&curve.polyline(80.0)),
+    };
 
     let graph = move || {
         let Some(curve) = draft.get() else {
@@ -2131,7 +2225,7 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         let edge = line(&curve);
         let fill = format!(
             "{edge} L {:.1} {:.1} L {:.1} {:.1} Z",
-            gx(MAX_C),
+            gx(max_c()),
             gy(0),
             gx(0.0),
             gy(0)
@@ -2140,15 +2234,16 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         let chosen = selected.get().min(curve.points.len().saturating_sub(1));
         let last = curve.points.len().saturating_sub(1);
 
-        let x_ticks = (0..=8)
+        let steps = (max_c() / 10.0) as i32;
+        let x_ticks = (0..=steps)
             .map(|i| {
                 let c = f64::from(i * 10);
                 let x = gx(c);
-                let shown = now.is_none_or(|now| (c - now).abs() >= 7.0);
+                let shown = now.is_none_or(|now| (c - now).abs() >= if on_chip.get() { 11.5 } else { 7.0 });
                 view! {
                     <line class="grid" x1=x y1=T x2=x y2=H - B />
                     {shown.then(|| view! {
-                        <text class="tick" class:end=i == 8 x=x y=H - B + 32.0 text-anchor="middle">
+                        <text class="tick" class:end=i == steps x=x y=H - B + 32.0 text-anchor="middle">
                             {format!("{}°", i * 10)}
                         </text>
                     })}
@@ -2244,12 +2339,14 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         view! {
             <svg class="fan-graph" viewBox=format!("0 0 {W} {H}") role="img"
                 aria-label="Fan eğrisi: SoC sıcaklığına göre PWM">
-                <rect class="trip-band" x=trip y=T width=W - R - trip height=H - T - B />
-                <line class="trip" x1=trip y1=T x2=trip y2=H - B />
-                <text class="trip-label" text-anchor="middle"
-                    transform=format!("translate({:.1} {:.1}) rotate(-90)", (trip + W - R) / 2.0 + 6.0, (H - B + T) / 2.0)>
-                    "KISMA ≥ 75 °C"
-                </text>
+                {(!on_chip.get()).then(|| view! {
+                    <rect class="trip-band" x=trip y=T width=W - R - trip height=H - T - B />
+                    <line class="trip" x1=trip y1=T x2=trip y2=H - B />
+                    <text class="trip-label" text-anchor="middle"
+                        transform=format!("translate({:.1} {:.1}) rotate(-90)", (trip + W - R) / 2.0 + 6.0, (H - B + T) / 2.0)>
+                        "KISMA ≥ 75 °C"
+                    </text>
+                })}
                 {x_ticks}
                 {y_ticks}
                 {previous
@@ -2275,15 +2372,16 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
         let chosen = move || selected.get() == index;
         let can_add = move || {
             !busy.get()
+                && !on_chip.get()
                 && draft.with(|d| {
                     d.clone()
                         .is_some_and(|mut c| c.insert_after(index).is_some())
                 })
         };
-        let can_remove = move || !busy.get() && count.get() > FAN_CURVE_MIN_POINTS && !last();
+        let can_remove = move || !busy.get() && !on_chip.get() && count.get() > FAN_CURVE_MIN_POINTS && !last();
         let cell = move |duty: bool| {
             let key = format!("fan:{index}:{}", if duty { "p" } else { "t" });
-            let locked = move || duty && last();
+            let locked = move || duty && last() || firmware_shown.get();
             view! {
                 <label class="fan-cell" class:duty=duty class:locked=locked>
                     {duty.then(|| view! { <span class="fan-unit">"%"</span> })}
@@ -2357,7 +2455,7 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                 {cell(true)}
                 <button
                     class="fan-rowbtn"
-                    class:shown=chosen
+                    class:shown=move || chosen() && !on_chip.get()
                     title="Bu noktayla sonraki arasına nokta ekle"
                     data-focus=move || (chosen() && can_add()).then_some("1")
                     data-focus-key=format!("fan:{index}:add")
@@ -2382,7 +2480,7 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                 </button>
                 <button
                     class="fan-rowbtn"
-                    class:shown=chosen
+                    class:shown=move || chosen() && !on_chip.get()
                     title="Bu noktayı sil"
                     data-focus=move || (chosen() && can_remove()).then_some("1")
                     data-focus-key=format!("fan:{index}:remove")
@@ -2415,6 +2513,8 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             ("Yeniden başlatma bekliyor", "pending")
         } else if stale.get() {
             ("Kayıtlı", "draft")
+        } else if firmware_shown.get() {
+            ("BIOS yönetiyor", "draft")
         } else {
             ("Eğri etkin", "ok")
         }
@@ -2426,7 +2526,11 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             <div class="fan-card fan-table">
                 <div class="fan-card-head">
                     <b>"Noktalar"</b>
-                    <span>{move || format!("{} / {FAN_CURVE_MAX_POINTS}", count.get())}</span>
+                    <span>{move || if on_chip.get() {
+                        String::new()
+                    } else {
+                        format!("{} / {FAN_CURVE_MAX_POINTS}", count.get())
+                    }}</span>
                 </div>
                 <div class="fan-cols"><span>"#"</span><span>"Sıcaklık"</span><span>"PWM"</span></div>
                 <div class="fan-rows" data-row="1">
@@ -2441,6 +2545,10 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                             .into()
                     } else if let Some(warning) = fan.with(|s| s.as_ref().and_then(|s| s.warning.clone())) {
                         warning
+                    } else if firmware_shown.get() {
+                        "BIOS'un eğrisi değiştirilmez: Dengeli ya da Serin'i seçip onu değiştirin.".into()
+                    } else if on_chip.get() {
+                        "Son nokta güvenlik için %100'de sabit.".into()
                     } else {
                         "Son nokta güvenlik için %100'de sabit. PWM 1–19 % fanın durabildiği \
                          aralık olduğu için atlanır."
@@ -2456,6 +2564,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             let Some(s) = s else {
                 return Vec::new();
             };
+            if let Some(chip) = &s.chip {
+                return fan_chip_info(s, chip);
+            }
             vec![
                 ("Denetleyen", "Çekirdek · pwm-fan".to_string(), ""),
                 ("Kart", s.board.clone().unwrap_or_else(|| "—".into()), ""),
@@ -2527,13 +2638,13 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         })
                         .collect_view()}
                 </div>
-                <p class="panel-note">
+                {(!on_chip.get()).then(|| view! { <p class="panel-note">
                     "PWM fana giden güç oranıdır, dönüş hızı değildir: bu kartta devir ölçen hat \
                      yok. 50 Hz düzeltmesi bu kartın donanımı için gerekir ve değiştirilemez; bir \
                      ayar değil, kartın bir özelliği. Eğri çekirdeğe 1 °C aralıklı eşikler \
                      olarak yazılır; çizim ile fanın gerçek davranışı arasındaki fark bir \
                      dereceden azdır. Kaydedilen eğri yeniden başlatınca yüklenir."
-                </p>
+                </p> })}
             </div>
         }
     };
@@ -2553,7 +2664,11 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                                 tabindex="-1"
                                 disabled=move || busy.get()
                                 on:click=move |_| {
-                                    draft.set(FanCurve::preset(preset));
+                                    draft.set(if on_chip.get_untracked() {
+                                        fan_chip_preset(preset)
+                                    } else {
+                                        FanCurve::preset(preset)
+                                    });
                                     selected.set(0);
                                     note.set(format!("{} yüklendi. Kaydedince uygulanır.", preset.label()));
                                 }
@@ -2565,6 +2680,24 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                     <span class="fan-seg-opt label" class:on=move || profile() == Some(FanProfile::Custom)>
                         {FanProfile::Custom.label()}
                     </span>
+                    {on_chip.get().then(|| view! {
+                        <button
+                            class="fan-seg-opt"
+                            class:on=move || firmware_shown.get()
+                            data-focus=move || (!busy.get()).then_some("1")
+                            tabindex="-1"
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                if let Some(firmware) = chip.get_untracked() {
+                                    note.set(String::new());
+                                    selected.set(0);
+                                    give(firmware.as_curve(FanProfile::Board));
+                                }
+                            }
+                        >
+                            "BIOS eğrisi"
+                        </button>
+                    })}
                 </div>
             })}
         </div>
@@ -2579,7 +2712,7 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
             Some(true) => view! {
                 <div class="fan-readings">
                     <div class="fan-reading">
-                        <span class="k">"SoC sıcaklığı"</span>
+                        <span class="k">{move || if on_chip.get() { "Sıcaklık" } else { "SoC sıcaklığı" }}</span>
                         <span class="v">{read(|s| {
                             s.temperature_c.map_or_else(|| "—".into(), |c| format!("{c:.1} °C"))
                         })}</span>
@@ -2588,14 +2721,22 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         <span class="k">"Fan gücü (PWM)"</span>
                         <span class="v">
                             {read(|s| s.pwm.map_or_else(|| "—".into(), |p| format!("%{}", fan_percent(p))))}
-                            <small>{read(|s| s.pwm.map_or_else(String::new, |p| format!("{p}/255")))}</small>
+                            <small>{read(|s| match (&s.chip, s.rpm) {
+                                (Some(_), Some(rpm)) => format!("{rpm} dev/dk"),
+                                (Some(_), None) => String::new(),
+                                (None, _) => s.pwm.map_or_else(String::new, |p| format!("{p}/255")),
+                            })}</small>
                         </span>
                     </div>
                     <div class="fan-reading">
                         <span class="k">"Eğri"</span>
                         <span class="v">
                             {move || format!("{} nokta", count.get())}
-                            <small>{move || profile().map_or("—", FanProfile::label)}</small>
+                            <small>{move || if firmware_shown.get() {
+                                "BIOS"
+                            } else {
+                                profile().map_or("—", FanProfile::label)
+                            }}</small>
                         </span>
                     </div>
                     <span class=move || format!("fan-state {}", state().1)>{move || state().0}</span>
@@ -2624,7 +2765,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                                             <i class="lg-running"></i>"Önceki"
                                         })}
                                         <i class="lg-now"></i>"Şu an"
-                                        <i class="lg-band"></i>"Kısma"
+                                        {move || (!on_chip.get()).then(|| view! {
+                                            <i class="lg-band"></i>"Kısma"
+                                        })}
                                     </span>
                                 </div>
                                 {graph}
@@ -2640,7 +2783,11 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         label="Kaydet"
                         variant="primary"
                         disabled=Signal::derive(move || {
-                            busy.get() || !unsaved.get() || !valid.get()
+                            // On a chip, a saved curve that is not in it can be
+                            // written again.
+                            busy.get()
+                                || !(unsaved.get() || on_chip.get() && stale.get())
+                                || !valid.get()
                         })
                         on_press=save
                     />
@@ -2654,7 +2801,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         })
                     />
                     <Action
-                        label="Varsayılana dön"
+                        label=Signal::derive(move || {
+                            if on_chip.get() { "Varsayılana dön (Dengeli)" } else { "Varsayılana dön" }.to_string()
+                        })
                         variant="ghost"
                         disabled=Signal::derive(move || busy.get())
                         on_press=reset
@@ -2666,7 +2815,9 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                         variant="ghost"
                         on_press=Callback::new(move |()| advanced.update(|open| *open = !*open))
                     />
-                    <span class="fan-foot">"Kaydedilen eğri yeniden başlatınca etkin olur."</span>
+                    {move || (!on_chip.get()).then(|| view! {
+                        <span class="fan-foot">"Kaydedilen eğri yeniden başlatınca etkin olur."</span>
+                    })}
                 </div>
 
                 {move || prompt.get().then(|| view! {
@@ -2702,6 +2853,77 @@ fn Cooling(fan: RwSignal<Option<FanStatus>>) -> impl IntoView {
                 .into_any(),
         }}
     }
+}
+
+/// The graph's right edge where a chip drives the fan.
+const FAN_CHIP_MAX_C: f64 = 100.0;
+
+/// The line of a curve a chip runs: the start duty below its first point,
+/// where the kernel's would be off.
+fn fan_chip_line(curve: &FanCurve, firmware: &FanChipCurve) -> Vec<(f64, f64)> {
+    if curve.profile == FanProfile::Board {
+        return firmware.polyline(FAN_CHIP_MAX_C);
+    }
+    FanChipCurve::from_curve(curve, firmware)
+        .map(|chip| chip.polyline(FAN_CHIP_MAX_C))
+        .unwrap_or_default()
+}
+
+/// The technical readings of a box whose chip drives the fan.
+fn fan_chip_info(s: &FanStatus, chip: &FanChip) -> Vec<(&'static str, String, &'static str)> {
+    let dash = || "—".to_string();
+    let celsius = |value: Option<f64>| value.map_or_else(dash, |c| format!("{c:.1} °C"));
+    let running = &chip.running;
+    vec![
+        ("Denetleyen", "ITE IT8613E · kendi otomatik kipi".to_string(), ""),
+        ("Kart", s.board.clone().unwrap_or_else(dash), ""),
+        (
+            "Dönüş hızı",
+            s.rpm.map_or_else(|| "Okunamadı".into(), |rpm| format!("{rpm} dev/dk")),
+            "",
+        ),
+        (
+            "Fan gücü",
+            s.pwm.map_or_else(dash, |pwm| {
+                let from = if chip.duty_from_curve { "eğriden" } else { "çipten" };
+                format!("{pwm} / 255 · {from}")
+            }),
+            "",
+        ),
+        (
+            "Fanın izlediği sensör",
+            format!("{} · {}. kanal", celsius(s.temperature_c), chip.channel),
+            "",
+        ),
+        ("İşlemcinin kendi sensörü", celsius(chip.cpu_c), ""),
+        (
+            "Çipteki eğri",
+            format!(
+                "{} °C'ye kadar %{} · tam güç {} °C",
+                running.start_c,
+                fan_percent(running.start_pwm),
+                running.full_c
+            ),
+            "",
+        ),
+        ("Çipteki eğim", format!("{:.1} PWM / °C", f64::from(running.slope) / 8.0), ""),
+        (
+            "PWM frekansı",
+            s.pwm_frequency_hz.map_or_else(dash, |hz| format!("{:.0} kHz", hz / 1000.0)),
+            "",
+        ),
+    ]
+}
+
+/// A reason as a sentence of the page's.
+fn fan_sentence(why: &str) -> String {
+    let mut letters = why.chars();
+    let first: String = match letters.next() {
+        Some('i') => "İ".into(),
+        Some(letter) => letter.to_uppercase().collect(),
+        None => String::new(),
+    };
+    format!("{first}{}.", letters.as_str())
 }
 
 /// A duty as the whole percent the page prints.

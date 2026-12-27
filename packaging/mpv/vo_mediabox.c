@@ -120,6 +120,8 @@
 struct held {
     uint64_t id;
     struct mp_image *image;
+    /* A VA-API frame's dma-buf mapping (map_vaapi); NULL for the others. */
+    AVFrame *mapped;
 };
 
 struct priv {
@@ -159,6 +161,8 @@ struct priv {
     AVBufferRef *upload_device;
     struct mp_hwdec_ctx upload;
     int upload_formats[6];
+    /* That device is VA-API's: its frames are taken too. */
+    bool vaapi;
 };
 
 /* Which matrix, which range and which transfer curve the frame carries.
@@ -265,6 +269,7 @@ static void trace_frame(struct priv *p, char event, uint64_t id, double pts)
 static void release_held(struct priv *p, int index)
 {
     talloc_free(p->held[index].image);
+    av_frame_free(&p->held[index].mapped);
     for (int i = index; i + 1 < p->nheld; i++)
         p->held[i] = p->held[i + 1];
     p->nheld--;
@@ -502,6 +507,37 @@ static void wait_vblank(struct vo *vo)
         read_display(vo);
 }
 
+/* The VA-API device, on a machine whose decoder that is (Intel).
+ *
+ * Unlike MPP's, this decoder is a hwaccel and is driven through the output's
+ * own device, so the device offered here is both the decoder's and the one a
+ * software-decoded frame is uploaded into. Its frames are VA surfaces;
+ * draw_frame exports each as dma-bufs (map_vaapi). NV12 and P010 are what the
+ * display's planes scan out of what it makes. */
+static void offer_vaapi(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+
+    if (av_hwdevice_ctx_create(&p->upload_device, AV_HWDEVICE_TYPE_VAAPI,
+                               NULL, NULL, 0) < 0)
+    {
+        MP_WARN(vo, "VA-API aygıtı açılamadı; görüntü gösterilemez\n");
+        p->upload_device = NULL;
+        return;
+    }
+    p->vaapi = true;
+    p->upload_formats[0] = IMGFMT_NV12;
+    p->upload_formats[1] = IMGFMT_P010;
+    p->upload_formats[2] = 0;
+    p->upload = (struct mp_hwdec_ctx){
+        .driver_name = "vaapi",
+        .av_device_ref = p->upload_device,
+        .supported_formats = p->upload_formats,
+        .hw_imgfmt = IMGFMT_VAAPI,
+    };
+    hwdec_devices_add(vo->hwdec_devs, &p->upload);
+}
+
 /* Where a frame no hardware decoder made goes: into an MPP buffer.
  *
  * RK3588 has decoders for H.264, HEVC, VP9, AV1, AVS2 (RKVDEC) and for MPEG-1,
@@ -534,14 +570,20 @@ static void wait_vblank(struct vo *vo)
  *
  * The MPP decoders do not share it: mpv opens them by their frames method,
  * which takes no device from the output, and each makes an MPP device of its
- * own. The upload needs no more than this one. */
+ * own. The upload needs no more than this one.
+ *
+ * An FFmpeg without the MPP device is not this chip's: see offer_vaapi. */
 static void offer_upload(struct vo *vo)
 {
     struct priv *p = vo->priv;
 
     vo->hwdec_devs = hwdec_devices_create();
-    if (av_hwdevice_ctx_create(&p->upload_device, AV_HWDEVICE_TYPE_RKMPP,
-                               NULL, NULL, 0) < 0)
+    enum AVHWDeviceType rkmpp = av_hwdevice_find_type_by_name("rkmpp");
+    if (rkmpp == AV_HWDEVICE_TYPE_NONE) {
+        offer_vaapi(vo);
+        return;
+    }
+    if (av_hwdevice_ctx_create(&p->upload_device, rkmpp, NULL, NULL, 0) < 0)
     {
         MP_WARN(vo, "MPP aygıtı açılamadı; yazılımla çözülen görüntü gösterilemez\n");
         p->upload_device = NULL;
@@ -623,7 +665,8 @@ static int query_format(struct vo *vo, int format)
     /* Only frames with a dma-buf. A software-decoded frame is not taken
      * here: mpv uploads it into the device offer_upload names and hands it
      * over as DRM PRIME like the decoder's own. */
-    return format == IMGFMT_DRMPRIME;
+    struct priv *p = vo->priv;
+    return format == IMGFMT_DRMPRIME || (p->vaapi && format == IMGFMT_VAAPI);
 }
 
 /* What the film says about itself, once per configuration.
@@ -681,7 +724,7 @@ static int reconfig(struct vo *vo, struct mp_image *img)
 {
     struct priv *p = vo->priv;
 
-    if (img->imgfmt != IMGFMT_DRMPRIME) {
+    if (!query_format(vo, img->imgfmt)) {
         MP_ERR(vo, "donanım kod çözücüsünden gelmeyen bir kare: %s\n",
                mp_imgfmt_to_name(img->imgfmt));
         return VO_ERROR;
@@ -808,6 +851,44 @@ done:
     talloc_free(sbs);
 }
 
+/* A VA surface as dma-bufs, waited for until the decoder has finished with it
+ * (AV_HWFRAME_MAP_READ: vaSyncSurface), without a copy. The mapping keeps the
+ * surface. FFmpeg exports the luma and the chroma as a layer each (R8 and
+ * GR88, libavutil/hwcontext_vaapi.c, vaapi_map_to_drm_esh); they are one
+ * picture to the display, so they are put together again under the surface's
+ * own format. NULL, and said, when it is not one the planes take. */
+static AVFrame *map_vaapi(struct vo *vo, struct mp_image *mpi,
+                          AVDRMLayerDescriptor *whole)
+{
+    uint32_t format = mpi->params.hw_subfmt == IMGFMT_NV12 ? DRM_FORMAT_NV12 :
+                      mpi->params.hw_subfmt == IMGFMT_P010 ? DRM_FORMAT_P010 : 0;
+    AVFrame *surface = format ? mp_image_to_av_frame(mpi) : NULL;
+    AVFrame *mapped = surface ? av_frame_alloc() : NULL;
+    int error = AVERROR(ENOSYS);
+    if (mapped) {
+        mapped->format = AV_PIX_FMT_DRM_PRIME;
+        error = av_hwframe_map(mapped, surface,
+                               AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+    }
+    av_frame_free(&surface);
+    if (error < 0) {
+        MP_ERR(vo, "VA yüzeyi (%s) dma-buf olarak verilemedi: %s\n",
+               mp_imgfmt_to_name(mpi->params.hw_subfmt), av_err2str(error));
+        av_frame_free(&mapped);
+        return NULL;
+    }
+
+    const AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)mapped->data[0];
+    *whole = (AVDRMLayerDescriptor){ .format = format };
+    for (int l = 0; l < desc->nb_layers; l++) {
+        for (int i = 0; i < desc->layers[l].nb_planes; i++) {
+            if (whole->nb_planes < AV_DRM_MAX_PLANES)
+                whole->planes[whole->nb_planes++] = desc->layers[l].planes[i];
+        }
+    }
+    return mapped;
+}
+
 static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 {
     struct priv *p = vo->priv;
@@ -827,8 +908,17 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     struct mp_image *mpi = frame->current;
     AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)mpi->planes[0];
+    AVDRMLayerDescriptor whole;
+    AVFrame *mapped = NULL;
+    if (mpi->imgfmt == IMGFMT_VAAPI) {
+        mapped = map_vaapi(vo, mpi, &whole);
+        if (!mapped)
+            return VO_FALSE;
+        desc = (AVDRMFrameDescriptor *)mapped->data[0];
+    }
     if (!desc || desc->nb_layers < 1 || desc->nb_objects < 1) {
         MP_ERR(vo, "karede dma-buf tanımı yok\n");
+        av_frame_free(&mapped);
         return VO_FALSE;
     }
 
@@ -836,10 +926,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      * into separate layers would need a framebuffer each and this display
      * controller shows one buffer per window, so it is refused here rather than
      * by an ioctl with a worse message. */
-    if (desc->nb_layers > 1)
+    if (desc->nb_layers > 1 && !mapped)
         MP_WARN(vo, "karede %d katman var, ilki kullanılıyor\n", desc->nb_layers);
 
-    AVDRMLayerDescriptor *layer = &desc->layers[0];
+    AVDRMLayerDescriptor *layer = mapped ? &whole : &desc->layers[0];
     int nplanes = MPMIN(layer->nb_planes, MBV_MAX_FDS);
 
     int fds[MBV_MAX_FDS];
@@ -868,6 +958,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             MP_WARN(vo, "arayüz kareleri geri vermiyor; yeni kare atlanıyor\n");
             p->said_full = true;
         }
+        av_frame_free(&mapped);
         return VO_TRUE;
     }
 
@@ -891,8 +982,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     put32(message + 80, p->d_w > 0 ? (uint32_t)p->d_w : 0);
     put32(message + 84, p->d_h > 0 ? (uint32_t)p->d_h : 0);
 
-    if (!send_message(vo, message, fds, nplanes))
+    if (!send_message(vo, message, fds, nplanes)) {
+        av_frame_free(&mapped);
         return VO_FALSE;
+    }
 
     trace_frame(p, 'S', id, mpi->pts);
 
@@ -901,6 +994,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     p->held[p->nheld++] = (struct held){
         .id = id,
         .image = mp_image_new_ref(mpi),
+        .mapped = mapped,
     };
     if (p->said_full) {
         MP_WARN(vo, "arayüz kareleri yeniden geri veriyor (%llu kare atlandı)\n",

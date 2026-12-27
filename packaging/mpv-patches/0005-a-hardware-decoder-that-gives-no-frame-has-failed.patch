@@ -65,14 +65,14 @@ not fall back on errors either (--hwdec-software-fallback=no, or above 32).
  
      for (int n = 0; n < ctx->num_requeue_packets; n++)
          talloc_free(ctx->requeue_packets[n]);
-@@ -1203,6 +1212,14 @@
+@@ -1210,6 +1219,14 @@
      }
  }
  
 +// A Rockchip MPP decoder: a whole hardware decoder, not a hwaccel.
 +static bool mpp_decoder(vd_ffmpeg_ctx *ctx)
 +{
-+    return ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_RKMPP && ctx->avctx &&
++    return is_rkmpp(ctx->hwdec.lavc_device) && ctx->avctx &&
 +           ctx->avctx->codec &&
 +           (ctx->avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE);
 +}
@@ -80,7 +80,7 @@ not fall back on errors either (--hwdec-software-fallback=no, or above 32).
  static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
  {
      vd_ffmpeg_ctx *ctx = vd->priv;
-@@ -1228,6 +1245,33 @@
+@@ -1235,6 +1252,33 @@
      if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
          return ret;
  
@@ -114,7 +114,7 @@ not fall back on errors either (--hwdec-software-fallback=no, or above 32).
      if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
          ctx->hwdec_opts->software_fallback <= 32)
      {
-@@ -1321,6 +1365,39 @@
+@@ -1328,6 +1372,39 @@
  
      int ret = decode_frame(vd);
  

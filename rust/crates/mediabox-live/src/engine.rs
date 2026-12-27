@@ -35,7 +35,8 @@ use crate::plane::{Picture, Plane, Sent};
 use crate::stamp::{Class, LiveEdge, Packetizer, Piece, Stamp, Stamped};
 
 pub struct Options {
-    /// The element that decodes video: `mppvideodec` on the appliance.
+    /// The element that decodes video: `mppvideodec` on the appliance, or
+    /// `va` for VA-API's, one element a codec (`video_decoder`).
     pub video_decoder: String,
     pub audio: Audio,
     /// "Oynatımı görüntüye eşitle": every plan is played as PCM
@@ -60,6 +61,9 @@ pub struct Options {
 pub struct Audio {
     /// The ALSA PCM; `None`: sound goes nowhere.
     pub device: Option<String>,
+    /// The kernel's number for that PCM, where the name counts otherwise
+    /// (`AudioDevice::pcm_device`).
+    pub pcm_device: Option<u32>,
     pub passthrough: Vec<AudioCodec>,
     /// Linear gain: mpv's volume is cubic (`(v/100)^3`), and this keeps that.
     pub gain: f64,
@@ -79,6 +83,7 @@ impl Audio {
         let volume = f64::from(plan.player_volume()) / 100.0;
         Self {
             device: plan.device.as_ref().map(|device| device.pcm.clone()),
+            pcm_device: plan.device.as_ref().and_then(|device| device.pcm_device),
             passthrough: if display_sync { Vec::new() } else { plan.passthrough.clone() },
             gain: volume.powi(3),
             muted: plan.muted,
@@ -600,6 +605,13 @@ struct Feed {
 /// 3-51 ms ahead of its PTS; behind the broadcast 148-192 ms. With
 /// tsdemux's sound it had taken 700 ms (`DEMUX_LATENCY_MS`).
 pub const LATENCY_MS: u64 = 150;
+
+/// The same for VA-API's decoders. They hold a picture back until those shown
+/// before it are out and say so, 120 ms of a 25 fps MPEG-2 channel, which
+/// with the 60 ms of the rest is more than `LATENCY_MS`: the pipeline refused
+/// it as too short (2026-12-26, EQ14). Room for five pictures at 25 fps, what
+/// the picture buffer of an SD H.264 channel holds at level 3.
+const VA_LATENCY_MS: u64 = 260;
 
 /// The waits before each try at the sound device again, after one failed:
 /// 1.55 s in all, then it is given up on until asked again. The HDMI
@@ -1143,6 +1155,19 @@ fn make(factory: &str) -> Result<gst::Element, String> {
         .map_err(|_| format!("GStreamer öğesi yok: {factory}"))
 }
 
+/// `Options::video_decoder` for VA-API.
+const VA: &str = "va";
+
+/// The element that decodes `name`: the one chosen, or VA-API's for it.
+fn video_decoder<'a>(chosen: &'a str, name: &str) -> &'a str {
+    match (chosen, name) {
+        (VA, "video/x-h264") => "vah264dec",
+        (VA, "video/x-h265") => "vah265dec",
+        (VA, _) => "vampeg2dec",
+        _ => chosen,
+    }
+}
+
 fn first_of(factories: &[&str]) -> Option<gst::Element> {
     factories.iter().find_map(|factory| gst::ElementFactory::make(factory).build().ok())
 }
@@ -1163,7 +1188,9 @@ impl Engine {
         // The whole pipeline's latency, set rather than asked of its elements
         // (tsdemux would say 700 ms): what a picture and its sound wait past
         // their PTS on the broadcast's clock (`LATENCY_MS`).
-        let ms = std::env::var("MEDIABOX_LIVE_LATENCY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(LATENCY_MS);
+        let ms = std::env::var("MEDIABOX_LIVE_LATENCY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(
+            if options.video_decoder == VA { VA_LATENCY_MS } else { LATENCY_MS },
+        );
         pipeline.set_latency(gst::ClockTime::from_mseconds(ms));
         eprintln!("mediabox-live: boru hattı gecikmesi {ms} ms");
 
@@ -1817,9 +1844,12 @@ impl Engine {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let Some(engine) = weak.upgrade() else { return };
-                let name = engine.audio.lock().unwrap_or_else(|p| p.into_inner()).device.clone();
+                let (name, number) = {
+                    let audio = engine.audio.lock().unwrap_or_else(|p| p.into_inner());
+                    (audio.device.clone(), audio.pcm_device)
+                };
                 if name != device_for {
-                    device = name.as_deref().map(crate::health::Device::for_name).unwrap_or_default();
+                    device = name.as_deref().map(|name| crate::health::Device::for_name(name, number)).unwrap_or_default();
                     device_for = name;
                 }
                 device.sample();
@@ -2503,6 +2533,7 @@ impl Engine {
                 gst::PadProbeReturn::Ok
             });
         }
+        let va = self.options.video_decoder == VA;
         let mut last_caps: Option<gst::Caps> = None;
         let mut described: Option<Described> = None;
         let mut described_for = 0u64;
@@ -2546,7 +2577,7 @@ impl Engine {
                     {
                         described_for = channel;
                         last_caps = Some(caps.to_owned());
-                        described = describe(caps);
+                        described = describe(caps, va);
                         if let Some(found) = &described {
                             plane.send_hdr(found.eotf);
                             let mut info = shared.info.lock().unwrap_or_else(|p| p.into_inner());
@@ -3068,7 +3099,7 @@ impl Engine {
                     gst::PadProbeReturn::Ok
                 });
             }
-            let decoder = make(&self.options.video_decoder)?;
+            let decoder = make(video_decoder(&self.options.video_decoder, name))?;
             if mediabox_core::timeline::enabled()
                 && let Some(input) = decoder.static_pad("sink")
             {
@@ -3210,7 +3241,34 @@ impl Engine {
             }
             let video_elements: Arc<Mutex<Vec<gst::Element>>> = Arc::new(Mutex::new(Vec::new()));
             let video_pads: Arc<Mutex<Vec<(gst::Element, gst::Pad)>>> = Arc::new(Mutex::new(Vec::new()));
-            self.chain(pad, &[parser, decoder, ahead], &self.video_selector, &video_elements, &video_pads)?;
+            let mut elements = vec![parser, decoder];
+            if self.options.video_decoder == VA {
+                // Any memory would do for the sink, and these elements then
+                // keep their own: the plane wants dma-bufs, tiled as decoded.
+                let dmabuf = make("capsfilter")?;
+                dmabuf.set_property(
+                    "caps",
+                    gst::Caps::builder("video/x-raw").features(["memory:DMABuf"]).field("format", "DMA_DRM").build(),
+                );
+                // They give dma-bufs only to one that reads where the planes
+                // are from the buffer's own `VideoMeta`
+                // (gst_va_base_dec_decide_allocation). `picture` does; an
+                // appsink does not say so by itself.
+                if let Some(pad) = dmabuf.static_pad("sink") {
+                    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                        if let Some(query) = info.query_mut()
+                            && let gst::QueryViewMut::Allocation(allocation) = query.view_mut()
+                        {
+                            allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+                            return gst::PadProbeReturn::Handled;
+                        }
+                        gst::PadProbeReturn::Ok
+                    });
+                }
+                elements.push(dmabuf);
+            }
+            elements.push(ahead);
+            self.chain(pad, &elements, &self.video_selector, &video_elements, &video_pads)?;
             let new = VideoParts { program: program.clone(), pad: pad.clone(), elements: video_elements, pads: video_pads };
             let old = programme.video.lock().unwrap_or_else(|p| p.into_inner()).replace(new);
             if let Some(old) = old {
@@ -5962,6 +6020,8 @@ struct Described {
     display: (u32, u32),
     /// Columns left off at the left and again at the right (SD blanking).
     crop_x: u32,
+    /// The buffers' layout; 0 is linear.
+    modifier: u64,
     colour: u32,
     eotf: u8,
     fps: Option<f64>,
@@ -5979,12 +6039,34 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*code)
 }
 
-fn describe(caps: &gst::CapsRef) -> Option<Described> {
-    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+/// `va`: from VA-API's decoders, the only ones whose P010 and tiled dma-bufs
+/// are taken.
+fn describe(caps: &gst::CapsRef, va: bool) -> Option<Described> {
+    // VA-API's dma-bufs have "DMA_DRM" for the format and name their own and
+    // their layout beside it. Read as the format it is, so what the caps do
+    // not say -- the colour of a stream that names none -- is filled in as
+    // for any other.
+    let mut plain = caps.to_owned();
+    let mut modifier = 0;
+    if va && caps.structure(0).is_some_and(|s| s.get::<&str>("format") == Ok("DMA_DRM")) {
+        let drm = gst_video::VideoInfoDmaDrm::from_caps(caps).ok()?;
+        let format = match drm.fourcc() {
+            f if f == fourcc(b"NV12") => "NV12",
+            f if f == fourcc(b"P010") => "P010_10LE",
+            other => {
+                eprintln!("mediabox-live: düzlemin almadığı biçim: {}", String::from_utf8_lossy(&other.to_le_bytes()));
+                return None;
+            }
+        };
+        modifier = drm.modifier();
+        plain.make_mut().set("format", format);
+    }
+    let info = gst_video::VideoInfo::from_caps(&plain).ok()?;
     let fourcc = match info.format() {
         gst_video::VideoFormat::Nv12 => fourcc(b"NV12"),
         gst_video::VideoFormat::Nv16 => fourcc(b"NV16"),
         gst_video::VideoFormat::Nv1210le40 => fourcc(b"NV15"),
+        gst_video::VideoFormat::P01010le if va => fourcc(b"P010"),
         other => {
             eprintln!("mediabox-live: düzlemin almadığı biçim: {other:?}");
             return None;
@@ -6012,8 +6094,9 @@ fn describe(caps: &gst::CapsRef) -> Option<Described> {
         (width, (u64::from(height) * pd / pn) as u32)
     };
     // The aspect a stream signals is the picture's, the 704 middle columns
-    // of a 720-wide SD line: the blanking at its sides is left off.
-    let crop_x = if width == 720 && matches!(info.format(), gst_video::VideoFormat::Nv12 | gst_video::VideoFormat::Nv16) {
+    // of a 720-wide SD line: the blanking at its sides is left off. By moving
+    // where the buffer starts, which a tiled one does not allow.
+    let crop_x = if width == 720 && modifier == 0 && matches!(info.format(), gst_video::VideoFormat::Nv12 | gst_video::VideoFormat::Nv16) {
         SD_BLANKING_COLUMNS
     } else {
         0
@@ -6041,6 +6124,7 @@ fn describe(caps: &gst::CapsRef) -> Option<Described> {
         height,
         display,
         crop_x,
+        modifier,
         colour: encoding | (full << 4) | (u32::from(eotf) << 8),
         eotf,
         fps,
@@ -6060,7 +6144,7 @@ fn picture(found: &Described, buffer: &gst::BufferRef) -> Option<Picture> {
         fds: [-1; 4],
         pitches: [0; 4],
         offsets: [0; 4],
-        modifier: 0,
+        modifier: found.modifier,
         colour: found.colour,
         display: found.display,
     };

@@ -1,4 +1,5 @@
-use clap::{Parser, Subcommand};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use mediabox_core::{
     ColorFormat, ColorMode, FanPoint, FanProfile, OutputStatus, Request, ResolutionChoice, Response,
     Surface,
@@ -171,6 +172,10 @@ enum FanProfileArg {
     Balanced,
     Cool,
     Custom,
+    /// Not a value on the command line but where a chip drives the fan
+    /// (`arguments`).
+    #[value(skip)]
+    Bios,
 }
 
 impl From<FanProfileArg> for FanProfile {
@@ -179,6 +184,7 @@ impl From<FanProfileArg> for FanProfile {
             FanProfileArg::Balanced => FanProfile::Balanced,
             FanProfileArg::Cool => FanProfile::Cool,
             FanProfileArg::Custom => FanProfile::Custom,
+            FanProfileArg::Bios => FanProfile::Board,
         }
     }
 }
@@ -699,9 +705,44 @@ enum MediaCommand {
     StatusHere,
 }
 
+/// The command line. The PC build's fan is on a chip that runs a curve at once,
+/// and the help says so there; a board's build has none of it.
+fn arguments() -> Args {
+    if !cfg!(target_arch = "x86_64") {
+        return Args::parse();
+    }
+    let command = Args::command().mut_subcommand("fan", |fan| {
+        fan.about("The fan as its chip runs it, and its curve")
+            .mut_subcommand("status", |status| {
+                status.about("The chip's temperature, the fan's duty and speed, and the curve")
+            })
+            .mut_subcommand("set", |set| {
+                set.about("Give the chip a curve, live at once. `custom` takes 2 --point T:PWM; \
+                           `bios` is the firmware's own")
+                    .mut_arg("profile", |profile| {
+                        let names = PossibleValuesParser::new(["balanced", "cool", "custom", "bios"]);
+                        profile.value_parser(names.map(|name| match name.as_str() {
+                            "balanced" => FanProfileArg::Balanced,
+                            "cool" => FanProfileArg::Cool,
+                            "custom" => FanProfileArg::Custom,
+                            _ => FanProfileArg::Bios,
+                        }))
+                    })
+                    .mut_arg("points", |point| {
+                        point.help(
+                            "The start or the full duty of a custom curve, \
+                             e.g. --point 40:50 --point 70:255",
+                        )
+                    })
+            })
+            .mut_subcommand("reset", |reset| reset.about("Go back to the product's default curve, balanced, at once"))
+    });
+    Args::from_arg_matches(&command.get_matches()).unwrap_or_else(|error| error.exit())
+}
+
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    let args = arguments();
     let mut request = to_request(&args.command);
     if let Command::Audio { command } = &args.command {
         match audio_request(&args.socket, command).await {
@@ -1206,7 +1247,11 @@ fn print_output(value: &Value, detail: Option<&str>) -> Result<(), String> {
         println!(
             "Sürücü: {} · {}{}",
             known(&observed.mode),
-            observed.colour.map(|mode| mode.label()).unwrap_or_else(|| known(&observed.bus_format)),
+            match observed.colour {
+                Some(mode) => mode.label(),
+                None if observed.format_not_reported() => "renk biçimini sürücü bildirmiyor".into(),
+                None => known(&observed.bus_format),
+            },
             match &observed.phy_clock_khz {
                 mediabox_core::Observed::Known(khz) => format!(" · PHY {} kHz", khz),
                 mediabox_core::Observed::Unknown(_) => String::new(),

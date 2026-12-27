@@ -29,6 +29,8 @@ use tokio::sync::Mutex;
 /// every film fell back to software or failed outright. systemd starts it
 /// in its own context instead — the same context every time.
 const UNIT: &str = "mediabox-player.service";
+/// mpv keeps what it is given under `user-data` and does nothing with it.
+const FILM_NUMBER: &str = "user-data/mediabox-film";
 
 /// What is playing here, if anything.
 #[derive(Debug, Clone)]
@@ -69,6 +71,14 @@ impl Playing {
     pub fn session_id(&self) -> Option<&str> {
         match &self.content {
             Playback::Film { session_id, .. } => Some(session_id),
+            Playback::Live { .. } => None,
+        }
+    }
+
+    /// Where the film comes from, before this box's own proxy.
+    pub fn origin(&self) -> Option<&str> {
+        match &self.content {
+            Playback::Film { origin, .. } => Some(origin),
             Playback::Live { .. } => None,
         }
     }
@@ -386,6 +396,62 @@ impl PlayerManager {
         self.film.store(film, Ordering::SeqCst);
     }
 
+    /// Where the film playing is written down (`film_record`).
+    pub fn records(&self) -> crate::film_record::Records {
+        crate::film_record::Records::at(self.socket.with_file_name("film.json"))
+    }
+
+    /// Whether the player on the socket is the one `url` was given to: it may
+    /// still be starting, and is asked for a moment while its unit runs.
+    pub async fn plays(&self, url: &str) -> bool {
+        for _ in 0..10 {
+            if let Some(path) = self.property("path").await {
+                return path.as_str() == Some(url);
+            }
+            if !cfg!(test) && !crate::daemon::unit_active(UNIT).await {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        false
+    }
+
+    /// Whether the player's unit is there at all, answering or not.
+    pub async fn unit_lives(&self) -> bool {
+        match crate::lifecycle::systemctl(&["is-active", UNIT]).await {
+            Ok(said) => !matches!(String::from_utf8_lossy(&said.stdout).trim(), "" | "inactive" | "failed" | "unknown"),
+            Err(_) => self.answers().await,
+        }
+    }
+
+    /// The supervisor's number for the film, kept in the player as well: known
+    /// from it where the record cannot be read (`AppState::lost_film`).
+    pub async fn number_film(&self, film: u64, playing: u64) {
+        self.command_film(film, json!(["set_property", FILM_NUMBER, playing])).await;
+    }
+
+    pub async fn film_number(&self) -> Option<u64> {
+        self.property(FILM_NUMBER).await?.as_u64()
+    }
+
+    /// Take up the film a daemon before this one started, under its number.
+    /// Its sound is on the mode on the wire: none has been changed since.
+    pub async fn adopt(&self, record: &crate::film_record::FilmRecord) {
+        let mut playing = self.playing.lock().await;
+        self.film.store(record.film, Ordering::SeqCst);
+        self.holding.store(record.held, Ordering::SeqCst);
+        self.display_sync.store(record.display_sync, Ordering::SeqCst);
+        *playing = Some(Playing {
+            content: Playback::Film {
+                session_id: record.session_id.clone(),
+                source: record.source.clone(),
+                origin: record.origin.clone(),
+            },
+            title: record.title.clone(),
+            duration: record.duration,
+        });
+    }
+
     /// Let film `film` go, if it is still held. Asked of the player itself,
     /// and only once: a press of Pause since then is the viewer's, and is
     /// not undone here.
@@ -521,6 +587,15 @@ impl PlayerManager {
             .is_some_and(|answer| answer.get("error").and_then(Value::as_str) == Some("success"))
     }
 
+    /// [`Self::command`] for film `film`'s player alone; false, and nothing
+    /// sent, where it is not the one playing. Every player has the same socket,
+    /// and none is stopped, nor the next started, without `playing`'s lock
+    /// (`stop_if`): held here from the check to the answer.
+    pub async fn command_film(&self, film: u64, args: Value) -> bool {
+        let _playing = self.playing.lock().await;
+        self.film() == film && self.command(args).await
+    }
+
     /// The player's sound device opened again (`ao-reload`). The live
     /// player answers once it is open, or once it gave up after its tries
     /// (mediabox-live `SINK_RETRY_MS`, 1.55 s): longer than a request's
@@ -629,6 +704,17 @@ impl PlayerManager {
         self.ask(json!({"command": ["get_property", "pid"], "request_id": 22}))
             .await
             .is_some_and(|answer| answer.get("error").and_then(Value::as_str) == Some("success"))
+    }
+
+    /// Whether no player is there: no socket, or nobody listening on it. One
+    /// that takes the connection and is slow to answer has not left.
+    pub async fn left(&self) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        let connected = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            UnixStream::connect(&self.socket),
+        );
+        matches!(connected.await, Ok(Err(error)) if matches!(error.kind(), NotFound | ConnectionRefused))
     }
 
     pub async fn playing(&self) -> Option<Playing> {

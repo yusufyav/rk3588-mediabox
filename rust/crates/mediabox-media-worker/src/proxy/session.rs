@@ -431,11 +431,31 @@ impl SessionManager {
     ) -> Result<(MediaSession, bool), MediaError> {
         validate_source_url(source, &self.shared.policy)?;
         if decision.mode == PlaybackMode::Unsupported {
-            return Err(MediaError::session(
+            let refused = MediaError::session(
                 "SOURCE_UNSUPPORTED",
                 "this source cannot be played by this appliance",
                 Some(422),
-            ));
+            );
+            // Why, for the viewer. The default profile's answer is as it
+            // always was.
+            if decision.profile_name == crate::policy::DEFAULT_PROFILE_NAME {
+                return Err(refused);
+            }
+            let reasons: Vec<&str> = decision
+                .video
+                .reasons
+                .iter()
+                .chain(&decision.audio.reasons)
+                .filter(|reason| {
+                    reason.severity == crate::policy::reasons::Severity::Blocking
+                        || matches!(
+                            reason.code,
+                            crate::policy::reasons::DV_PROFILE5_NO_BASE_LAYER | crate::policy::reasons::DV_PROFILE_UNKNOWN
+                        )
+                })
+                .map(|reason| reason.code)
+                .collect();
+            return Err(refused.with_details(serde_json::json!({"reasons": reasons})));
         }
         // The viewer's choice is played; a risky rendition is ranked last,
         // never refused here.

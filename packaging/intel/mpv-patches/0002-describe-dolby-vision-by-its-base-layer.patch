@@ -1,0 +1,40 @@
+From: MediaBox
+Subject: decoder: describe a Dolby Vision film by its base layer
+
+FFmpeg's HEVC parser, which runs in front of VA-API, puts the RPU on every
+frame, and mpv then describes the frame as the RPU would make it:
+repr.sys = DOLBYVISION, transfer PQ. The plane shows the base layer as it is
+decoded: vo_mediabox knows no matrix for that system and would name BT.601,
+and `video-out-params` would say PQ of any film with an RPU.
+
+The stream's own description is kept beside it (`*_orig`) and is put back
+here, where the container's is added to what the stream leaves out. In the
+output it would be too late: a film tagged in its container alone would be
+described by neither. `video-dec-params` says what the stream does, without
+the container: the control plane asks it whether the samples are tagged at all.
+
+Rockchip's MPP decoder gives no such side data. Only an Intel build has this
+patch (scripts/intel/build.sh).
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -564,6 +564,20 @@
+         MP_VERBOSE(p, "Decoder format: %s\n", mp_image_params_to_str(params));
+     p->dec_format = *params;
+
++    // Shown is the base layer, without the RPU: described as the stream does,
++    // and where it does not, as the container does.
++    if (m.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
++        p->dec_format = m;
++        mp_image_params_restore_dovi_mapping(&p->dec_format);
++        if (!m.transfer_orig)
++            m.transfer_orig = c->color.transfer;
++        if (!m.primaries_orig)
++            m.primaries_orig = c->color.primaries;
++        if (!m.sys_orig)
++            m.sys_orig = c->repr.sys;
++        mp_image_params_restore_dovi_mapping(&m);
++    }
++
+     if (!quiet && opts->movie_aspect == 0)
+         MP_WARN(p, "Setting video-aspect-override to 0 is deprecated.\n"
+                    "Use --video-aspect-override=no --video-aspect-mode=ignore instead.\n");

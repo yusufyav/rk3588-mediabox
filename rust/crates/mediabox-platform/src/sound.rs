@@ -42,7 +42,7 @@ pub fn devices(platform: &Platform, roots: &Roots, alsa_cards: &Path) -> Vec<Aud
     let selected = platform
         .selected_output()
         .and_then(|output| output.audio_route().ok())
-        .map(|endpoint| endpoint.card_id.clone());
+        .map(|endpoint| endpoint.controller.clone());
     let mut found = Vec::new();
     for card in sorted_children(roots.sys("class/sound")) {
         let name = file_name(&card);
@@ -53,21 +53,31 @@ pub fn devices(platform: &Platform, roots: &Roots, alsa_cards: &Path) -> Vec<Aud
         let Some(device_number) = first_playback(&card) else { continue };
         let plug = format!("plughw:CARD={card_id},DEV={device_number}");
 
-        // A display's own sound: only while something is plugged into it.
-        let output = platform.outputs.iter().find(|output| {
-            output.audio.as_ref().is_some_and(|endpoint| endpoint.card_id == card_id)
-        });
-        if let Some(output) = output {
+        // A display's own sound: only while something is plugged into it. One
+        // output on a card of its own; every output of a card they share.
+        let mut own: Vec<_> = platform
+            .outputs
+            .iter()
+            .filter_map(|output| Some((output, output.audio.as_ref()?)))
+            .filter(|(_, endpoint)| endpoint.card_id == card_id)
+            .collect();
+        let shares = own.first().is_some_and(|(_, endpoint)| endpoint.hdmi_index.is_some());
+        if !shares {
+            own.truncate(1);
+        }
+        let displays = !own.is_empty();
+        for (output, endpoint) in own {
             if !output.connector.connected || output.audio_route().is_err() {
                 continue;
             }
-            let endpoint = output.audio.as_ref().expect("found by it");
+            // On a shared card, the output's own PCM and not the card's first.
+            let shared = endpoint.hdmi_index.zip(endpoint.pcm_device());
             let bitstream = endpoint
                 .driver
                 .as_ref()
                 .is_some_and(|driver| alsa_cards.join(format!("{driver}.conf")).is_file());
             let sink_name = output.connector.sink.as_ref().and_then(|sink| sink.name.clone());
-            let eld = read_eld(roots, index).and_then(|eld| sad_from_eld(&eld));
+            let eld = endpoint.eld.clone().or_else(|| read_eld(roots, index, 0)).and_then(|eld| sad_from_eld(&eld));
             let sink = eld.or_else(|| {
                 std::fs::read(output.connector.sysfs.join("edid"))
                     .ok()
@@ -87,15 +97,20 @@ pub fn devices(platform: &Platform, roots: &Roots, alsa_cards: &Path) -> Vec<Aud
                 card_id: card_id.clone(),
                 card_index: Some(index),
                 pcm: if bitstream {
-                    format!("hdmi:CARD={card_id},DEV=0")
+                    format!("hdmi:CARD={card_id},DEV={}", shared.map_or(0, |(hdmi, _)| hdmi))
+                } else if let Some((_, device)) = shared {
+                    format!("plughw:CARD={card_id},DEV={device}")
                 } else {
-                    plug
+                    plug.clone()
                 },
+                pcm_device: shared.map(|(_, device)| device),
                 bitstream,
                 connector: Some(output.connector.name.clone()),
-                display: selected.as_deref() == Some(card_id.as_str()),
+                display: selected.as_deref() == Some(endpoint.controller.as_str()),
                 sink,
             });
+        }
+        if displays && !shares {
             continue;
         }
 
@@ -123,6 +138,7 @@ pub fn devices(platform: &Platform, roots: &Roots, alsa_cards: &Path) -> Vec<Aud
             card_id,
             card_index: Some(index),
             pcm: plug,
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,
@@ -158,9 +174,21 @@ fn long_name(roots: &Roots, index: u32) -> Option<String> {
     })
 }
 
-/// The card's `ELD` control, read with `SNDRV_CTL_IOCTL_ELEM_READ` on its
+/// The card's driver as `/proc/asound/cards` has it: `HDA-Intel`.
+pub(crate) fn card_driver(roots: &Roots, index: u32) -> Option<String> {
+    let text = std::fs::read_to_string(roots.proc("asound/cards")).ok()?;
+    text.lines().find_map(|line| {
+        let (number, rest) = line.trim_start().split_once(' ')?;
+        (number.parse::<u32>().ok()? == index)
+            .then(|| rest.split_once("]: ").and_then(|(_, name)| name.split(" - ").next()))
+            .flatten()
+            .map(|driver| driver.trim().to_string())
+    })
+}
+
+/// The `ELD` control of the card's PCM `device`, read with `SNDRV_CTL_IOCTL_ELEM_READ` on its
 /// control device. `None` when there is no such control, or it is empty.
-fn read_eld(roots: &Roots, index: u32) -> Option<Vec<u8>> {
+pub(crate) fn read_eld(roots: &Roots, index: u32, device: u32) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
 
     // struct snd_ctl_elem_id and struct snd_ctl_elem_value, include/uapi/
@@ -193,7 +221,7 @@ fn read_eld(roots: &Roots, index: u32) -> Option<Vec<u8>> {
         id: ElemId {
             numid: 0,
             iface: SNDRV_CTL_ELEM_IFACE_PCM,
-            device: 0,
+            device,
             subdevice: 0,
             name: [0; 44],
             index: 0,
@@ -346,6 +374,7 @@ pub fn bluetooth_devices() -> Vec<AudioDevice> {
                 card_id: "bluealsa".into(),
                 card_index: None,
                 pcm: format!("bluealsa:DEV={address},PROFILE=a2dp"),
+                pcm_device: None,
                 bitstream: false,
                 connector: None,
                 display: false,

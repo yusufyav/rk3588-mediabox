@@ -32,6 +32,10 @@ pub struct HereAudio {
     pub passthrough: Vec<String>,
     pub ac3_encode: Option<mediabox_core::Ac3Encode>,
     pub language: Option<String>,
+    /// The HDR formats a film can go out in on the display plugged in now
+    /// (`OutputOffer::hdr_film_formats`); `None` where the worker's profile
+    /// has them itself, and nothing is said.
+    pub hdr_formats: Option<Vec<&'static str>>,
 }
 
 impl HereAudio {
@@ -43,6 +47,9 @@ impl HereAudio {
         };
         if let Some(language) = &self.language {
             body["language"] = json!(language);
+        }
+        if let Some(formats) = &self.hdr_formats {
+            body["display"] = json!({"hdrFormats": formats});
         }
         body
     }

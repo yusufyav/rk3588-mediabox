@@ -16,6 +16,11 @@
 //!   mediabox-platform sway-output        the browser compositor's output line
 //!   mediabox-platform edid [--json]      that output's EDID, checked
 //!   mediabox-platform source [--json]    the source profile this system matches
+//!   mediabox-platform player-shell       the players' decoder, where the
+//!                                        display driver decides it (Intel)
+//!   mediabox-platform capability-profile the media worker's --profile, the same
+//!   mediabox-platform vbt-level5 <a> <b> the VBT <a> with HDMI level 5, as <b>
+//!                                        (packaging/intel/mediabox-hdmi-level)
 //!
 //! The one-word forms print nothing and exit non-zero when there is no answer,
 //! so `card="$(mediabox-platform alsa-card)" || exit` is the whole of a caller's
@@ -32,6 +37,53 @@ fn main() -> std::process::ExitCode {
     if command == "--help" || command == "-h" || command == "help" {
         eprint!("{}", USAGE);
         return std::process::ExitCode::SUCCESS;
+    }
+
+    // Neither of the next two is a command on a board: unknown there, as ever.
+    let intel = cfg!(target_arch = "x86_64");
+
+    // What the display driver decides for the players, for a shell:
+    // `eval "$(mediabox-platform player-shell)"`. Nothing where the player's
+    // own words stand (packaging/mediabox-player).
+    if intel && command == "player-shell" {
+        let stack = mediabox_platform::Stack::discover(&mediabox_platform::Roots::from_env());
+        if let Some(decoders) = stack.decoders {
+            println!("hwdec='{}'", decoders.hwdec);
+            println!("hwdec_codecs='{}'", decoders.hwdec_codecs);
+            println!("live_decoder='{}'", decoders.live);
+            println!("live_plugin='{}'", decoders.live_plugin);
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    // The media worker's `--profile` on this machine; nothing where its
+    // default is the one.
+    if intel && command == "capability-profile" {
+        let stack = mediabox_platform::Stack::discover(&mediabox_platform::Roots::from_env());
+        if let Some(name) = stack.capability_profile {
+            println!("{name}");
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if command == "vbt-level5" {
+        let [from, to] = args_rest.as_slice() else {
+            eprintln!("kullanım: mediabox-platform vbt-level5 <özgün> <yazılacak>");
+            return std::process::ExitCode::FAILURE;
+        };
+        // A table that is refused leaves <to> as it is.
+        let written = std::fs::read(from)
+            .map_err(|error| format!("VBT okunamadı: {error}"))
+            .and_then(|original| mediabox_platform::vbt::level5(&original))
+            .and_then(|table| std::fs::write(to, table).map_err(|error| format!("VBT yazılamadı: {error}")));
+        return match written {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
 
     let platform = Platform::discover();
@@ -188,10 +240,7 @@ fn main() -> std::process::ExitCode {
                     // bluez-alsa has a volume of its own, which the daemon sets.
                     let volume_pcm = device
                         .filter(|_| !bluetooth)
-                        .map(|d| {
-                            let dev = d.pcm.rsplit_once("DEV=").map(|(_, n)| n).unwrap_or("0");
-                            format!("mediabox_volume:CARD={},DEV={dev}", d.card_id)
-                        })
+                        .map(|d| d.volume_pcm())
                         .unwrap_or_default();
                     println!("audio_volume_pcm={}", quote(&volume_pcm));
                     println!("audio_bitstream={}", quote(if device.is_some_and(|d| d.bitstream) { "yes" } else { "no" }));

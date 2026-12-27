@@ -228,7 +228,7 @@ fn play_doing(ts: Vec<(u64, Vec<u8>)>, aid: usize, at: Duration, action: impl Fn
 /// The same, the channel numbered `epoch` by the control plane: held at its
 /// opening gate until `action` lets it go.
 fn play_with(ts: Vec<(u64, Vec<u8>)>, aid: usize, epoch: Option<u64>, at: Duration, action: impl FnOnce(&Arc<Engine>) + Send + 'static) -> Run {
-    play_on(ts, aid, Audio { device: None, passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }, epoch, at, action)
+    play_on(ts, aid, Audio { device: None, pcm_device: None, passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }, epoch, at, action)
 }
 
 /// The same, the sound going where `audio` says.
@@ -905,7 +905,7 @@ fn a_device_taken_from_the_start_fails_the_channel_in_its_bound() {
     let shared = Arc::new(Shared::default());
     let options = Options {
         video_decoder: "identity".into(),
-        audio: Audio { device: Some("hw:CARD=mediabox-none,DEV=0".into()), passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None },
+        audio: Audio { device: Some("hw:CARD=mediabox-none,DEV=0".into()), pcm_device: None, passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None },
         display_sync: false,
         demux_latency_ms: 700,
         render_delay_ms: 0,
@@ -1298,7 +1298,7 @@ fn hdmi_plan(volume: u8, muted: bool, passthrough: bool) -> serde_json::Value {
 }
 
 fn on_hdmi() -> Audio {
-    Audio { device: Some(HDMI_PCM.into()), passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }
+    Audio { device: Some(HDMI_PCM.into()), pcm_device: None, passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }
 }
 
 /// A plan asked of the engine as the main loop hands it on; its answer
@@ -2471,7 +2471,7 @@ fn a_plan_in_force_is_not_undone_by_its_deadline_after() {
         *into.lock().unwrap() = Some((answer, at_answer, after, passed, playing, left));
     });
     let (answer, at_answer, after, passed, playing, left) = got.lock().unwrap().take().unwrap();
-    let headset = Audio { device: Some(HEADSET_PCM.into()), passthrough: vec![], gain: 0.216, muted: false, ac3_encode: None };
+    let headset = Audio { device: Some(HEADSET_PCM.into()), pcm_device: None, passthrough: vec![], gain: 0.216, muted: false, ac3_encode: None };
     assert_eq!(answer, Ok(()));
     assert_eq!((at_answer.0.as_deref(), at_answer.1), (Some(HEADSET_PCM), false), "PCM to the headset");
     assert_eq!(after, at_answer, "the deadline after it took nothing back");
@@ -2612,7 +2612,7 @@ fn the_player_starts_on_the_control_plane_s_plan_and_never_the_platform_s() {
 // step, the one before retired.
 
 fn on_headset() -> Audio {
-    Audio { device: Some(HEADSET_PCM.into()), passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }
+    Audio { device: Some(HEADSET_PCM.into()), pcm_device: None, passthrough: vec![], gain: 1.0, muted: false, ac3_encode: None }
 }
 
 /// A channel's start's device, once made ready, held where it is said so:

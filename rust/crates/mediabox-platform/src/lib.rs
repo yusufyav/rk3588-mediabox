@@ -38,9 +38,12 @@ pub mod edid;
 pub mod roots;
 pub mod sound;
 pub mod source;
+pub mod stack;
 pub mod topology;
 pub mod observer;
 pub mod output;
+#[cfg(target_arch = "x86_64")]
+pub mod vbt;
 pub mod video;
 
 use std::path::PathBuf;
@@ -51,6 +54,7 @@ pub use audio::AudioEndpoint;
 pub use cec::CecAdapter;
 pub use drm::{Connector, ConnectorKind, Controller, DrmNode, SinkIdentity};
 pub use roots::Roots;
+pub use stack::Stack;
 pub use video::{ColorFormat, ColorMode, SinkVideo, parse_sink_video};
 
 /// The file, inside the daemon's state directory, that remembers which output
@@ -271,13 +275,15 @@ impl Platform {
     pub fn inspect(roots: &Roots, overrides: &Overrides) -> Self {
         let mut warnings = Vec::new();
         let dt = dt::DeviceTree::open(roots);
-        if !dt.is_present() {
+        let found = drm::find_kms(roots, overrides.kms.as_deref());
+        let stack = Stack::of(found.as_ref().and_then(|(node, _)| node.driver.as_deref()));
+        if !dt.is_present() && stack.device_tree {
             warnings.push(
                 "no device tree under sysfs; audio and CEC cannot be tied to an output".into(),
             );
         }
 
-        let Some((kms, connectors)) = drm::find_kms(roots, overrides.kms.as_deref()) else {
+        let Some((kms, connectors)) = found else {
             warnings.push("no DRM device with connectors: this machine cannot set a mode".into());
             return Self {
                 kms: None,
@@ -326,7 +332,7 @@ impl Platform {
             summary.as_deref(),
             &mut warnings,
         );
-        let outputs: Vec<Output> = bound
+        let mut outputs: Vec<Output> = bound
             .into_iter()
             .map(|topology::Bound { connector, controller, confidence: binding, evidence }| Output {
                 audio: controller.as_ref().and_then(|device| {
@@ -346,6 +352,9 @@ impl Platform {
                 evidence,
             })
             .collect();
+        if !stack.device_tree {
+            audio::bind_by_eld(roots, &kms, &mut outputs, &mut warnings);
+        }
 
         let selected = select(roots, overrides, &outputs, &mut warnings);
         Self {
@@ -358,6 +367,11 @@ impl Platform {
             selected,
             warnings,
         }
+    }
+
+    /// What this machine's display driver decides for the product.
+    pub fn stack(&self) -> &'static Stack {
+        Stack::of(self.kms.as_ref().and_then(|node| node.driver.as_deref()))
     }
 
     pub fn selected_output(&self) -> Option<&Output> {

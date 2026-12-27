@@ -90,6 +90,11 @@ export struct CoolingView {
     now-temperature: string,
     now-duty: string,
     trip-x: float,
+    // Empty: no throttling band is drawn.
+    trip-label: string,
+    heat-label: string,
+    // A Super I/O chip runs the curve: two points, live as soon as saved.
+    on-chip: bool,
     callout: string,
     callout-editing: bool,
     rows: [CoolRow],
@@ -387,6 +392,8 @@ export component CoolingPane inherits Rectangle {
         height: read-h;
         temperature: view.temperature;
         celsius: view.celsius;
+        heat-label: view.heat-label;
+        throttles: view.trip-label != "";
         duty: view.duty;
         duty-raw: view.duty-raw;
         duty-at: view.duty-at;
@@ -403,7 +410,7 @@ export component CoolingPane inherits Rectangle {
         spacing: rf * 0.64;
         Reading {
             horizontal-stretch: 1;
-            label: "SOC SICAKLIĞI";
+            label: view.heat-label;
             value: view.temperature;
         }
         Reading {
@@ -508,7 +515,7 @@ export component CoolingPane inherits Rectangle {
             Key { label: view.legend; tint: ink; }
             if view.previous-line.length > 0: Key { label: "Önceki"; tint: Theme.muted; }
             Key { label: "Şu an"; tint: #ffffff; }
-            Key { label: "Kısma"; tint: #f8717166; band: true; }
+            if view.trip-label != "": Key { label: "Kısma"; tint: #f8717166; band: true; }
         }
 
         // Tick labels.
@@ -577,26 +584,26 @@ export component CoolingPane inherits Rectangle {
         }
 
         // The throttling band: 75 °C to the edge.
-        Rectangle {
+        if view.trip-label != "": Rectangle {
             x: fx(view.trip-x);
             y: pt;
             width: pw * (1 - view.trip-x);
             height: ph;
             background: #f8717121;
         }
-        Rectangle {
+        if view.trip-label != "": Rectangle {
             x: fx(view.trip-x) - 1px;
             y: pt;
             width: 2px;
             height: ph;
             background: #f871718c;
         }
-        Text {
+        if view.trip-label != "": Text {
             x: fx(view.trip-x) + (pw * (1 - view.trip-x) - self.width) / 2;
             y: pt + (ph - self.height) / 2;
             width: ph;
             height: rf * 0.9;
-            text: "KISMA ≥ 75 °C";
+            text: view.trip-label;
             color: Theme.bad;
             font-size: rf * 0.66;
             font-weight: Theme.w-strong;
@@ -851,7 +858,7 @@ export component CoolingPane inherits Rectangle {
                 editing: row.edit-col == 1;
                 row-selected: row.selected;
             }
-            if row.selected: RowButton {
+            if row.selected && !view.on-chip: RowButton {
                 x: num-w + temp-w + duty-w + sp * 3;
                 y: (parent.height - self.height) / 2;
                 width: btn-w;
@@ -862,7 +869,7 @@ export component CoolingPane inherits Rectangle {
                 pointer-zone: "cooling-cells";
                 pointer-index: i * 100 + 2;
             }
-            if row.selected: RowButton {
+            if row.selected && !view.on-chip: RowButton {
                 x: num-w + temp-w + duty-w + btn-w + sp * 4;
                 y: (parent.height - self.height) / 2;
                 width: btn-w;
@@ -945,6 +952,7 @@ export component CoolingPane inherits Rectangle {
             x: pad;
             y: head-h + rf * 1.6 + ceil(view.info.length / 2) * kv-h;
             width: parent.width - pad * 2;
+            visible: !view.on-chip;
             text: "PWM fana giden güç oranıdır, dönüş hızı değildir: bu kartta devir ölçen hat yok. 50 Hz düzeltmesi bu kartın donanımı için gerekir ve değiştirilemez; bir ayar değil, kartın bir özelliği. Eğri çekirdeğe 1 °C aralıklı eşikler olarak yazılır; çizim ile fanın gerçek davranışı arasındaki fark bir dereceden azdır. Kaydedilen eğri yeniden başlatınca yüklenir.";
             color: Theme.dim;
             font-size: rf * 0.77;
@@ -974,6 +982,7 @@ export component CoolingPane inherits Rectangle {
         }
         Rectangle { horizontal-stretch: 1; }
         Text {
+            visible: !view.on-chip;
             text: "Kaydedilen eğri yeniden başlatınca etkin olur.";
             color: Theme.muted;
             font-size: rf * 0.8;

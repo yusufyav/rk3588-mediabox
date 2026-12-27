@@ -1,0 +1,21 @@
+# x86_64 build of the product on the RK build image: the same Debian and the
+# same Rust, with the amd64 development packages beside the arm64 ones.
+ARG BASE_IMAGE
+ARG DEBIAN_IMAGE
+FROM ${BASE_IMAGE} AS rust
+USER 0
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    gcc g++ libfontconfig-dev:amd64 libfreetype-dev:amd64 libegl-dev:amd64 \
+    libgbm-dev:amd64 libinput-dev:amd64 libudev-dev:amd64 libssl-dev:amd64 \
+    libasound2-dev:amd64 libxkbcommon-dev:amd64
+ENV PKG_CONFIG_LIBDIR=/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+
+# The player: mpv on Debian's own FFmpeg, whose VA-API is this chip's decoder.
+FROM ${DEBIAN_IMAGE} AS player
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    build-essential meson ninja-build pkg-config python3 ca-certificates curl patch \
+    libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libswresample-dev \
+    libswscale-dev libplacebo-dev libdrm-dev libgbm-dev libegl-dev libgl-dev \
+    libdisplay-info-dev libass-dev libasound2-dev libarchive-dev libjpeg-dev \
+    liblcms2-dev libuchardet-dev libzimg-dev libbluray-dev libdvdnav-dev \
+    libcdio-paranoia-dev liblua5.2-dev libva-dev

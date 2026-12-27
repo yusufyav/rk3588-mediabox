@@ -1,0 +1,79 @@
+The HDMI preparation on an Intel box: the display driver is i915, and the sound
+card is an HD Audio one that alsa-lib knows. Applied to
+packaging/mediabox-hdmi-prepare by scripts/intel/build.sh as it is staged; the
+script in the tree is the RK3588's, untouched.
+--- a/mediabox-hdmi-prepare
++++ b/mediabox-hdmi-prepare
+@@ -164,7 +164,11 @@
+ 
+ # The ELD bypass, on the sound card that belongs to this output. Addressed by
+ # card *id*, never by index: the index is probe order and moves between boots.
+-if [ -n "$alsa_card" ]; then
++#
++# The number is a control of Rockchip's HDMI sound card. On an HD Audio card
++# (one card for every output and the analog jacks) it is somebody else's: on
++# an N150 it is `Line Playback Volume`.
++if [ -n "$alsa_card" ] && [ "$alsa_driver" != HDA-Intel ]; then
+   /usr/bin/amixer -c "$alsa_card" cset numid=17 on >/dev/null 2>&1 || true
+ fi
+ 
+@@ -185,7 +189,8 @@
+ # than swallowed.
+ alsa_conf=skipped
+ template=/opt/rk3588-mediabox/share/alsa/mediabox-hdmi.conf.in
+-if [ -n "$alsa_driver" ] && [ -f "$template" ]; then
++# alsa-lib carries an HD Audio card's definition itself; it is not replaced.
++if [ -n "$alsa_driver" ] && [ "$alsa_driver" != HDA-Intel ] && [ -f "$template" ]; then
+   target="/usr/share/alsa/cards/$alsa_driver.conf"
+   rendered="$(sed "s/@ALSA_DRIVER@/$alsa_driver/g" "$template")"
+   if [ -f "$target" ] && [ "$rendered" = "$(cat "$target")" ]; then
+@@ -453,16 +458,17 @@
+   fi
+ fi
+ if [ "${MEDIABOX_HDMI_KEEP_HDR:-0}" != 1 ] && [ "$connector_reset" = 1 ]; then
+-  listing="$("$MODETEST" -M rockchip -c 2>/dev/null || true)"
++  listing="$("$MODETEST" -M i915 -c 2>/dev/null || true)"
+   conn=$(printf '%s\n' "$listing" \
+     | awk -v want="$connector" '$3 == "connected" && $4 == want { print $1; exit }')
+   if [ -n "${conn:-}" ]; then
+-    # name=value for this connector's properties. A blob prints its bytes on
++    # name=value for this connector's properties; i915's have names of two
++    # words ("content type", "max bpc"). A blob prints its bytes on
+     # the lines after `value:`; set means there are some.
+     props="$(printf '%s\n' "$listing" | awk -v id="$conn" '
+       /^[0-9]+\t/ { inblock = ($1 == id); next }
+       !inblock { next }
+-      /^\t[0-9]+ [^ ]+:$/ { name = $2; sub(/:$/, "", name); blob = 0; bytes = 0; next }
++      /^\t[0-9]+ .+:$/ { name = $0; sub(/^\t[0-9]+ /, "", name); sub(/:$/, "", name); blob = 0; bytes = 0; next }
+       /^\t\tflags:.*blob/ { blob = 1; next }
+       /^\t\tvalue:/ { if (blob) { val[name] = 0; bytes = 1 } else val[name] = $2; next }
+       bytes && /^\t\t\t[0-9a-f]+$/ { val[name] = 1; next }
+@@ -475,7 +481,7 @@
+       case "$props" in
+         *"$1=0"*) ;;
+         *)
+-          "$MODETEST" -M rockchip -w "$conn:$1:0" >/dev/null 2>&1 || true
++          "$MODETEST" -M i915 -w "$conn:$1:0" >/dev/null 2>&1 || true
+           was="$(printf '%s\n' "$props" | sed -n "s/^$1=//p" | head -1)"
+           written="${written:+$written,}$1(${was:-absent})"
+           ;;
+@@ -483,9 +489,16 @@
+     }
+     reset Colorspace
+     reset HDR_OUTPUT_METADATA
+-    # rgb=0 in this driver's enum. Set last, so a refusal of either of the two
+-    # above does not stop the wire going back to RGB.
+-    reset color_format
++    # i915 has no `color_format`. An HDR film's depth is taken back to the
++    # interface's eight bits: with no EDID to go by, the link is held to the
++    # least it can be asked for.
++    case "$props" in
++      *"max bpc=8"* | "") ;;
++      *"max bpc="*)
++        "$MODETEST" -M i915 -w "$conn:max bpc:8" >/dev/null 2>&1 || true
++        written="${written:+$written,}max bpc"
++        ;;
++    esac
+     echo "mediabox-hdmi-prepare: connector-reset=${written:-none}" >&2
+   fi
+ fi

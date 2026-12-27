@@ -1,0 +1,73 @@
+The player's launcher on an Intel box: decoders by the display driver instead
+of Rockchip MPP. Applied to packaging/mediabox-player by scripts/intel/build.sh
+as it is staged; the launcher in the tree is the RK3588's, untouched.
+--- a/mediabox-player
++++ b/mediabox-player
+@@ -60,6 +60,17 @@
+     exit 1
+ fi
+ 
++# How films and broadcasts are decoded is this machine's display driver's to
++# say (rust/crates/mediabox-platform/src/stack.rs).
++hwdec=rkmpp
++hwdec_codecs=""
++live_decoder=""
++live_plugin=libgstrockchipmpp.so
++platform=/opt/rk3588-mediabox/bin/mediabox-platform
++if [ -x "$platform" ]; then
++    eval "$("$platform" player-shell 2>/dev/null)" || true
++fi
++
+ # Live television (MEDIABOX_PLAYER_LIVE=1, a DVB service on the receiver's
+ # FIFO) is not mpv's: mediabox-live plays it -- the transport stream
+ # demultiplexed and timed by GStreamer (tsdemux on the PCR, one
+@@ -85,8 +96,8 @@
+     # the environment could name Debian's own: either would put a second
+     # GStreamer's plugin in this process.
+     gst=/opt/rk3588-mediabox/gstreamer-1.26
+-    if [ ! -e "$gst/BUILD-INFO" ] || [ ! -e "$gst/lib/gstreamer-1.0/libgstrockchipmpp.so" ]; then
+-        echo "mediabox-player: $gst ya da içindeki mppvideodec yok; canlı yayın oynatılamıyor (scripts/build-mediabox-live.sh --install)" >&2
++    if [ ! -e "$gst/BUILD-INFO" ] || [ ! -e "$gst/lib/gstreamer-1.0/$live_plugin" ]; then
++        echo "mediabox-player: $gst ya da içindeki ${live_decoder:-mppvideodec} yok; canlı yayın oynatılamıyor (scripts/build-mediabox-live.sh --install)" >&2
+         exit 1
+     fi
+     unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0 GST_PLUGIN_SYSTEM_PATH
+@@ -94,8 +105,11 @@
+     export GST_PLUGIN_SYSTEM_PATH_1_0
+     # Its plugin registry is its own too: one shared with Debian's 1.26.2
+     # would be rebuilt by each in turn.
+-    GST_REGISTRY_1_0="/var/cache/mediabox-live/gstreamer-registry.aarch64.bin"
++    GST_REGISTRY_1_0="/var/cache/mediabox-live/gstreamer-registry.$(uname -m).bin"
+     export GST_REGISTRY_1_0
++    if [ -n "$live_decoder" ]; then
++        export MEDIABOX_LIVE_VIDEO_DECODER="$live_decoder"
++    fi
+     mkdir -p /var/cache/mediabox-live 2>/dev/null || true
+     # MPP's own log level, for the same reason as below.
+     export mpp_log_level="${mpp_log_level:-3}"
+@@ -120,7 +134,6 @@
+ # the plan is mpv's null output: a silent film is better than no film, and
+ # better than a film whose sound plays on another television.
+ audio="--ao=null"
+-platform=/opt/rk3588-mediabox/bin/mediabox-platform
+ if [ -x "$platform" ]; then
+     planned="$("$platform" audio-args 2>/dev/null | tr '\n' ' ')" || true
+     if [ -n "$planned" ]; then
+@@ -203,7 +216,7 @@
+ # the decoder opens (rkmppdec's format table, packaging/ffmpeg-patches/0001)
+ # or, where the container did not name it, failed over to software once the
+ # decoder gives no frame (packaging/mpv-patches/0005). Decoded in software too.
+-hwdec_codecs="h264,hevc,vp8,vp9,av1,mpeg1video,mpeg2video,mpeg4,h263,mjpeg"
++hwdec_codecs="${hwdec_codecs:-h264,hevc,vp8,vp9,av1,mpeg1video,mpeg2video,mpeg4,h263,mjpeg}"
+ 
+ # At the end of the file the player holds its last frame rather than exiting:
+ # the control plane reads where it stopped and decides whether that was the
+@@ -222,7 +235,7 @@
+     --scripts=/opt/rk3588-mediabox/player/share/mediabox.lua \
+     --fullscreen \
+     --vo=mediabox \
+-    --hwdec=rkmpp \
++    --hwdec="$hwdec" \
+     --hwdec-codecs="$hwdec_codecs" \
+     --start="$START" \
+     --keep-open=yes \

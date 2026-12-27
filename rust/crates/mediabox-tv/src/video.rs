@@ -25,6 +25,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
 use drm::control::{self, Device as ControlDevice};
+use mediabox_platform::stack::Planes;
 
 /// A DRM pixel format by its number, as the kernel's `drm_fourcc.h` has it.
 ///
@@ -91,6 +92,13 @@ pub fn clear_refused() {
     refused.0 = 0;
     refused.1.clear();
     refused.2 = 0;
+}
+
+/// `player`'s film cannot be shown on this display, whatever frame it sends:
+/// refused for good at once (`refusal`).
+pub fn refuse_film(player: u32, why: &str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    *refused = (REFUSED_FOR_GOOD, why.to_string(), player);
 }
 
 /// Why the display will not show this film, once it has refused a second of
@@ -370,21 +378,66 @@ pub fn primary_plane<D: ControlDevice>(
     })
 }
 
+/// The plane the interface's frames go on, on this display stack
+/// (`mediabox_platform::stack::Planes`): the CRTC's primary, or where the
+/// primary is the film's, the lowest overlay above it.
+pub fn interface_plane<D: ControlDevice>(
+    device: &D,
+    crtc: control::crtc::Handle,
+    planes: Planes,
+) -> Option<control::plane::Handle> {
+    if planes == Planes::InterfaceRaised {
+        return primary_plane(device, crtc);
+    }
+    let resources = device.resource_handles().ok()?;
+    device
+        .plane_handles()
+        .ok()?
+        .into_iter()
+        .filter(|handle| {
+            plane_type(device, *handle) == Some(DRM_PLANE_TYPE_OVERLAY)
+                && device.get_plane(*handle).is_ok_and(|info| {
+                    resources.filter_crtcs(info.possible_crtcs()).contains(&crtc)
+                        && info.formats().contains(&(DrmFourcc::Argb8888 as u32))
+                })
+        })
+        .min_by_key(|handle| zpos(device, *handle).map_or(u64::MAX, |(_, top)| top))
+}
+
+/// Every plane a film may go on, on this display stack, best first.
+pub fn film_planes<D: ControlDevice>(device: &D, crtc: control::crtc::Handle, planes: Planes) -> Vec<VideoPlane> {
+    let mut found = VideoPlane::candidates(device, crtc, None);
+    if planes == Planes::FilmOnPrimary {
+        let primary = primary_plane(device, crtc);
+        found.retain(|plane| Some(plane.plane) == primary);
+        // The kernel's to say, and the lowest there is: neither written nor
+        // checked.
+        for plane in &mut found {
+            plane.depth = None;
+        }
+    }
+    found
+}
+
+const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
+const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+
 fn is_primary<D: ControlDevice>(device: &D, plane: control::plane::Handle) -> bool {
-    let Ok(properties) = device.get_properties(plane) else {
-        return false;
-    };
+    plane_type(device, plane) == Some(DRM_PLANE_TYPE_PRIMARY)
+}
+
+fn plane_type<D: ControlDevice>(device: &D, plane: control::plane::Handle) -> Option<u64> {
+    let properties = device.get_properties(plane).ok()?;
     let (handles, values) = properties.as_props_and_values();
     for (handle, value) in handles.iter().zip(values.iter()) {
         let Ok(info) = device.get_property(*handle) else {
             continue;
         };
         if info.name().to_str() == Ok("type") {
-            // DRM_PLANE_TYPE_PRIMARY.
-            return *value == 1;
+            return Some(*value);
         }
     }
-    false
+    None
 }
 
 /// A plane's `zpos` property and the top of its range.
@@ -620,6 +673,48 @@ pub struct Rect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Rect {
+    /// The same place on a panel of another size.
+    fn on_panel(self, was: (u32, u32), now: (u32, u32)) -> Rect {
+        if was == now || was.0 == 0 || was.1 == 0 {
+            return self;
+        }
+        let across = |v: i64| (v * i64::from(now.0) + i64::from(was.0) / 2) / i64::from(was.0);
+        let down = |v: i64| (v * i64::from(now.1) + i64::from(was.1) / 2) / i64::from(was.1);
+        Rect {
+            x: across(self.x.into()) as i32,
+            y: down(self.y.into()) as i32,
+            width: across(self.width.into()).max(1) as u32,
+            height: down(self.height.into()).max(1) as u32,
+        }
+    }
+}
+
+/// What of the film went with a commit that set the display
+/// (`Sink::stage_with_mode`).
+pub enum WithMode {
+    /// Its waiting frame, on this plane.
+    Frame(usize),
+    /// The frame it was showing, moved here on a panel of this size.
+    Moved(Rect, (u32, u32)),
+    /// Nothing: its plane off, the display no longer being in its colours.
+    Off(usize),
+    /// The frame it was showing before that, back on its plane, here.
+    Again(usize, Rect, (u32, u32)),
+}
+
+/// Which part of the film goes with a commit that sets the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilmPart {
+    /// The waiting frame, or else the last one, where it was taken off: they
+    /// are of the colours being set.
+    Waiting,
+    /// Only what is on the panel.
+    Shown,
+    /// Not even that: the display will not be in its colours.
+    None,
 }
 
 /// The plane, once it has been found.
@@ -1548,6 +1643,10 @@ pub struct Sink<D: ControlDevice + Clone> {
     /// panel: the last frame's rectangle, and the panel's size.
     subtitle: Option<SubtitleImage>,
     picture: Option<(Rect, (u32, u32))>,
+    /// What the last frame committed was, and whether its plane has been
+    /// switched off since (`WithMode::Off`): a paused player sends no other.
+    last: Option<FrameInfo>,
+    off: bool,
     /// Counts every change to either, for whoever draws the subtitle.
     subtitle_changes: u64,
     /// The veil's frame, made once (`make_veil`); the plane carrying it now,
@@ -1556,6 +1655,10 @@ pub struct Sink<D: ControlDevice + Clone> {
     veil: Option<Imported<D>>,
     veiled: Option<usize>,
     veil_failed: bool,
+    /// The frame committed last was live television's (`is_live`).
+    live: bool,
+    /// This display stack has no use for the veil (`without_veil`).
+    veil_unwanted: bool,
     /// The player said its programme has no picture (`Incoming::NoPicture`),
     /// until the next channel.
     no_picture: bool,
@@ -1625,10 +1728,14 @@ impl<D: ControlDevice + Clone> Sink<D> {
             hdr: None,
             subtitle: None,
             picture: None,
+            last: None,
+            off: false,
             subtitle_changes: 0,
             veil: None,
             veiled: None,
             veil_failed: false,
+            live: false,
+            veil_unwanted: false,
             no_picture: false,
             veil_maker: make_veil::<D>,
             veils_made: 0,
@@ -1640,6 +1747,13 @@ impl<D: ControlDevice + Clone> Sink<D> {
             restaged_once: false,
             plane_reader: read_plane::<D>,
         })
+    }
+
+    /// A film's plane is never put up veiled before it: what the veil is for
+    /// -- the memory controller's rate changing when a 4K video plane goes on
+    /// (`yuv_4k`) -- is not this display stack's.
+    pub fn without_veil(&mut self) {
+        self.veil_unwanted = true;
     }
 
     /// At start: what the candidate planes hold, said, and an idle one left
@@ -1733,8 +1847,106 @@ impl<D: ControlDevice + Clone> Sink<D> {
         self.on.then_some(self.hdr).flatten()
     }
 
+    /// The same, from the film's first frame on, shown or still waiting:
+    /// for a display that must be told before that frame goes up.
+    pub fn asked_hdr(&self) -> Option<HdrStatic> {
+        (self.on || !self.pending.is_empty()).then_some(self.hdr).flatten()
+    }
+
     pub fn showing(&self) -> bool {
         self.on
+    }
+
+    /// There is a film: a frame of it on the panel, or waiting.
+    pub fn has_film(&self) -> bool {
+        self.on || !self.pending.is_empty()
+    }
+
+    /// Live television's: its frames say when they are due, a film's do not.
+    pub fn is_live(&self) -> bool {
+        self.pending.front().map_or(self.live, |frame| frame.due_ns.is_some())
+    }
+
+    /// Adds the film to a commit that sets the display itself, `panel` large:
+    /// its first waiting frame, or else the frame on the panel, moved to where
+    /// it goes on the new size, or its plane off (`part`). What was added, for
+    /// `settle_with_mode`.
+    pub fn stage_with_mode(
+        &mut self,
+        crtc: control::crtc::Handle,
+        planes: &[VideoPlane],
+        panel: (u32, u32),
+        part: FilmPart,
+        request: &mut control::atomic::AtomicModeReq,
+    ) -> Option<WithMode> {
+        if part == FilmPart::None {
+            let index = self.chosen.filter(|_| self.on)?;
+            planes.get(index)?.stage_off(request);
+            return Some(WithMode::Off(index));
+        }
+        for pending in &mut self.pending {
+            pending.dst = pending.dst.on_panel(pending.panel, panel);
+            pending.panel = panel;
+        }
+        if part == FilmPart::Waiting && let Some(pending) = self.pending.front() {
+            let index = self.chosen.or_else(|| planes.iter().position(|plane| plane.accepts(pending.info.fourcc)))?;
+            if self.restage {
+                planes[index].applied.set(None);
+                planes[index].sunk.set(false);
+            }
+            return planes[index]
+                .stage(request, crtc, &pending.imported, &pending.info, pending.dst)
+                .then_some(WithMode::Frame(index));
+        }
+        if part == FilmPart::Waiting && self.on && self.off {
+            let index = self.chosen?;
+            let (picture, was) = self.picture?;
+            let picture = picture.on_panel(was, panel);
+            let (_, imported) = self.shown.back()?;
+            planes[index].applied.set(None);
+            planes[index].sunk.set(false);
+            return planes[index]
+                .stage(request, crtc, imported, self.last.as_ref()?, picture)
+                .then_some(WithMode::Again(index, picture, panel));
+        }
+        let (picture, was) = self.picture.filter(|(_, was)| self.on && *was != panel)?;
+        let moved = picture.on_panel(was, panel);
+        let props = planes.get(self.chosen?)?.props?;
+        request.add_property(planes[self.chosen?].plane, props.dst[0], control::property::Value::SignedRange(moved.x.into()));
+        request.add_property(planes[self.chosen?].plane, props.dst[1], control::property::Value::SignedRange(moved.y.into()));
+        request.add_property(planes[self.chosen?].plane, props.dst[2], control::property::Value::UnsignedRange(moved.width.into()));
+        request.add_property(planes[self.chosen?].plane, props.dst[3], control::property::Value::UnsignedRange(moved.height.into()));
+        Some(WithMode::Moved(moved, panel))
+    }
+
+    /// The commit `stage_with_mode` added to was made.
+    pub fn settle_with_mode(&mut self, planes: &[VideoPlane], staged: WithMode) {
+        match staged {
+            WithMode::Frame(index) => {
+                clear_refused();
+                self.chosen = Some(index);
+                self.committed(planes, index);
+            }
+            WithMode::Moved(picture, panel) => {
+                self.picture = Some((picture, panel));
+                self.subtitle_changes += 1;
+            }
+            // Its next frame, if one is shown, writes everything again.
+            WithMode::Off(index) => {
+                planes[index].applied.set(None);
+                self.restage = true;
+                self.off = true;
+            }
+            WithMode::Again(index, picture, panel) => {
+                if let Some(last) = self.last {
+                    planes[index].staged(last.colour);
+                }
+                self.picture = Some((picture, panel));
+                self.subtitle_changes += 1;
+                self.off = false;
+                self.verify_armed = true;
+            }
+        }
     }
 
     /// A film is on the panel and its frames are still coming: the last one
@@ -1775,7 +1987,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
     /// Whether the presenter should put the veil up now (`veil_wanted`).
     pub fn wants_veil(&self) -> bool {
         let waiting = self.pending.front().map(|frame| yuv_4k(frame.info.fourcc, frame.info.width, frame.info.height));
-        veil_wanted(self.server.connected(), self.on, self.no_picture, waiting, self.veiled.is_some(), self.veil_failed)
+        !self.veil_unwanted && veil_wanted(self.server.connected(), self.on, self.no_picture, waiting, self.veiled.is_some(), self.veil_failed)
     }
 
     /// What the presenter's next commit carries of the film, added to
@@ -2405,6 +2617,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
         let pending = self.pending.pop_front()?;
         let id = pending.id;
         self.shown_due = pending.due_ns;
+        self.live = pending.due_ns.is_some();
         self.flip_wait = pending.due_ns;
         trace::event('c', pending.id, 0);
         if self.reconfigured.take().is_some() {
@@ -2418,6 +2631,8 @@ impl<D: ControlDevice + Clone> Sink<D> {
             crate::monitor::reconfigured();
         }
         planes[index].staged(pending.info.colour);
+        self.last = Some(pending.info);
+        self.off = false;
         // A frame that wrote the whole state, or the picture not yet seen:
         // its flip is checked against the plane (`verify_flip`).
         if std::mem::take(&mut self.restage) || self.visibility == Visibility::Unverified {
@@ -2536,6 +2751,8 @@ impl<D: ControlDevice + Clone> Sink<D> {
             );
         }
         self.on = false;
+        self.off = false;
+        self.last = None;
         self.frames = 0;
         self.new_presentation();
     }

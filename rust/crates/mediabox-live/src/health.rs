@@ -521,9 +521,11 @@ pub struct Device {
 
 impl Device {
     /// For the ALSA name the sink opens ("hdmi:CARD=rockchiphdmi0,DEV=0",
-    /// "hw:1,0").
-    pub fn for_name(name: &str) -> Self {
+    /// "hw:1,0"). `number`: the kernel's for that PCM, where the name does
+    /// not have it.
+    pub fn for_name(name: &str, number: Option<u32>) -> Self {
         let (card, dev) = card_and_device(name);
+        let dev = number.or(dev);
         let Some(card) = card else { return Self::default() };
         let base = std::path::PathBuf::from(format!("/proc/asound/{card}/pcm{}p/sub0", dev.unwrap_or(0)));
         Self { path: Some(base.join("status")), params: Some(base.join("hw_params")), ..Self::default() }

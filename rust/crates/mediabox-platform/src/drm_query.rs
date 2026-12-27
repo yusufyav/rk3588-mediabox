@@ -22,6 +22,11 @@
 //!    zero count asks for a forced probe) and `GETPROPERTY`; set nothing;
 //! 6. close, and let the lock go.
 //!
+//! debugfs is no stable interface. Where the display stack allows it
+//! ([`crate::stack::Stack::master_by_ioctl`]) the kernel itself is asked in (4),
+//! and a table that cannot be read whole in (2) is no reason to defer: the node
+//! is opened, and closed at once if that made this process master.
+//!
 //! Never `open`, become master, `DROP_MASTER`. And never a descriptor kept
 //! between queries.
 
@@ -65,60 +70,144 @@ pub trait Access {
     fn lock_transition(&self) -> Result<Option<Box<dyn std::any::Any>>, String>;
     /// The display device's debugfs `clients` table.
     fn clients(&self) -> Result<String, String>;
+    /// Whether a table that cannot be read stops the query (`false`), or the
+    /// kernel is asked on the open descriptor, with [`Access::holds_master`].
+    fn asks_kernel(&self) -> bool {
+        false
+    }
+    /// Whether `fd` is the DRM master, by the kernel.
+    fn holds_master(&self, _fd: &OwnedFd) -> Result<bool, String> {
+        Err("not asked here".into())
+    }
     /// Open the primary node, read-only.
     fn open_primary(&self) -> Result<OwnedFd, String>;
     /// Read one connector on an open descriptor.
     fn read_connector(&self, fd: &OwnedFd, connector: &str) -> Result<ConnectorQuery, String>;
+    /// The mode the CRTC behind one connector runs; `None` when it is off.
+    fn read_mode(&self, _fd: &OwnedFd, _connector: &str) -> Result<Option<ModeTiming>, String> {
+        Err("not read here".into())
+    }
+}
+
+/// Where the columns of the `clients` table are, by its header, counted from
+/// the end of a row. The first column is a command name that can contain
+/// spaces; none after it can, a client's own name included
+/// (`drm_validate_value_string`, drivers/gpu/drm/drm_ioctl.c).
+///
+/// `command pid dev master a uid magic` up to Linux 6.12, where `pid` became
+/// `tgid`; 7.3 has `name id` after them.
+struct Columns {
+    count: usize,
+    pid: usize,
+    master: usize,
+}
+
+impl Columns {
+    /// Of a header that is not known: the table as it was up to 6.12.
+    const PLAIN: Columns = Columns { count: 7, pid: 6, master: 4 };
+
+    /// `None` when `header` is not one this knows how to read.
+    fn of(header: &str) -> Option<Columns> {
+        let names: Vec<&str> = header.split_whitespace().collect();
+        let from_end = |wanted: &[&str]| {
+            let mut at = names.iter().enumerate().filter(|(_, name)| wanted.contains(name)).map(|(index, _)| names.len() - index);
+            at.next().filter(|_| at.next().is_none())
+        };
+        let (pid, master) = (from_end(&["pid", "tgid"])?, from_end(&["master"])?);
+        (names[0] == "command" && pid < names.len()).then_some(Columns { count: names.len(), pid, master })
+    }
+}
+
+/// One row of the `clients` table.
+pub(crate) struct Client {
+    pub(crate) command: String,
+    pub(crate) pid: u32,
+    pub(crate) master: bool,
+}
+
+/// The rows of a `clients` table.
+pub(crate) fn clients(table: &str) -> impl Iterator<Item = Client> + '_ {
+    let mut rows = table.lines();
+    let columns = rows.next().and_then(Columns::of).unwrap_or(Columns::PLAIN);
+    rows.filter_map(move |row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        if fields.len() < columns.count {
+            return None;
+        }
+        let n = fields.len();
+        Some(Client {
+            command: fields[..n + 1 - columns.count].join(" "),
+            pid: fields[n - columns.pid].parse().ok()?,
+            master: match fields[n - columns.master] {
+                "y" => true,
+                "n" => false,
+                _ => return None,
+            },
+        })
+    })
+}
+
+/// Why a table with no master in it may be one that was misread: its header,
+/// where that is not known. For the end of a message.
+pub(crate) fn unknown_header(table: &str) -> String {
+    match table.lines().next() {
+        Some(header) if Columns::of(header).is_none() => {
+            format!(" (unknown clients header: {})", header.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        _ => String::new(),
+    }
 }
 
 /// Is any client of this device master? `None` when the table cannot be read.
-pub fn master_exists(clients: &str) -> Option<bool> {
-    let mut rows = clients.lines();
-    let header = rows.next()?;
-    if !header.contains("master") {
+pub fn master_exists(table: &str) -> Option<bool> {
+    if !table.lines().next()?.contains("master") {
         return None;
     }
-    Some(rows.any(|row| row_is_master(row).is_some_and(|(_, master)| master)))
+    Some(clients(table).any(|client| client.master))
 }
 
-/// `(pid, master)` of one `clients` row: `command pid dev master a uid magic`.
-/// The command name can contain spaces, so the columns are read from the end.
-fn row_is_master(row: &str) -> Option<(u32, bool)> {
-    let fields: Vec<&str> = row.split_whitespace().collect();
-    if fields.len() < 7 {
-        return None;
-    }
-    let n = fields.len();
-    let pid = fields[n - 6].parse().ok()?;
-    let master = match fields[n - 4] {
-        "y" => true,
-        "n" => false,
-        _ => return None,
-    };
-    Some((pid, master))
+/// Whether the table can be taken at its word: a header that is known, and
+/// every row under it read.
+fn whole(table: &str) -> bool {
+    table.lines().next().and_then(Columns::of).is_some()
+        && clients(table).count() == table.lines().skip(1).filter(|row| !row.trim().is_empty()).count()
 }
 
 /// Whether `pid` holds master on this device, by the same table.
-pub fn is_master(clients: &str, pid: u32) -> bool {
-    clients
-        .lines()
-        .skip(1)
-        .filter_map(row_is_master)
-        .any(|(row_pid, master)| row_pid == pid && master)
+pub fn is_master(table: &str, pid: u32) -> bool {
+    clients(table).any(|client| client.pid == pid && client.master)
 }
 
 /// Read `connector` under the rules above.
 pub fn query(access: &dyn Access, connector: &str) -> Query {
-    let defer = |reason: String| Query::Deferred { reason };
+    match guarded(access, |fd| access.read_connector(fd, connector)) {
+        Ok(result) => Query::Done(result),
+        Err(reason) => Query::Deferred { reason },
+    }
+}
+
+/// The mode `connector` is driven at now, read under the same rules: from
+/// its CRTC, without a probe and without being master.
+pub fn current_mode(access: &dyn Access, connector: &str) -> Result<Option<ModeTiming>, String> {
+    guarded(access, |fd| access.read_mode(fd, connector))
+}
+
+/// `read` on the primary node, under the rules above; why not, otherwise.
+fn guarded<T>(access: &dyn Access, read: impl FnOnce(&OwnedFd) -> Result<T, String>) -> Result<T, String> {
+    let defer = Err;
     let _lock = match access.lock_transition() {
         Ok(Some(lock)) => lock,
         Ok(None) => return defer("DRM query deferred: a display transition is in progress".into()),
         Err(error) => return defer(format!("DRM query deferred: transition lock: {error}")),
     };
-    match access.clients().map(|table| master_exists(&table)) {
-        Ok(Some(true)) => {}
-        Ok(Some(false)) => return defer("DRM query deferred: no active master".into()),
-        Ok(None) => return defer("DRM query deferred: the clients table is not readable as one".into()),
+    let asks_kernel = access.asks_kernel();
+    let table = access.clients();
+    let in_doubt = asks_kernel && !table.as_ref().is_ok_and(|table| whole(table));
+    match table.map(|table| (master_exists(&table), unknown_header(&table))) {
+        Ok((Some(true), _)) => {}
+        _ if in_doubt => {}
+        Ok((Some(false), why)) => return defer(format!("DRM query deferred: no active master{why}")),
+        Ok((None, _)) => return defer("DRM query deferred: the clients table is not readable as one".into()),
         Err(error) => return defer(format!("DRM query deferred: clients: {error}")),
     }
     let fd = match access.open_primary() {
@@ -129,9 +218,13 @@ pub fn query(access: &dyn Access, connector: &str) -> Query {
     // open. Then this descriptor is master, and is closed before it does
     // anything at all.
     let me = std::process::id();
-    match access.clients() {
-        Ok(table) if !is_master(&table, me) => {}
-        Ok(_) => {
+    let mine = match asks_kernel {
+        true => access.holds_master(&fd),
+        false => access.clients().map(|table| is_master(&table, me)),
+    };
+    match mine {
+        Ok(false) => {}
+        Ok(true) => {
             drop(fd);
             return defer("DRM query deferred: the master went away as the device was opened; closed at once".into());
         }
@@ -140,12 +233,9 @@ pub fn query(access: &dyn Access, connector: &str) -> Query {
             return defer(format!("DRM query deferred: clients after open: {error}"));
         }
     }
-    let read = access.read_connector(&fd, connector);
+    let read = read(&fd);
     drop(fd);
-    match read {
-        Ok(result) => Query::Done(result),
-        Err(error) => defer(format!("DRM query failed: {error}")),
-    }
+    read.map_err(|error| format!("DRM query failed: {error}"))
 }
 
 // ------------------------------------------------------------ the system
@@ -155,6 +245,8 @@ pub struct System {
     pub transition_lock: PathBuf,
     pub clients: PathBuf,
     pub primary: PathBuf,
+    /// [`crate::stack::Stack::master_by_ioctl`].
+    pub master_by_ioctl: bool,
 }
 
 struct Flock(OwnedFd);
@@ -199,12 +291,24 @@ impl Access for System {
             .map_err(|error| format!("{}: {error}", self.clients.display()))
     }
 
+    fn asks_kernel(&self) -> bool {
+        self.master_by_ioctl
+    }
+
+    fn holds_master(&self, fd: &OwnedFd) -> Result<bool, String> {
+        holds_master(fd.as_raw_fd())
+    }
+
     fn open_primary(&self) -> Result<OwnedFd, String> {
         open_raw(&self.primary, libc::O_RDONLY)
     }
 
     fn read_connector(&self, fd: &OwnedFd, connector: &str) -> Result<ConnectorQuery, String> {
         read_connector(fd.as_raw_fd(), connector)
+    }
+
+    fn read_mode(&self, fd: &OwnedFd, connector: &str) -> Result<Option<ModeTiming>, String> {
+        read_mode(fd.as_raw_fd(), connector)
     }
 }
 
@@ -289,6 +393,31 @@ struct PropertyEnum {
     name: [u8; 32],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct GetEncoder {
+    encoder_id: u32,
+    encoder_type: u32,
+    crtc_id: u32,
+    possible_crtcs: u32,
+    possible_clones: u32,
+}
+
+#[repr(C)]
+struct Crtc {
+    set_connectors_ptr: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: ModeInfo,
+}
+
+const _: () = assert!(std::mem::size_of::<GetEncoder>() == 20);
+const _: () = assert!(std::mem::size_of::<Crtc>() == 104);
 const _: () = assert!(std::mem::size_of::<CardRes>() == 64);
 const _: () = assert!(std::mem::size_of::<GetConnector>() == 80);
 const _: () = assert!(std::mem::size_of::<ModeInfo>() == 68);
@@ -301,8 +430,31 @@ const fn iowr(nr: u64, size: usize) -> libc::c_ulong {
 }
 
 const GETRESOURCES: libc::c_ulong = iowr(0xA0, std::mem::size_of::<CardRes>());
+const GETCRTC: libc::c_ulong = iowr(0xA1, std::mem::size_of::<Crtc>());
+const GETENCODER: libc::c_ulong = iowr(0xA6, std::mem::size_of::<GetEncoder>());
 const GETCONNECTOR: libc::c_ulong = iowr(0xA7, std::mem::size_of::<GetConnector>());
 const GETPROPERTY: libc::c_ulong = iowr(0xAA, std::mem::size_of::<GetProperty>());
+
+/// `_IOW('d', 0x11, struct drm_auth)`; the struct is one `unsigned int`.
+const AUTH_MAGIC: libc::c_ulong = ((1u64 << 30) | (4 << 16) | ((b'd' as u64) << 8) | 0x11) as libc::c_ulong;
+
+/// Whether `fd` is the DRM master, as libdrm's `drmIsMaster` asks: only a
+/// master may authenticate a client (`DRM_MASTER` on `DRM_IOCTL_AUTH_MAGIC`,
+/// drivers/gpu/drm/drm_ioctl.c), so anybody else gets `EACCES`; and no client
+/// has the magic 0, so a master gets `EINVAL` and nothing is authenticated.
+fn holds_master(fd: i32) -> Result<bool, String> {
+    let mut magic: u32 = 0;
+    // SAFETY: the request reads the one `u32` it is given.
+    if unsafe { libc::ioctl(fd, AUTH_MAGIC as _, &mut magic as *mut u32) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES) => Ok(false),
+        Some(libc::EINVAL) => Ok(true),
+        _ => Err(error.to_string()),
+    }
+}
 
 const PROP_ENUM: u32 = 1 << 3;
 const MODE_TYPE_PREFERRED: u32 = 1 << 3;
@@ -342,7 +494,43 @@ fn c_name(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn read_connector(fd: i32, wanted: &str) -> Result<ConnectorQuery, String> {
+const NO_MODE: ModeInfo = ModeInfo {
+    clock: 0,
+    hdisplay: 0,
+    hsync_start: 0,
+    hsync_end: 0,
+    htotal: 0,
+    hskew: 0,
+    vdisplay: 0,
+    vsync_start: 0,
+    vsync_end: 0,
+    vtotal: 0,
+    vscan: 0,
+    vrefresh: 0,
+    flags: 0,
+    type_: 0,
+    name: [0; 32],
+};
+
+fn timing(mode: &ModeInfo) -> ModeTiming {
+    ModeTiming::new(
+        mode.clock,
+        mode.hdisplay,
+        mode.hsync_start,
+        mode.hsync_end,
+        mode.htotal,
+        mode.hskew,
+        mode.vdisplay,
+        mode.vsync_start,
+        mode.vsync_end,
+        mode.vtotal,
+        mode.vscan,
+        mode.flags,
+    )
+}
+
+/// The device's connectors.
+fn connector_ids(fd: i32) -> Result<Vec<u32>, String> {
     let mut res = CardRes::default();
     ioctl(fd, GETRESOURCES, &mut res)?;
     let mut ids = vec![0u32; res.count_connectors as usize];
@@ -353,34 +541,59 @@ fn read_connector(fd: i32, wanted: &str) -> Result<ConnectorQuery, String> {
     };
     ioctl(fd, GETRESOURCES, &mut res2)?;
     ids.truncate(res2.count_connectors.min(ids.len() as u32) as usize);
+    Ok(ids)
+}
 
-    for id in ids {
-        // First pass: one mode's room, never zero -- zero asks for a probe.
-        let mut one = [ModeInfo {
-            clock: 0,
-            hdisplay: 0,
-            hsync_start: 0,
-            hsync_end: 0,
-            htotal: 0,
-            hskew: 0,
-            vdisplay: 0,
-            vsync_start: 0,
-            vsync_end: 0,
-            vtotal: 0,
-            vscan: 0,
-            vrefresh: 0,
-            flags: 0,
-            type_: 0,
-            name: [0; 32],
-        }; 1];
-        let mut head = GetConnector {
-            connector_id: id,
-            modes_ptr: one.as_mut_ptr() as u64,
-            count_modes: 1,
-            ..Default::default()
+/// One connector, its name and the counts of what it has, without a probe.
+fn connector_head(fd: i32, id: u32) -> Result<(String, GetConnector), String> {
+    // One mode's room, never zero -- zero asks for a probe.
+    let mut one = [NO_MODE; 1];
+    let mut head = GetConnector {
+        connector_id: id,
+        modes_ptr: one.as_mut_ptr() as u64,
+        count_modes: 1,
+        ..Default::default()
+    };
+    ioctl(fd, GETCONNECTOR, &mut head)?;
+    Ok((format!("{}-{}", connector_type_name(head.connector_type), head.connector_type_id), head))
+}
+
+/// connector -> encoder -> CRTC -> its mode. None of the three asks for
+/// master (drivers/gpu/drm/drm_ioctl.c: no flags on them).
+fn read_mode(fd: i32, wanted: &str) -> Result<Option<ModeTiming>, String> {
+    for id in connector_ids(fd)? {
+        let (name, head) = connector_head(fd, id)?;
+        if name != wanted {
+            continue;
+        }
+        if head.encoder_id == 0 {
+            return Ok(None);
+        }
+        let mut encoder = GetEncoder { encoder_id: head.encoder_id, ..Default::default() };
+        ioctl(fd, GETENCODER, &mut encoder)?;
+        if encoder.crtc_id == 0 {
+            return Ok(None);
+        }
+        let mut crtc = Crtc {
+            set_connectors_ptr: 0,
+            count_connectors: 0,
+            crtc_id: encoder.crtc_id,
+            fb_id: 0,
+            x: 0,
+            y: 0,
+            gamma_size: 0,
+            mode_valid: 0,
+            mode: NO_MODE,
         };
-        ioctl(fd, GETCONNECTOR, &mut head)?;
-        let name = format!("{}-{}", connector_type_name(head.connector_type), head.connector_type_id);
+        ioctl(fd, GETCRTC, &mut crtc)?;
+        return Ok((crtc.mode_valid != 0).then(|| timing(&crtc.mode)));
+    }
+    Err(format!("{wanted}: no such connector on this device"))
+}
+
+fn read_connector(fd: i32, wanted: &str) -> Result<ConnectorQuery, String> {
+    for id in connector_ids(fd)? {
+        let (name, mut head) = connector_head(fd, id)?;
         if name != wanted {
             continue;
         }
@@ -389,7 +602,7 @@ fn read_connector(fd: i32, wanted: &str) -> Result<ConnectorQuery, String> {
         // new count and copies nothing, and the read is retried once.
         for _ in 0..2 {
             let modes_len = (head.count_modes as usize).max(1);
-            let mut modes = vec![one[0]; modes_len];
+            let mut modes = vec![NO_MODE; modes_len];
             let mut props = vec![0u32; head.count_props as usize];
             let mut values = vec![0u64; head.count_props as usize];
             let mut full = GetConnector {
@@ -414,20 +627,7 @@ fn read_connector(fd: i32, wanted: &str) -> Result<ConnectorQuery, String> {
                 modes: modes
                     .iter()
                     .map(|mode| KernelMode {
-                        timing: ModeTiming::new(
-                            mode.clock,
-                            mode.hdisplay,
-                            mode.hsync_start,
-                            mode.hsync_end,
-                            mode.htotal,
-                            mode.hskew,
-                            mode.vdisplay,
-                            mode.vsync_start,
-                            mode.vsync_end,
-                            mode.vtotal,
-                            mode.vscan,
-                            mode.flags,
-                        ),
+                        timing: timing(mode),
                         preferred: mode.type_ & MODE_TYPE_PREFERRED != 0,
                     })
                     .collect(),
@@ -455,13 +655,17 @@ fn property_signature(fd: i32, props: &[u32]) -> Result<PropertySignature, Strin
         let name = c_name(&head.name);
         let wanted = matches!(
             name.as_str(),
-            "color_format" | "color_depth" | "Colorspace" | "HDR_OUTPUT_METADATA"
+            "color_format" | "color_depth" | "Colorspace" | "HDR_OUTPUT_METADATA" | "max bpc"
         );
         if !wanted {
             continue;
         }
         if name == "HDR_OUTPUT_METADATA" {
             signature.hdr_output_metadata = true;
+            continue;
+        }
+        if name == "max bpc" {
+            signature.max_bpc = true;
             continue;
         }
         let mut values = EnumProperty {
@@ -499,7 +703,7 @@ fn property_signature(fd: i32, props: &[u32]) -> Result<PropertySignature, Strin
             _ => signature.colorspace = values,
         }
     }
-    Ok(signature)
+    Ok(signature.settled())
 }
 
 #[cfg(test)]

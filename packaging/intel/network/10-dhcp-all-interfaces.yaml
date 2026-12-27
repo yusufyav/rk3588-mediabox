@@ -1,0 +1,15 @@
+# Every wired port, on DHCP, through networkd: what Armbian ships on an RK3588
+# box and rust/crates/mediaboxd-rs/src/ethernet.rs builds on (its own stanzas,
+# 0-mediabox-<port>, sort before this one). Debian's installer gives the one
+# port it was run over to ifupdown and the others to nobody.
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    all-eth-interfaces:
+      match:
+        name: "e*"
+      dhcp4: true
+      dhcp6: true
+      # A box on Wi-Fi alone does not wait for a cable at boot.
+      optional: true

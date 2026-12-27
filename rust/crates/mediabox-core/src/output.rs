@@ -275,6 +275,8 @@ pub enum Refusal {
     OverSink { need_khz: u32, max_khz: u32 },
     /// Over what this transmitter sends.
     OverSource { need_khz: u32, max_khz: u32 },
+    /// A rate this transmitter's clock cannot make.
+    SourceGap { need_khz: u32 },
 }
 
 impl Refusal {
@@ -320,6 +322,9 @@ impl Refusal {
                 need_khz / 1000,
                 max_khz / 1000
             ),
+            Refusal::SourceGap { need_khz } => {
+                format!("Gereken {} MHz; bu kart bu hızı üretemiyor.", need_khz / 1000)
+            }
         }
     }
 }
@@ -461,6 +466,11 @@ pub struct OutputLink {
     /// Whether the source profile signals HDR10 at all.
     #[serde(default)]
     pub source_hdr10: bool,
+    /// The source has nothing that shows an HDR film on an SDR link: one the
+    /// chosen size cannot carry in HDR goes to a smaller size that can
+    /// (`OutputOffer::hdr_content_mode`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hdr_film_resizes: bool,
     /// The source profile the limits above are from, and how it was matched
     /// (`rk3588-vendor61-dw-hdmi-qp@2 (matched)`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -569,6 +579,73 @@ impl OutputOffer {
                 label: mode.label.clone(),
                 fit,
             })
+    }
+
+    /// Whether an HDR film of this curve (`eotf`: 2 PQ, 3 HLG) may be told to
+    /// the sink. The colour rules (`hdr10_refusal`) ask for PQ; HLG is asked
+    /// for here, on a source that says so.
+    pub fn takes_curve(&self, eotf: u8) -> bool {
+        !self.link.hdr_film_resizes || eotf != 3 || self.link.hlg
+    }
+
+    /// The mode an HDR film is shown at, on a source that can show it only as
+    /// HDR (`OutputLink::hdr_film_resizes`): of the modes that carry HDR10, in
+    /// the chosen size's shape and no larger than it, the largest whose
+    /// refresh fits the film; and where no refresh fits it, the largest at its
+    /// fastest. `None`: nothing here carries it, or the source has no need.
+    ///
+    /// `cadence`: `None` when the refresh is not to follow the film; the
+    /// chosen mode's own is then kept to.
+    pub fn hdr_content_mode(&self, setting: &OutputSetting, cadence: Option<Cadence>) -> Option<ContentMatch> {
+        if !self.link.hdr_film_resizes {
+            return None;
+        }
+        let base = self.resolve(setting.resolution)?;
+        let shape = |mode: &OutputModeOffer| u32::from(mode.width) * 1000 / u32::from(mode.height).max(1);
+        let area = |mode: &OutputModeOffer| u32::from(mode.width) * u32::from(mode.height);
+        let refresh = base.refresh();
+        let cadence = cadence.or_else(|| Cadence::new(refresh.num, refresh.den))?;
+        self.modes()
+            .filter(|mode| {
+                !mode.interlaced
+                    && shape(mode) == shape(base)
+                    && area(mode) <= area(base)
+                    && self.hdr_colour(setting, mode).is_some()
+            })
+            .map(|mode| (mode, crate::cadence::fit(cadence, mode.refresh()).unwrap_or(CadenceFit::Uneven)))
+            .min_by_key(|(mode, fit)| {
+                let uneven = *fit == CadenceFit::Uneven;
+                (
+                    uneven,
+                    std::cmp::Reverse(area(mode)),
+                    if uneven { u32::MAX - mode.refresh_mhz } else { fit.rank() },
+                    mode.timing_key != base.timing_key,
+                    mode.vic.is_none(),
+                    !mode.preferred,
+                    mode.label.clone(),
+                )
+            })
+            .map(|(mode, fit)| ContentMatch {
+                timing_key: mode.timing_key,
+                label: mode.label.clone(),
+                fit,
+            })
+    }
+
+    /// The HDR formats a film can go out in under `setting`, by the media
+    /// worker's names. `None` on a source that has other ways to show one.
+    pub fn hdr_film_formats(&self, setting: &OutputSetting) -> Option<Vec<&'static str>> {
+        if !self.link.hdr_film_resizes {
+            return None;
+        }
+        let carried = self.hdr_content_mode(setting, None).is_some();
+        Some(
+            [("HDR10", 2), ("HLG", 3)]
+                .into_iter()
+                .filter(|(_, eotf)| carried && self.takes_curve(*eotf))
+                .map(|(name, _)| name)
+                .collect(),
+        )
     }
 
     /// Policy: what `setting` puts on the wire here.
@@ -737,7 +814,16 @@ pub struct ObservedOutput {
     pub phy_clock_khz: Observed<u64>,
 }
 
+/// Why there is no bus format where the driver publishes none that can be
+/// relied on (i915): said as that, not as a reading that failed.
+pub const FORMAT_NOT_REPORTED: &str = "the driver does not report the output format";
+
 impl ObservedOutput {
+    /// The driver does not say in what form the picture is sent.
+    pub fn format_not_reported(&self) -> bool {
+        matches!(&self.bus_format, Observed::Unknown(why) if why == FORMAT_NOT_REPORTED)
+    }
+
     /// Whether the driver's report of the mode is `applied`'s timing, as far
     /// as the report can say: it names the size, the scan and the refresh.
     ///
@@ -795,6 +881,11 @@ impl OutputStatus {
     /// The colour on the wire as the driver reports it.
     pub fn wire_colour(&self) -> Option<ColorMode> {
         self.observed.as_ref()?.colour
+    }
+
+    /// The driver does not say in what form the picture is sent.
+    pub fn format_not_reported(&self) -> bool {
+        self.observed.as_ref().is_some_and(ObservedOutput::format_not_reported)
     }
 
     /// Whether the owner committed HDR signalling for this sink. What the
@@ -939,6 +1030,18 @@ pub enum OwnerReport {
         trial: Option<u64>,
         error: String,
     },
+    /// The display is set for the colours of the film that matching
+    /// `matching` (`Deciding`) was for, and its frames go up. Only from an
+    /// owner that holds them until then: on a source that shows an HDR film
+    /// no other way (`OutputLink::hdr_film_resizes`).
+    FilmShown { identity: DisplayIdentity, matching: u64 },
+}
+
+/// Whether an owner's `error` is the kernel's answer to a commit (the
+/// interface's `atomic_modeset` puts the ioctl first) and not something the
+/// owner found before it asked.
+pub fn kernel_refused(error: &str) -> bool {
+    error.starts_with("commit: ") || error.starts_with("TEST_ONLY: ")
 }
 
 /// How long a new display setting stays on trial before it is taken back.

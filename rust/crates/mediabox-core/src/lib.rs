@@ -32,6 +32,7 @@ pub mod audio;
 mod cadence;
 mod cec;
 mod ethernet;
+mod fan_chip;
 mod output;
 pub mod power;
 mod timing;
@@ -39,17 +40,22 @@ pub mod timeline;
 pub mod ts_trace;
 pub mod usblink;
 pub use output::{
+    FORMAT_NOT_REPORTED,
     AppliedOutput, ColourCell, ContentMatch, ContentOutput, Deciding, DisplayGeneration, DisplayIdentity, DisplayState, LegacyResolution,
     LegacySetting, OUTPUT_SETTING_SCHEMA, OUTPUT_TRIAL_SECONDS, Observed, ObservedOutput,
     OutputEvent, OutputGroup, OutputLink, OutputModeOffer, OutputOffer, OutputSetting,
     OutputStatus, OutputTrial, OwnerReport, Refusal, ResolutionChoice, Route, SelectedOutput,
-    StoredSetting,
+    StoredSetting, kernel_refused,
 };
 pub use audio::{
     AUDIO_SETTING_SCHEMA, Ac3Encode, AudioCodec, AudioDevice, AudioDeviceChoice, AudioEvent, AudioKind,
     AudioMode, AudioPlan, AudioSetting, AudioStatus, CapsSource, SadEntry, SinkAudio, StreamAudio,
 };
 pub use cadence::{Cadence, CadenceFit};
+pub use fan_chip::{
+    FAN_CHIP_BACKEND, FAN_CHIP_DEFAULT, FanChip, FanChipCurve, FanChipError, fan_chip_preset,
+    fan_chip_resolve,
+};
 pub use cec::{
     ActiveSource, CEC_SETTINGS_SCHEMA, CecChange, CecPowerTarget, CecSession, CecSettings,
     CecSettingsError, CecSourceLost, TvPower,
@@ -1513,6 +1519,11 @@ pub struct FanStatus {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// On a box whose Super I/O chip drives the fan by itself; none, and not
+    /// sent, where the kernel's `pwm-fan` does. A curve is then live as soon
+    /// as it is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<FanChip>,
 }
 
 /// One application this appliance can put on the television.

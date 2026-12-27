@@ -1149,6 +1149,7 @@ impl Output {
         let wire_label = status.wire_mode().unwrap_or_default();
         let wire_colour = status.wire_colour();
         let wire_mode = offer.mode(&wire_label);
+        let colour_reported = !status.format_not_reported();
         let link = &offer.link;
         let ceiling = if link.max_character_rate_khz > 0 {
             link.max_character_rate_khz.min(link.source_max_khz)
@@ -1428,7 +1429,15 @@ impl Output {
                 })
                 .unwrap_or_default(),
             current_badges,
-            wire: screen_view(wire_mode, wire_colour, wire_mode.is_some() && status.hdr_applied()),
+            wire: ScreenView {
+                unreported: wire_mode.is_some() && wire_colour.is_none() && !colour_reported,
+                ..screen_view(wire_mode, wire_colour, wire_mode.is_some() && status.hdr_applied())
+            },
+            same: match (colour_reported, wire_mode, mode) {
+                (true, _, _) => "Ayar ile hattaki görüntü aynı".into(),
+                (false, Some(wire), Some(chosen)) if wire.label == chosen.label => "Ayar ile hattaki kip aynı".into(),
+                _ => String::new(),
+            },
             draft: screen_view(
                 self.draft_mode(),
                 self.draft_colour(),
@@ -1464,7 +1473,11 @@ impl Output {
             wire_rate: wire_mode
                 .map(|mode| format!("{} Hz{}", hz_text(mode.refresh_mhz), if mode.interlaced { " i" } else { "" }))
                 .unwrap_or_default(),
-            wire_format: wire_colour.map(format_short).unwrap_or_else(|| "—".into()),
+            wire_format: match wire_colour {
+                Some(colour) => format_short(colour),
+                None if wire_mode.is_some() && !colour_reported => "Sürücü bildirmiyor".into(),
+                None => "—".into(),
+            },
             wire_bits: wire_colour.map(|mode| format!("{} bit", mode.bits)).unwrap_or_default(),
             load: if load > 0 { format!("{}", load / 1000) } else { "—".into() },
             load_max: format!("/ {} MHz", ceiling / 1000),
@@ -1829,6 +1842,8 @@ pub struct ScreenView {
     pub chroma: String,
     /// HDR10 committed (the wire), or carried at this choice (the draft).
     pub hdr: bool,
+    /// The driver does not say in what form the picture is sent.
+    pub unreported: bool,
 }
 
 fn screen_view(mode: Option<&OutputModeOffer>, colour: Option<ColorMode>, hdr: bool) -> ScreenView {
@@ -1844,6 +1859,7 @@ fn screen_view(mode: Option<&OutputModeOffer>, colour: Option<ColorMode>, hdr: b
         bits: colour.map_or(0, |colour| i32::from(colour.bits)),
         chroma: colour.map(format_short).unwrap_or_default(),
         hdr,
+        unreported: false,
     }
 }
 
@@ -1894,6 +1910,8 @@ pub struct View {
     /// What the driver reports on the wire, what the draft would put there,
     /// and whether the two are different things.
     pub wire: ScreenView,
+    /// What is said while nothing is unsaved: that the wire is as set.
+    pub same: String,
     pub draft: ScreenView,
     pub unsaved: bool,
     pub picker_open: bool,

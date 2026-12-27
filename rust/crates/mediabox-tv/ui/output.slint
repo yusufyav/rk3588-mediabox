@@ -65,6 +65,7 @@ export struct OutScreen {
     bits: int,
     chroma: string,
     hdr: bool,
+    unreported: bool,
 }
 
 export struct OutInfo {
@@ -106,6 +107,7 @@ export struct OutputView {
     current-badges: [Badge],
     current-rows: [InfoLine],
     wire: OutScreen,
+    same: string,
     draft: OutScreen,
     unsaved: bool,
     picker-open: bool,
@@ -434,6 +436,7 @@ component SimpleFace inherits Rectangle {
         load-fill: view.load-fill;
         unsaved: view.unsaved;
         trying: view.sheet == 1;
+        same: view.same;
         ScreenModel {
             x: 30px * Metrics.qu;
             y: 22px * Metrics.qu;
@@ -441,6 +444,7 @@ component SimpleFace inherits Rectangle {
             height: 190px * Metrics.qu;
             heading: "HATTA ŞU AN";
             known: view.wire.known;
+            unreported: view.wire.unreported;
             px-w: view.wire.width;
             px-h: view.wire.height;
             size: view.wire.size;

@@ -1,0 +1,19 @@
+# Intel only; not part of an RK3588 install.
+#
+# What the kernel is given at a boot was settled at the one before
+# (packaging/intel/mediabox-hdmi-level); this looks whether it still is of the
+# BIOS that is there. Nothing waits for it. An install does, for what it says.
+[Unit]
+Description=HDMI signal level of the measured Intel box
+ConditionPathExists=!/proc/device-tree
+After=local-fs.target sys-kernel-debug.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/rk3588-mediabox/bin/mediabox-hdmi-level apply
+TimeoutStartSec=5min
+RuntimeDirectory=mediabox-hdmi-level
+
+[Install]
+WantedBy=multi-user.target

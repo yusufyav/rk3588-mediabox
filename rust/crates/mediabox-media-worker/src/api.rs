@@ -277,7 +277,9 @@ fn inspect_through_cancellable(
         return Err(MediaError::shutting_down());
     }
     let ttl = std::time::Duration::from_secs_f64(
-        ffprobe.timeout_seconds.max(0.0) * 2.0 + PROBE_GRANT_MARGIN_SECONDS,
+        // The headers and the frames, and the container's own colours.
+        ffprobe.timeout_seconds.max(0.0) * if ffprobe.container_colours { 3.0 } else { 2.0 }
+            + PROBE_GRANT_MARGIN_SECONDS,
     );
     let grant = gateway.register(url, Some(ttl))?;
     match crate::inspector::inspect_cancellable(grant.url(), ffprobe, cancelled) {
@@ -302,13 +304,16 @@ fn inspect_through_cancellable(
 impl MediaCore {
     /// An unknown capability profile name is an error, as `get_profile`'s
     /// `KeyError` was.
-    pub fn new(config: MediaCoreConfig) -> Result<Self, String> {
+    pub fn new(mut config: MediaCoreConfig) -> Result<Self, String> {
         let profile = get_profile(config.capability_profile.as_deref()).ok_or_else(|| {
             format!(
                 "unknown capability profile: {}",
                 config.capability_profile.as_deref().unwrap_or("")
             )
         })?;
+        if profile.name != crate::policy::DEFAULT_PROFILE_NAME {
+            config.ffprobe.container_colours = true;
+        }
         let library = Library::new(config.library_path.as_deref());
         let source_policy = SourcePolicy {
             // The streaming server is local for its media paths only.
@@ -520,8 +525,15 @@ impl MediaCore {
     /// The profile, as the asking player runs the sound: what it passes
     /// through, and from how many channels it encodes AC-3 itself.
     fn profile_for(&self, body: &Map<String, Value>) -> Result<CapabilityProfile, MediaError> {
+        let profile = match body.get("display").and_then(|display| display.get("hdrFormats")).and_then(Value::as_array) {
+            Some(formats) => {
+                let formats: Vec<&str> = formats.iter().filter_map(Value::as_str).collect();
+                crate::policy::with_display(self.profile.clone(), &formats)
+            }
+            None => self.profile.clone(),
+        };
         let passthrough = match body.get("passthrough") {
-            None | Some(Value::Null) => return Ok(self.profile.clone()),
+            None | Some(Value::Null) => return Ok(profile),
             Some(Value::Array(items)) if items.iter().all(Value::is_string) => items,
             Some(_) => {
                 return Err(MediaError::invalid_request(
@@ -572,7 +584,7 @@ impl MediaCore {
             .collect();
         // A player that sends its sound setting is the appliance's own,
         // which decodes in software what the hardware does not.
-        let mut profile = crate::policy::for_the_appliance_player(self.profile.clone());
+        let mut profile = crate::policy::for_the_appliance_player(profile);
         profile.audio.passthrough_codecs = codecs;
         profile.audio.player = Some(player);
         Ok(profile)

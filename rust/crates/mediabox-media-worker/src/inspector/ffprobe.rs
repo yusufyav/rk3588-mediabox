@@ -28,6 +28,9 @@ pub const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 pub const DEFAULT_TIMEOUT_SECONDS: f64 = 25.0;
 
+/// How long the container's own colours are waited for (`container_colours`).
+const CONTAINER_COLOURS_SECONDS: f64 = 6.0;
+
 /// How long a terminated probe is given before it is killed outright, and
 /// how long a pipe reader is waited for after the probe has gone.
 pub const TERMINATE_GRACE_SECONDS: f64 = 3.0;
@@ -48,6 +51,10 @@ pub struct FFprobeConfig {
     pub analyzeduration: String,
     /// Sent to servers that require one; some addon CDNs refuse the default.
     pub user_agent: String,
+    /// The colours a video's samples leave out are read from its container
+    /// (`container_colours`). Off for the default profile, whose decisions
+    /// were measured without.
+    pub container_colours: bool,
 }
 
 impl Default for FFprobeConfig {
@@ -58,6 +65,7 @@ impl Default for FFprobeConfig {
             probesize: DEFAULT_PROBESIZE.into(),
             analyzeduration: DEFAULT_ANALYZEDURATION.into(),
             user_agent: "MediaBox/2.0".into(),
+            container_colours: false,
         }
     }
 }
@@ -191,7 +199,14 @@ fn run_ffprobe_cancellable(
     if cancelled() {
         return Err(MediaError::shutting_down());
     }
-    let argv = build_argv(source, config, frames)?;
+    run_argv(build_argv(source, config, frames)?, config, cancelled)
+}
+
+fn run_argv(
+    argv: Vec<String>,
+    config: &FFprobeConfig,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(Map<String, Value>, String), MediaError> {
     let outcome = process::run_with_grace(
         Spec {
             argv,
@@ -258,6 +273,62 @@ fn objects(value: Option<&Value>) -> Vec<Map<String, Value>> {
     }
 }
 
+/// The colours the container names for a video whose samples name none, put
+/// where ffprobe puts the samples' own.
+///
+/// ffprobe opens the decoder to fill in what a container leaves out, and up to
+/// FFmpeg 7.1 the decoder's "not specified" replaces the container's word as
+/// well: an MP4 with its PQ in `colr` alone reads as untagged (Debian 13's
+/// 7.1.6, measured 2026-12-27; 9.1 keeps it). Read without the decoder, the
+/// same ffprobe gives the container's own, from its headers alone.
+///
+/// Only at more than eight bits a sample: neither PQ nor HLG is sent in fewer.
+fn container_colours(
+    source: &str,
+    config: &FFprobeConfig,
+    streams: &mut [Map<String, Value>],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), MediaError> {
+    fn word<'a>(stream: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        stream.get(key).and_then(Value::as_str).filter(|word| !matches!(*word, "" | "unknown" | "unspecified" | "reserved"))
+    }
+    let deep = |stream: &Map<String, Value>| {
+        word(stream, "pix_fmt").is_some_and(|format| ["p10", "p12", "p010", "p012"].iter().any(|depth| format.contains(depth)))
+    };
+    let untagged = |stream: &Map<String, Value>| {
+        word(stream, "codec_type") == Some("video") && word(stream, "color_transfer").is_none() && deep(stream)
+    };
+    if !streams.iter().any(untagged) {
+        return Ok(());
+    }
+    let argv = [
+        &build_argv(source, config, false)?[..1],
+        &["-nofind_stream_info".to_string()],
+        &build_argv(source, config, false)?[1..],
+    ]
+    .concat();
+    // Best effort, and out of the time a slow source has to open in.
+    let config = FFprobeConfig {
+        timeout_seconds: config.timeout_seconds.min(CONTAINER_COLOURS_SECONDS),
+        ..config.clone()
+    };
+    let (header, _) = run_argv(argv, &config, cancelled)?;
+    let named = objects(header.get("streams"));
+    for stream in streams.iter_mut().filter(|stream| untagged(stream)) {
+        let Some(container) = named.iter().find(|named| named.get("index") == stream.get("index")) else {
+            continue;
+        };
+        for key in ["color_transfer", "color_primaries", "color_space"] {
+            if word(stream, key).is_none()
+                && let Some(value) = word(container, key)
+            {
+                stream.insert(key.into(), value.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Headers first, then a bounded look at frames.
 ///
 /// The frame pass is best effort: it is where HDR10+ and the mastering display
@@ -298,6 +369,14 @@ pub(crate) fn probe_cancellable(
         .streams
         .iter()
         .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("video"));
+    if config.container_colours
+        && let Err(error) = container_colours(source, config, &mut result.streams, cancelled)
+    {
+        if error.code == "WORKER_STOPPING" {
+            return Err(error);
+        }
+        result.warnings.push("the container's colour tags could not be read".into());
+    }
     if has_video {
         match run_ffprobe_cancellable(source, config, true, cancelled) {
             Ok((frames, _)) => result.frames = objects(frames.get("frames")),

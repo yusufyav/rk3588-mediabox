@@ -68,7 +68,8 @@ fn soc(diagnostics: Option<&Value>) -> Soc {
     let (storage, storage_text) =
         share(number(diagnostics, "/storage/0/usedBytes"), number(diagnostics, "/storage/0/totalBytes"));
     Soc {
-        known: true,
+        // The drawing is the RK3588's blocks.
+        known: crate::platform::stack().device_tree,
         cpu: number(diagnostics, "/cpu/usage").map(|usage| usage.clamp(0.0, 1.0) as f32),
         cores: number(diagnostics, "/cpu/count").unwrap_or(0.0) as i32,
         memory,
@@ -362,7 +363,7 @@ fn compose(
         ),
         reading("Bağlayıcı", "HDMI-A"),
         reading("Tarama", "PRIME dma-buf · doğrudan sayfa çevirme"),
-        reading("Oluşturucu", "Mali-G610 · GBM armsoc · GLES"),
+        reading("Oluşturucu", crate::platform::stack().gl.label),
         reading("Bileştirici", "yok"),
     ];
     if phases.frames > 0 {

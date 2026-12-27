@@ -29,14 +29,22 @@ use mediabox_core::ColorFormat;
 /// The product scope: which system a profile describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProductScope {
+    /// The device tree and the kernel, where the driver alone does not say
+    /// which stack this is: a vendor driver. `None` for a driver that is the
+    /// same on every machine it binds to.
+    pub board: Option<BoardScope>,
+    /// The DRM driver bound to the display device.
+    pub kms_driver: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardScope {
     /// A string in the machine's root `compatible`.
     pub soc_compatible: &'static str,
     /// `uname -r` begins with this.
     pub kernel_series: &'static str,
     /// The HDMI transmitter's `compatible`.
     pub transmitter_compatible: &'static str,
-    /// The DRM driver bound to the display device.
-    pub kms_driver: &'static str,
 }
 
 /// The vendor ABI a profile assumes: connector properties by name, and the
@@ -44,10 +52,14 @@ pub struct ProductScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VendorAbi {
     /// `color_format`: each format the product sends, by the enum name the
-    /// driver gives it and the value it has.
+    /// driver gives it and the value it has. Empty on a driver without the
+    /// property, which picks the format itself.
     pub color_format: &'static [(ColorFormat, &'static str, u64)],
     /// `color_depth`: bits per component, the enum name, the value.
     pub color_depth: &'static [(u8, &'static str, u64)],
+    /// The depth is asked for through the standard `max bpc` instead: the
+    /// most bits per component the driver may use, a range.
+    pub max_bpc: bool,
     /// The standard HDR infoframe property must be there for HDR.
     pub hdr_output_metadata: bool,
     /// The standard `Colorspace` property, with the BT.2020 entries HDR uses.
@@ -91,6 +103,12 @@ impl SourceProfile {
             .find(|(have, _, _)| *have == bits)
             .map(|(_, _, value)| *value)
     }
+
+    /// What this profile writes to `max bpc` for `bits` per component; `None`
+    /// where the depth is not asked for that way.
+    pub fn max_bpc_value(&self, bits: u8) -> Option<u64> {
+        self.abi.filter(|abi| abi.max_bpc).map(|_| u64::from(bits))
+    }
 }
 
 /// Whether the vendor driver takes the link down for a change of colour at the
@@ -114,9 +132,11 @@ pub const RK3588_VENDOR_61: SourceProfile = SourceProfile {
     id: "rk3588-vendor61-dw-hdmi-qp",
     version: 2,
     scope: Some(ProductScope {
-        soc_compatible: "rockchip,rk3588",
-        kernel_series: "6.1.",
-        transmitter_compatible: "rockchip,rk3588-dw-hdmi",
+        board: Some(BoardScope {
+            soc_compatible: "rockchip,rk3588",
+            kernel_series: "6.1.",
+            transmitter_compatible: "rockchip,rk3588-dw-hdmi",
+        }),
         kms_driver: "rockchip-drm",
     }),
     abi: Some(VendorAbi {
@@ -127,6 +147,7 @@ pub const RK3588_VENDOR_61: SourceProfile = SourceProfile {
             (ColorFormat::Ycbcr420, "ycbcr420", 3),
         ],
         color_depth: &[(8, "24bit", 8), (10, "30bit", 10)],
+        max_bpc: false,
         hdr_output_metadata: true,
         colorspace: &["BT2020_RGB", "BT2020_YCC"],
     }),
@@ -141,6 +162,50 @@ pub const RK3588_VENDOR_61: SourceProfile = SourceProfile {
         ],
         hdr10: true,
         hdr10_ycbcr422: true,
+        hdr_film_resizes: false,
+        tmds_gap_khz: None,
+    },
+};
+
+/// Intel graphics under i915, HDMI 2.0.
+///
+/// * 594 MHz is the driver's own ceiling (`intel_hdmi_source_max_tmds_clock`,
+///   display version 10 and later); twelve bits went out at 1080p23.976 on an
+///   N150 (2026-12-26).
+/// * Nothing between 500 and 533.2 MHz: the port's PLL cannot make it, and ten
+///   bits that would need it (1440p100) go out as eight
+///   (`hdmi_port_clock_valid`, `intel_hdmi_compute_bpc`).
+/// * RGB only: the driver has no property for the format. It sends RGB
+///   wherever the link carries it at eight bits, 4:2:0 where it does not, and
+///   tells nobody which (`intel_hdmi_compute_output_format`), so nothing else
+///   can be offered as a choice.
+/// * HDR10 and HLG as RGB at twelve bits: 4K up to 30 Hz where the sink takes
+///   445 MHz, 1080p at any rate where it does not. Twelve bits, BT.2020 and PQ
+///   went out in one commit at 3840x2160p23.976 on an N150 (2026-12-26). The
+///   planes have no transfer curve of their own (`EOTF`), so the interface is
+///   drawn in the film's (`Stack::interface_in_film_curve`).
+pub const I915: SourceProfile = SourceProfile {
+    id: "intel-i915-hdmi",
+    version: 2,
+    scope: Some(ProductScope {
+        board: None,
+        kms_driver: "i915",
+    }),
+    abi: Some(VendorAbi {
+        color_format: &[],
+        color_depth: &[],
+        max_bpc: true,
+        hdr_output_metadata: true,
+        colorspace: &["BT2020_RGB", "BT2020_YCC"],
+    }),
+    caps: SourceCaps {
+        max_tmds_khz: 594_000,
+        max_bpc: 12,
+        formats: &[ColorFormat::Rgb],
+        hdr10: true,
+        hdr10_ycbcr422: false,
+        hdr_film_resizes: true,
+        tmds_gap_khz: Some((500_000, 533_200)),
     },
 };
 
@@ -159,11 +224,10 @@ pub const CONSERVATIVE: SourceProfile = SourceProfile {
         formats: &[ColorFormat::Rgb],
         hdr10: false,
         hdr10_ycbcr422: false,
+        hdr_film_resizes: false,
+        tmds_gap_khz: None,
     },
 };
-
-/// The profiles this build knows, most specific first.
-pub const PROFILES: &[&SourceProfile] = &[&RK3588_VENDOR_61];
 
 /// What the running system says about itself, gathered without opening the
 /// display device: sysfs, the device tree and `uname`.
@@ -201,6 +265,20 @@ pub struct PropertySignature {
     pub color_depth: EnumProperty,
     pub hdr_output_metadata: bool,
     pub colorspace: EnumProperty,
+    /// The standard `max bpc` is there, on a driver with no depth property of
+    /// its own ([`PropertySignature::settled`]). The interface reads it and the
+    /// daemon decides by it, so it is published; where it is false, nothing is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_bpc: bool,
+}
+
+impl PropertySignature {
+    /// What was read, with `max bpc` only where the depth is asked for through
+    /// it: a vendor driver with a `color_format` of its own is not.
+    pub fn settled(mut self) -> Self {
+        self.max_bpc &= !self.color_format.present;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,8 +298,8 @@ pub enum ProfileMatch {
     /// taking the display, so the ABI is assumed from the scope until they
     /// are. Not a mismatch: nothing observed disagrees.
     PropertiesUnverified,
-    /// Something observed disagrees with every profile: the conservative one
-    /// is in use, and here is why.
+    /// Something observed disagrees with the profile of this display driver:
+    /// the conservative one is in use, and here is why.
     Mismatch { reasons: Vec<String> },
 }
 
@@ -243,32 +321,31 @@ impl Resolved {
     }
 }
 
-/// Choose the profile the running system is, or [`CONSERVATIVE`].
+/// Choose the profile the running system is, or [`CONSERVATIVE`]: the one of
+/// its display driver ([`crate::stack::Stack`]), if all of it matches.
 pub fn resolve(signature: &SourceSignature) -> Resolved {
-    let mut reasons = Vec::new();
-    for profile in PROFILES {
-        let mut wrong = scope_mismatch(profile, &signature.static_part);
-        if wrong.is_empty() {
-            match &signature.properties {
-                None => {
+    let profile = crate::stack::Stack::of(signature.static_part.kms_driver.as_deref()).source;
+    let mut wrong = scope_mismatch(profile, &signature.static_part);
+    if wrong.is_empty() {
+        match &signature.properties {
+            None => {
+                return Resolved {
+                    profile,
+                    matched: ProfileMatch::PropertiesUnverified,
+                };
+            }
+            Some(properties) => {
+                wrong = abi_mismatch(profile, properties);
+                if wrong.is_empty() {
                     return Resolved {
                         profile,
-                        matched: ProfileMatch::PropertiesUnverified,
+                        matched: ProfileMatch::Matched,
                     };
-                }
-                Some(properties) => {
-                    wrong = abi_mismatch(profile, properties);
-                    if wrong.is_empty() {
-                        return Resolved {
-                            profile,
-                            matched: ProfileMatch::Matched,
-                        };
-                    }
                 }
             }
         }
-        reasons.extend(wrong.into_iter().map(|reason| format!("{}: {reason}", profile.name())));
     }
+    let reasons = wrong.into_iter().map(|reason| format!("{}: {reason}", profile.name())).collect();
     Resolved {
         profile: &CONSERVATIVE,
         matched: ProfileMatch::Mismatch { reasons },
@@ -280,19 +357,21 @@ fn scope_mismatch(profile: &SourceProfile, seen: &StaticSignature) -> Vec<String
         return vec!["no product scope".into()];
     };
     let mut wrong = Vec::new();
-    if !seen.root_compatible.iter().any(|c| c == scope.soc_compatible) {
-        wrong.push(format!("SoC is not {}", scope.soc_compatible));
-    }
-    if !seen
-        .kernel_release
-        .as_deref()
-        .is_some_and(|release| release.starts_with(scope.kernel_series))
-    {
-        wrong.push(format!(
-            "kernel {} is not {}x",
-            seen.kernel_release.as_deref().unwrap_or("?"),
-            scope.kernel_series
-        ));
+    if let Some(board) = scope.board {
+        if !seen.root_compatible.iter().any(|c| c == board.soc_compatible) {
+            wrong.push(format!("SoC is not {}", board.soc_compatible));
+        }
+        if !seen
+            .kernel_release
+            .as_deref()
+            .is_some_and(|release| release.starts_with(board.kernel_series))
+        {
+            wrong.push(format!(
+                "kernel {} is not {}x",
+                seen.kernel_release.as_deref().unwrap_or("?"),
+                board.kernel_series
+            ));
+        }
     }
     if seen.kms_driver.as_deref() != Some(scope.kms_driver) {
         wrong.push(format!(
@@ -301,14 +380,15 @@ fn scope_mismatch(profile: &SourceProfile, seen: &StaticSignature) -> Vec<String
             scope.kms_driver
         ));
     }
-    if !seen
-        .transmitter_compatible
-        .iter()
-        .any(|c| c == scope.transmitter_compatible)
+    if let Some(board) = scope.board
+        && !seen
+            .transmitter_compatible
+            .iter()
+            .any(|c| c == board.transmitter_compatible)
     {
         wrong.push(format!(
             "transmitter is not {}",
-            scope.transmitter_compatible
+            board.transmitter_compatible
         ));
     }
     wrong
@@ -319,7 +399,7 @@ fn abi_mismatch(profile: &SourceProfile, seen: &PropertySignature) -> Vec<String
         return vec!["no vendor ABI".into()];
     };
     let mut wrong = Vec::new();
-    if !seen.color_format.present {
+    if !abi.color_format.is_empty() && !seen.color_format.present {
         wrong.push("no color_format property".into());
     }
     for (_, name, value) in abi.color_format {
@@ -327,13 +407,16 @@ fn abi_mismatch(profile: &SourceProfile, seen: &PropertySignature) -> Vec<String
             wrong.push(format!("color_format has no {name}={value}"));
         }
     }
-    if !seen.color_depth.present {
+    if !abi.color_depth.is_empty() && !seen.color_depth.present {
         wrong.push("no color_depth property".into());
     }
     for (_, name, value) in abi.color_depth {
         if seen.color_depth.present && !seen.color_depth.has(name, *value) {
             wrong.push(format!("color_depth has no {name}={value}"));
         }
+    }
+    if abi.max_bpc && !seen.max_bpc {
+        wrong.push("no max bpc property".into());
     }
     if abi.hdr_output_metadata && !seen.hdr_output_metadata {
         wrong.push("no HDR_OUTPUT_METADATA property".into());
@@ -420,6 +503,7 @@ mod tests {
             color_depth: e(&[("Automatic", 0), ("24bit", 8), ("30bit", 10)]),
             hdr_output_metadata: true,
             colorspace: e(&[("Default", 0), ("BT2020_RGB", 9), ("BT2020_YCC", 10)]),
+            max_bpc: true,
         }
     }
 

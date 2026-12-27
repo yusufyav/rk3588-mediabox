@@ -756,6 +756,24 @@ tamamını tar'lıyordu ve `mediabox-product-verify`
 4. Yalnız bu tekrar kurulum geçince release yayınlama / `current.env`
    güncelleme.
 
+## 8c. İkinci platform: Intel N150 (EQ14, 26 Aralık 2026)
+
+VA-API, iHD 25.2.3, Debian 13. `intel_n150` yetenek profilinin dayanağı:
+
+| Codec | Yazılım çözücüyle fark (60 kare) | Hız |
+|---|---|---|
+| H.264 8 bit | yok | 2160p 92, 1080p 538 fps |
+| HEVC 8 / 10 bit | yok | 2160p 218 / 199 fps |
+| VP9 8 / 10 bit | yok | 2160p 255 / 231 fps |
+| AV1 8 / 10 bit | yok | 2160p — / 213 fps |
+| MPEG-2 1080i | PSNR 69 dB | 646 fps |
+
+Film ayrı düzlemde kopyasız. 3840x2160 arayüz her karede çizilirken 4K59.94
+P010 film, arayüz karesi GPU'da 16,68 ms'yi aşınca flip'lerin yarısını
+kaçırıyor; ürün arayüzünün ardışık kareleri saat tavandayken en çok 14,7 ms. Ölçülmeyen: gerçek arayüzle
+4K60 çıkış, sesin alıcıda duyulması, HDR
+rengi, H.264 10 bit, VP8, VC-1, MJPEG, MPEG-1/4.
+
 ## 9. Nerede ne var
 
 ```

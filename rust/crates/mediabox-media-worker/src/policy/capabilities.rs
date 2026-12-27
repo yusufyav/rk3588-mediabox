@@ -43,6 +43,12 @@ pub struct VideoCapabilities {
     /// False means the RPU is not applied — which is exactly what makes a
     /// profile without a compatible base layer unsafe.
     pub dolby_vision_pipeline: bool,
+    /// A Dolby Vision stream whose base layer is no format shown here, or is
+    /// not said to be one (Profile 5, a record compatible with nothing, an
+    /// unknown profile), is refused, not ranked last: its colours would be
+    /// wrong, or a guess. One whose samples carry no tag is what its record
+    /// says, and is shown so.
+    pub refuse_dv_without_base: bool,
     /// What the fields above leave out is still played, decoded in software:
     /// set for the appliance's own player (`for_the_appliance_player`). The
     /// codec, profile, depth and chroma above are then what the hardware
@@ -204,6 +210,7 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
                 HdrFormat::Hdr10Plus,
             ]),
             dolby_vision_pipeline: false,
+            refuse_dv_without_base: false,
             software_decode: false,
         },
         audio: AudioCapabilities {
@@ -262,6 +269,56 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
     }
 }
 
+/// Intel N150 (i915, VA-API), as measured on a Beelink EQ14 on 2026-12-26:
+/// H.264, HEVC, VP9 and AV1 decoded by the hardware bit for bit as in
+/// software, MPEG-2 at 69 dB of it, and put on the display plane without a
+/// copy. Chosen with `--profile`; `mediabox-platform capability-profile`
+/// says which machine it is for.
+///
+/// * VP8, VC-1, MJPEG, MPEG-1 and MPEG-4 Part 2 were not measured and are not
+///   named.
+/// * SDR by itself: nothing maps PQ or HLG to SDR here, so an HDR source is
+///   for a display that takes it. The control plane says with each request
+///   which formats the display plugged in now carries (`with_display`).
+/// * AC-3, E-AC-3 and DTS left the box as compressed bursts, two-channel and
+///   5.1 PCM without an error; whether the television reproduces them was not
+///   listened to. The codecs named are the ones the other profile's sink was
+///   heard with, and PCM is kept at two channels for the same reason.
+pub fn intel_n150() -> CapabilityProfile {
+    let base = rk3588_orangepi5_production();
+    CapabilityProfile {
+        name: "intel_n150".into(),
+        description: "Intel N150, mpv -> VA-API -> DRM PRIME -> i915 -> HDMI.".into(),
+        video: VideoCapabilities {
+            codecs: names(&["hevc", "h264", "vp9", "av1", "mpeg2video"]),
+            // Eight and ten bits were measured in HEVC, VP9 and AV1.
+            codec_bit_depths: BTreeMap::from([
+                ("h264".to_string(), BTreeSet::from([8])),
+                ("mpeg2video".to_string(), BTreeSet::from([8])),
+            ]),
+            hdr_formats: BTreeSet::from([HdrFormat::Sdr]),
+            refuse_dv_without_base: true,
+            ..base.video
+        },
+        evidence: vec!["results/DURUM.md".into()],
+        ..base
+    }
+}
+
+/// `profile` with the HDR formats the display takes now, as the control plane
+/// names them (`display.hdrFormats`). Only for a profile that leaves them to
+/// it: the default one has them measured, and stands as it is.
+pub fn with_display(mut profile: CapabilityProfile, formats: &[&str]) -> CapabilityProfile {
+    if profile.name != DEFAULT_PROFILE_NAME {
+        for format in [HdrFormat::Hdr10, HdrFormat::Hlg] {
+            if formats.contains(&format.value()) {
+                profile.video.hdr_formats.insert(format);
+            }
+        }
+    }
+    profile
+}
+
 /// The video side of `profile` as the appliance's own player decodes it
 /// (`packaging/mediabox-player`, `--hwdec=rkmpp`): the hardware decodes what
 /// RK3588 has a decoder for and this FFmpeg has an MPP decoder for, and FFmpeg
@@ -280,8 +337,16 @@ pub fn rk3588_orangepi5_production() -> CapabilityProfile {
 ///
 /// * MJPEG at 4:2:0 only, as the chroma rule has it: 4:2:2 and 4:4:4 gave
 ///   0 frames (packaging/ffmpeg-patches/0001).
+///
+/// Only of the RK3588's profile is any of that true. Another machine's names
+/// what its hardware decodes already; the player decodes the rest in software
+/// there too.
 pub fn for_the_appliance_player(mut profile: CapabilityProfile) -> CapabilityProfile {
     let video = &mut profile.video;
+    if profile.name != DEFAULT_PROFILE_NAME {
+        video.software_decode = true;
+        return profile;
+    }
     video.codecs = names(&[
         "h264", "hevc", "vp8", "vp9", "av1", "mpeg1video", "mpeg2video", "mpeg4", "h263", "mjpeg",
     ]);
@@ -305,7 +370,7 @@ pub fn for_the_appliance_player(mut profile: CapabilityProfile) -> CapabilityPro
 
 /// Every profile the worker knows, by name.
 pub fn profiles() -> Vec<CapabilityProfile> {
-    vec![rk3588_orangepi5_production()]
+    vec![rk3588_orangepi5_production(), intel_n150()]
 }
 
 /// The named profile, or the default one when no name is given. An unknown

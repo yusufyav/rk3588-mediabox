@@ -225,6 +225,8 @@ pub struct Observer {
     pub drm: Option<Box<dyn Fn(&Platform) -> Box<dyn Access>>>,
     kept: Kept,
     last_query_note: Option<String>,
+    /// The connector was read by this process.
+    read_here: bool,
 }
 
 impl Observer {
@@ -239,6 +241,7 @@ impl Observer {
             drm: None,
             kept,
             last_query_note: None,
+            read_here: false,
         }
     }
 
@@ -249,6 +252,7 @@ impl Observer {
     /// One full look, published.
     pub fn reconcile(&mut self, reason: Reason) -> Snapshot {
         let platform = Platform::inspect(&self.roots, &Overrides::default());
+        crate::audio::remember(&self.runtime, &platform.outputs);
         let boot_id = crate::roots::read_trimmed(self.roots.proc("sys/kernel/random/boot_id"))
             .unwrap_or_else(|| "unknown".into());
         if self.kept.boot_id != boot_id {
@@ -276,7 +280,14 @@ impl Observer {
         let mut read_now = false;
         // A kept read with no modes in it is one written before the list was
         // kept (an upgrade): it is read again, not taken as a list of none.
-        if self.kept.modes_for != modes_for
+        // Nor is one without `max bpc`, where the profile asks for it: written
+        // before that was kept, or by a connector that has none. Read again,
+        // once by each process.
+        let unasked = !self.read_here
+            && platform.stack().source.abi.is_some_and(|abi| abi.max_bpc)
+            && self.kept.properties.as_ref().is_some_and(|properties| !properties.max_bpc);
+        if unasked
+            || self.kept.modes_for != modes_for
             || self.kept.modes_fingerprint.is_none()
             || self.kept.modes.is_empty()
         {
@@ -303,6 +314,7 @@ impl Observer {
                     self.kept.properties = Some(read.properties);
                     self.last_query_note = None;
                     read_now = true;
+                    self.read_here = true;
                 }
                 Query::Deferred { reason } => {
                     if self.last_query_note.as_deref() != Some(&reason) {
@@ -450,6 +462,22 @@ impl Observer {
         };
         let current_mode = observed(activity.as_ref().and_then(|a| a.mode.clone()), "mode");
         let bus_format = observed(activity.as_ref().and_then(|a| a.bus_format.clone()), "bus format");
+        let (current_mode, bus_format) = match platform.stack().wire {
+            crate::stack::Wire::Summary => (current_mode, bus_format),
+            crate::stack::Wire::Crtc => (
+                match (selected, &self.drm) {
+                    (Some(output), Some(open)) if output.connector.connected => {
+                        match drm_query::current_mode(open(&platform).as_ref(), &output.connector.name) {
+                            Ok(Some(timing)) => Observed::Known(timing.label()),
+                            Ok(None) => Observed::Unknown("the connector's CRTC is off".into()),
+                            Err(why) => Observed::Unknown(why),
+                        }
+                    }
+                    _ => Observed::Unknown("no connected output to read".into()),
+                },
+                Observed::Unknown(mediabox_core::FORMAT_NOT_REPORTED.into()),
+            ),
+        };
         let phy_clock_khz = match selected {
             None => Observed::Unknown("seçili bir ekran çıkışı yok".into()),
             Some(output) if !output.binding.actionable() => {
@@ -469,7 +497,7 @@ impl Observer {
         let drm_master = match platform.debugfs.read("clients") {
             Observed::Known(table) => match current_master(&table) {
                 Some(master) => Observed::Known(master),
-                None => Observed::Unknown("no client is master".into()),
+                None => Observed::Unknown(format!("no client is master{}", drm_query::unknown_header(&table))),
             },
             Observed::Unknown(why) => Observed::Unknown(why),
         };
@@ -555,20 +583,9 @@ fn kernel_modes(modes: &[KernelMode]) -> KernelModes {
 
 /// The client that holds master, from debugfs `clients`.
 pub fn current_master(clients: &str) -> Option<Master> {
-    for row in clients.lines().skip(1) {
-        let fields: Vec<&str> = row.split_whitespace().collect();
-        if fields.len() < 7 {
-            continue;
-        }
-        let n = fields.len();
-        if fields[n - 4] == "y" {
-            return Some(Master {
-                command: fields[..n - 6].join(" "),
-                pid: fields[n - 6].parse().ok()?,
-            });
-        }
-    }
-    None
+    drm_query::clients(clients)
+        .find(|client| client.master)
+        .map(|client| Master { command: client.command, pid: client.pid })
 }
 
 fn clocks() -> (u64, u64) {
@@ -585,7 +602,7 @@ fn clocks() -> (u64, u64) {
 }
 
 /// Written beside and renamed over, so a reader never sees half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -661,6 +678,27 @@ impl Uevents {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Self { fd })
+    }
+
+    /// The next message, whichever subsystem's, for as long as that takes.
+    pub fn next(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&self.fd);
+        loop {
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one live pollfd, then a live descriptor and a buffer of
+            // the stated size.
+            let read = unsafe {
+                libc::poll(&mut poll, 1, -1);
+                libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_DONTWAIT)
+            };
+            if read >= 0 {
+                return Ok(read as usize);
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
+                return Err(error);
+            }
+        }
     }
 
     /// Wait up to `timeout` for a DRM uevent. Other subsystems' messages are

@@ -1,0 +1,6 @@
+# The network is netplan's and networkd's (/etc/netplan), the names
+# systemd-resolved's. Nothing but the loopback is ifupdown's here.
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback

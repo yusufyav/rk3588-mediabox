@@ -11,7 +11,7 @@ pub mod video;
 
 pub use audio::{AudioAction, AudioDecision, ac3_target, decide_track, select_audio};
 pub use capabilities::{
-    CapabilityProfile, DEFAULT_PROFILE_NAME, PlayerAudio, for_the_appliance_player, get_profile,
+    CapabilityProfile, DEFAULT_PROFILE_NAME, PlayerAudio, for_the_appliance_player, get_profile, with_display,
     profiles,
 };
 pub use decide::{

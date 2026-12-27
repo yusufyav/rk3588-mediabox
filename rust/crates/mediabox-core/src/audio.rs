@@ -206,6 +206,10 @@ pub struct AudioDevice {
     /// compressed-audio definition exists, `plughw:CARD=<id>,DEV=<n>`
     /// otherwise.
     pub pcm: String,
+    /// The kernel's number for the card's PCM this is, where `pcm` counts
+    /// otherwise: on an HD Audio card `hdmi:` 0 is PCM 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm_device: Option<u32>,
     /// Whether a compressed burst can be sent: an HDMI or DisplayPort card
     /// whose IEC 958 definition is installed.
     pub bitstream: bool,
@@ -218,6 +222,18 @@ pub struct AudioDevice {
     /// What the sink on the other end declares, when it declares anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<SinkAudio>,
+}
+
+impl AudioDevice {
+    /// The softvol PCM (`mediabox_volume`) in front of this device, which
+    /// takes the kernel's number.
+    pub fn volume_pcm(&self) -> String {
+        let dev = match self.pcm_device {
+            Some(device) => device.to_string(),
+            None => self.pcm.rsplit_once("DEV=").map(|(_, n)| n).unwrap_or("0").to_string(),
+        };
+        format!("mediabox_volume:CARD={},DEV={dev}", self.card_id)
+    }
 }
 
 /// Where the sound goes, as a person chose it.
@@ -797,6 +813,7 @@ mod tests {
             card_id: "rockchiphdmi1".into(),
             card_index: Some(2),
             pcm: "hdmi:CARD=rockchiphdmi1,DEV=0".into(),
+            pcm_device: None,
             bitstream: true,
             connector: Some("HDMI-A-2".into()),
             display: true,
@@ -812,6 +829,7 @@ mod tests {
             card_id: "Device".into(),
             card_index: Some(4),
             pcm: "plughw:CARD=Device,DEV=0".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,
@@ -827,6 +845,7 @@ mod tests {
             card_id: "bluealsa".into(),
             card_index: None,
             pcm: "bluealsa:DEV=20:AF:1B:19:E8:D2,PROFILE=a2dp".into(),
+            pcm_device: None,
             bitstream: false,
             connector: None,
             display: false,

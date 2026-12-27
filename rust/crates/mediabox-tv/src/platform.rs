@@ -36,6 +36,7 @@ use glutin::surface::{SurfaceAttributesBuilder, WindowSurface};
 use input::LibinputInterface;
 use input::event::EventTrait;
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
+use mediabox_platform::stack::{Planes, Surface};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use slint::platform::femtovg_renderer::{FemtoVGRenderer, OpenGLInterface};
 use slint::platform::{EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent};
@@ -236,6 +237,16 @@ struct StageState {
     /// Since when commits have been refused as busy or not applied, with no
     /// flip read: past `FLIP_FATAL` the presentation is declared broken.
     stuck_since: Option<std::time::Instant>,
+    /// The CRTC's `OUT_FENCE_PTR`, where a commit waits for its drawing
+    /// (`Stack::flip_waits_for_drawing`): each commit then has a fence that
+    /// says when it flipped, and a late flip is asked of that, not of the
+    /// clock. `None`: `recover_flip` judges by periods and planes.
+    out_fence: Option<control::property::Handle>,
+    /// The fence of the commit in flight.
+    flip_fence: Option<OwnedFd>,
+    /// With `out_fence`: the CRTC was busy, and is tried again from here
+    /// (CLOCK_MONOTONIC ns), just after its next vblank.
+    busy_until: Option<u64>,
     /// Lost flip events, by outcome, and failed reads of the display's
     /// events: for the journal and the report.
     flips_reconciled: u64,
@@ -248,6 +259,18 @@ struct StageState {
     /// The refresh period of the mode on the wire, and the panel's size.
     period_ns: u64,
     panel: (u32, u32),
+    /// Only on a stack whose planes have no transfer curve
+    /// (`Stack::interface_in_film_curve`): a film's frames wait until the
+    /// display is set for their colours -- with the first of them in that
+    /// commit -- or it is settled that it cannot be. `coloured_for` is the
+    /// HDR it was last settled for, `None` SDR.
+    film_curve: bool,
+    coloured_for: Option<crate::video::HdrStatic>,
+    /// The daemon holds the film while it finds out what it is and matches
+    /// the display to it (`film_deciding_now`): its first frame waits for the
+    /// end of that as well. What the player says of that frame's colours is
+    /// put right in the meantime where it is wrong.
+    matching: bool,
     /// The interface has a frame on the panel: a film frame may go up.
     ui_on_panel: bool,
     /// The display has been handed over: nothing more goes up.
@@ -255,6 +278,31 @@ struct StageState {
     /// What the interface last took from here (`sync_presented`).
     subtitle_seen: u64,
     hdr_seen: Option<crate::video::HdrStatic>,
+}
+
+impl StageState {
+    /// What the film asks the television to be told; where its frames wait for
+    /// that (`film_curve`), from the first one waiting.
+    fn film_hdr(&self) -> Option<crate::video::HdrStatic> {
+        if self.film_curve { self.sink.asked_hdr() } else { self.sink.hdr() }
+    }
+
+    /// The film's frames wait for the display to be set for their colours.
+    fn film_waits(&self) -> bool {
+        self.film_curve
+            && (self.film_hdr().filter(|hdr| hdr.is_hdr()) != self.coloured_for
+                || self.matching && !self.sink.showing() && !self.sink.is_live())
+    }
+
+    /// The display is another one from here (a mode set, the television
+    /// gone): how long the CRTC was busy before is not held against it. Only
+    /// with `out_fence`; without, what recovers a flip stands as it was.
+    fn forget_busy(&mut self) {
+        if self.out_fence.is_some() {
+            self.busy_until = None;
+            self.stuck_since = None;
+        }
+    }
 }
 
 struct Stage {
@@ -324,6 +372,15 @@ struct Inflight {
     /// The CRTC's vblank count when it was committed: two vblanks later a
     /// nonblocking commit with nothing before it has been applied.
     vblank: Option<u32>,
+}
+
+/// The display's stack, kept where the display is opened from the one already
+/// discovered there: the screens that ask look nothing up.
+static STACK: std::sync::OnceLock<&'static mediabox_platform::Stack> = std::sync::OnceLock::new();
+
+/// The stack the display was opened on; Rockchip's before it is.
+pub fn stack() -> &'static mediabox_platform::Stack {
+    STACK.get().copied().unwrap_or(&mediabox_platform::stack::ROCKCHIP)
 }
 
 /// The CRTC's vblank count now and when that vblank was (CLOCK_MONOTONIC ns).
@@ -576,12 +633,22 @@ fn commit_on_stage(
     }
     // The film's part: its waiting frame, or the veil the player's film
     // goes up under (`video::Sink::stage_next`).
-    let staged = s.sink.stage_next(kms, crtc, &s.video, s.panel, &mut request);
+    let staged = if s.film_waits() { None } else { s.sink.stage_next(kms, crtc, &s.video, s.panel, &mut request) };
     if ui.is_none() && staged.is_none() {
         return Ok(false);
     }
     let flags = control::AtomicCommitFlags::NONBLOCK | control::AtomicCommitFlags::PAGE_FLIP_EVENT;
+    // Written by the kernel before the commit returns: a descriptor, or -1.
+    let mut fence: i32 = -1;
+    let fence_at = &raw mut fence as u64;
+    if let Some(property) = s.out_fence {
+        request.add_raw_property(crtc.into(), property, fence_at);
+    }
     let committed = kms.atomic_commit(flags, request);
+    // Busy is not a refusal of the film's frame: it stays, for the next try.
+    if s.out_fence.is_some() && committed.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY)) {
+        return Err(CommitError::Busy);
+    }
     let mut film = None;
     if let Some(part) = staged {
         let error = committed.as_ref().err().map(ToString::to_string);
@@ -595,6 +662,9 @@ fn commit_on_stage(
             let fb = find_property(kms, plane, "FB_ID").ok_or_else(|| CommitError::Refused("no FB_ID".into()))?;
             let mut alone = control::atomic::AtomicModeReq::new();
             alone.add_property(plane, fb, Value::Framebuffer(Some(framebuffer)));
+            if let Some(property) = s.out_fence {
+                alone.add_raw_property(crtc.into(), property, fence_at);
+            }
             kms.atomic_commit(flags, alone).map(|()| None)
         }
         (Err(error), _, _) => Err(error),
@@ -618,6 +688,14 @@ fn commit_on_stage(
         u8::from(ui.is_some()),
         std::thread::current().name().unwrap_or("?")
     );
+    if s.out_fence.is_some() {
+        // SAFETY: a descriptor the kernel made for this commit, owned by
+        // nothing else; read volatile, as the compiler saw no write to it.
+        let fd = unsafe { std::ptr::read_volatile(&raw const fence) };
+        s.flip_fence = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        s.busy_until = None;
+        s.stuck_since = None;
+    }
     s.waiting_for_flip = true;
     s.flip_ui_seq = ui.map(|(_, _, seq)| seq);
     s.inflight = Some(Inflight {
@@ -637,6 +715,7 @@ fn flip_completed(s: &mut StageState, at: u64) {
     s.sink.vblank(at, s.period_ns);
     s.waiting_for_flip = false;
     s.inflight = None;
+    s.flip_fence = None;
     s.stuck_since = None;
     s.last_flip = Some(std::time::Instant::now());
     if let Some(seq) = s.flip_ui_seq.take() {
@@ -720,6 +799,13 @@ fn recover_flip(kms: &SharedKms, crtc: control::crtc::Handle, s: &mut StageState
     let Some(inflight) = s.inflight else {
         return;
     };
+    if let Some(fence) = s.flip_fence.take() {
+        recover_flip_by_fence(kms, s, inflight, &fence);
+        if s.waiting_for_flip {
+            s.flip_fence = Some(fence);
+        }
+        return;
+    }
     let period = Duration::from_nanos(s.period_ns.max(1));
     let late = inflight.at.elapsed();
     if late < period * FLIP_OVERDUE_HALF_PERIODS / 2 {
@@ -763,14 +849,7 @@ fn recover_flip(kms: &SharedKms, crtc: control::crtc::Handle, s: &mut StageState
     if late < period * FLIP_UNAPPLIED_PERIODS {
         return;
     }
-    if stuck.elapsed() >= FLIP_FATAL {
-        mediabox_core::timeline!("flip-fatal", "stuck_ms={}", stuck.elapsed().as_millis());
-        eprintln!(
-            "mediabox-tv.kms FATAL: no commit has reached the panel for {} ms and recovery did not bring one; ending so the service starts again",
-            stuck.elapsed().as_millis()
-        );
-        std::process::exit(70);
-    }
+    flip_fatal(stuck.elapsed());
     // Not applied: nothing it carried is on the panel.
     s.flips_requeued += 1;
     mediabox_core::timeline!("flip-unapplied", "late_ms={:.1} ui={} film={}", late.as_secs_f64() * 1e3, inflight.ui.is_some(), inflight.film.is_some());
@@ -787,6 +866,94 @@ fn recover_flip(kms: &SharedKms, crtc: control::crtc::Handle, s: &mut StageState
     {
         s.ui_next = Some(frame);
     }
+}
+
+/// When the fence of a commit was signalled (CLOCK_MONOTONIC ns); `None`
+/// while it is not (`SYNC_IOC_FILE_INFO`, include/uapi/linux/sync_file.h).
+fn fence_signalled(fence: &OwnedFd) -> std::io::Result<Option<u64>> {
+    #[repr(C)]
+    struct FenceInfo {
+        obj_name: [u8; 32],
+        driver_name: [u8; 32],
+        status: i32,
+        flags: u32,
+        timestamp_ns: u64,
+    }
+    #[repr(C)]
+    struct FileInfo {
+        name: [u8; 32],
+        status: i32,
+        flags: u32,
+        num_fences: u32,
+        pad: u32,
+        sync_fence_info: u64,
+    }
+    const SYNC_IOC_FILE_INFO: libc::c_ulong = 0xc038_3e04;
+    let mut one = FenceInfo { obj_name: [0; 32], driver_name: [0; 32], status: 0, flags: 0, timestamp_ns: 0 };
+    let mut info = FileInfo {
+        name: [0; 32],
+        status: 0,
+        flags: 0,
+        num_fences: 1,
+        pad: 0,
+        sync_fence_info: &raw mut one as u64,
+    };
+    // SAFETY: `info` is the ioctl's own layout and points at room for the one
+    // fence a commit's sync file has.
+    if unsafe { libc::ioctl(fence.as_raw_fd(), SYNC_IOC_FILE_INFO as _, &raw mut info) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: written by the ioctl above, through the pointer in `info`.
+    let one = unsafe { std::ptr::read_volatile(&raw const one) };
+    Ok((one.status != 0).then_some(one.timestamp_ns))
+}
+
+/// A commit with a fence whose flip event has not been read. The kernel
+/// signals the fence and queues the event together, for the same vblank and
+/// with its time (`drm_send_event_helper`). Not signalled, the commit is
+/// waiting -- for its drawing, its film frame's decoding, the vblank -- and
+/// is waited for, up to `FLIP_FATAL`. Signalled with no event left to read,
+/// the event was lost and the flip was at the fence's time.
+fn recover_flip_by_fence(kms: &SharedKms, s: &mut StageState, inflight: Inflight, fence: &OwnedFd) {
+    let signalled = match fence_signalled(fence) {
+        Ok(at) => at,
+        Err(error) => {
+            eprintln!("mediabox-tv.kms the commit's fence cannot be read: {error}");
+            None
+        }
+    };
+    let Some(at) = signalled else {
+        flip_fatal(inflight.at.elapsed());
+        return;
+    };
+    // Half a period for the event to have been queued and read; one that is
+    // there now is read in the next pass.
+    let mut events = libc::pollfd { fd: kms.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd entry on the stack.
+    if monotonic_now_ns().saturating_sub(at) < s.period_ns / 2 || unsafe { libc::poll(&mut events, 1, 0) } != 0 {
+        return;
+    }
+    let late = inflight.at.elapsed().as_secs_f64() * 1e3;
+    s.flips_reconciled += 1;
+    mediabox_core::timeline!("flip-reconciled", "late_ms={late:.1} ui={} film={}", inflight.ui.is_some(), inflight.film.is_some());
+    eprintln!(
+        "mediabox-tv.kms the page-flip event of a commit was lost; its fence says it flipped ({} so far)",
+        s.flips_reconciled
+    );
+    flip_completed(s, at);
+}
+
+/// Ends the process once no commit has reached the panel for `FLIP_FATAL`.
+fn flip_fatal(stuck: Duration) {
+    if stuck < FLIP_FATAL {
+        return;
+    }
+    mediabox_core::timeline!("flip-fatal", "stuck_ms={}", stuck.as_millis());
+    eprintln!(
+        "mediabox-tv.kms FATAL: no commit has reached the panel for {} ms and recovery did not bring one; ending so the service starts again",
+        stuck.as_millis()
+    );
+    std::process::exit(70);
 }
 
 fn monotonic_now_ns() -> u64 {
@@ -877,16 +1044,25 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
             if mediabox_core::timeline::enabled() {
                 s.sink.trace_first_wait(s.waiting_for_flip, s.ui_on_panel);
             }
-            let idle = s.waiting_for_flip || !s.ui_on_panel || s.hold;
+            let busy = s.busy_until.map(|until| Duration::from_nanos(until.saturating_sub(monotonic_now_ns())));
+            let idle = s.waiting_for_flip || !s.ui_on_panel || s.hold || busy.is_some_and(|left| !left.is_zero());
             let mut timeout = Duration::from_millis(250);
-            if let Some(until) = s.sink.until_due().filter(|until| !(until.is_zero() && idle)) {
+            let waits = s.film_waits();
+            if let Some(until) = s.sink.until_due().filter(|until| !(until.is_zero() && (idle || waits))) {
                 timeout = timeout.min(until);
             }
             if !idle && s.ui_next.is_some() {
                 timeout = timeout.min(ui_wait(&s, UI_MARGIN));
             }
+            if let Some(left) = busy.filter(|left| !left.is_zero()) {
+                timeout = timeout.min(left);
+            }
             // A flip overdue is looked for on the planes (`recover_flip`).
-            if let Some(inflight) = s.inflight {
+            if s.out_fence.is_some() {
+                if s.waiting_for_flip {
+                    timeout = timeout.min(Duration::from_nanos(s.period_ns.max(1_000_000)));
+                }
+            } else if let Some(inflight) = s.inflight {
                 let period = Duration::from_nanos(s.period_ns.max(1));
                 let overdue = period * FLIP_OVERDUE_HALF_PERIODS / 2;
                 let next = if inflight.at.elapsed() < overdue {
@@ -938,7 +1114,7 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
             *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()) = state.sink.last_arrival();
             // The interface draws the subtitle and tells the television
             // about HDR: wake it when either has changed.
-            if state.sink.subtitle().0 != state.subtitle_seen || state.sink.hdr() != state.hdr_seen {
+            if state.sink.subtitle().0 != state.subtitle_seen || state.film_hdr() != state.hdr_seen {
                 let _ = slint::invoke_from_event_loop(|| {});
             }
         }
@@ -946,8 +1122,9 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
             recover_flip(&kms, crtc, &mut s);
         }
         ask_vblank_on_stage(&kms, crtc, &mut s);
-        if !s.waiting_for_flip && s.ui_on_panel && !s.hold {
-            let film = s.sink.has_pending() || s.sink.wants_veil();
+        let busy = s.busy_until.is_some_and(|until| monotonic_now_ns() < until);
+        if !s.waiting_for_flip && s.ui_on_panel && !s.hold && !busy {
+            let film = !s.film_waits() && (s.sink.has_pending() || s.sink.wants_veil());
             let ui = s.ui_next.is_some() && (film || ui_wait(&s, UI_MARGIN).is_zero());
             if film || ui {
                 let frame = if ui { s.ui_next.take() } else { None };
@@ -960,6 +1137,19 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                         mediabox_core::timeline!("commit-busy", "ui={}", frame.is_some());
                         if frame.is_some() && s.ui_next.is_none() {
                             s.ui_next = frame;
+                        }
+                        if s.out_fence.is_some() {
+                            // No commit of this thread is in flight, and there
+                            // is no event of the other to wait for: the kernel
+                            // is asked again after the next vblank, the first
+                            // time its flip can have completed.
+                            let now = monotonic_now_ns();
+                            let last = vblank_now(&kms, crtc).and_then(|(_, at)| at).unwrap_or(now);
+                            s.busy_until = Some((last + s.period_ns).max(now) + 1_000_000);
+                            flip_fatal(s.stuck_since.get_or_insert_with(std::time::Instant::now).elapsed());
+                            drop(s);
+                            stage.changed.notify_all();
+                            continue;
                         }
                         s.waiting_for_flip = true;
                         s.flip_ui_seq = None;
@@ -975,6 +1165,9 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                         }
                     }
                 }
+            } else if s.busy_until.take().is_some() {
+                // Nothing left to try again.
+                s.stuck_since = None;
             }
         }
         drop(s);
@@ -1245,6 +1438,24 @@ pub fn video_visible() -> bool {
     VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Set only where a film's frames wait for the display to be set for them
+/// (`Stack::interface_in_film_curve`): one is here and waits, and the player
+/// it is of.
+static FILM_HELD_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FILM_PLAYER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The film has given its picture, and the display is what is waited for. That
+/// wait has ends of its own, each with its reason (`film_shown_or_refused`,
+/// and the daemon's).
+pub fn film_held_back() -> bool {
+    FILM_HELD_BACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The process whose film is here, on such a stack; `None` on any other.
+pub fn film_player() -> Option<u32> {
+    Some(FILM_PLAYER.load(std::sync::atomic::Ordering::Relaxed)).filter(|pid| *pid != 0)
+}
+
 thread_local! {
     /// The picture subtitle on the film now, ready for the interface to draw,
     /// and the sink's change number it was made from.
@@ -1284,11 +1495,14 @@ struct Switch {
     previous_mode: control::Mode,
     previous_colour: Option<mediabox_core::ColorMode>,
     previous_setting: (mediabox_core::OutputSetting, Option<u64>),
+    previous_generation: u64,
     resized: bool,
 }
 
 struct SplitDisplay {
     kms: SharedKms,
+    /// What the display driver decides (`mediabox_platform::stack`).
+    stack: &'static mediabox_platform::Stack,
     /// The film's socket, its planes and the commit timing, shared with the
     /// presentation thread (`presenter`). The overlays the appliance's own
     /// player can draw into are enumerated at startup and held for the life
@@ -1312,6 +1526,13 @@ struct SplitDisplay {
     /// The surface of the previous size, kept until a frame of the new one is
     /// on the panel: the frame showing now was drawn into it.
     retired: RefCell<Option<gbm::Surface<Scanout>>>,
+    /// Where the EGL surface owns the buffers (`Stack::egl_owns_buffers`),
+    /// `generation` names the surface in `gbm_surface`, out of `surfaces`
+    /// made, and one put back has its own name again. The ones nothing shows
+    /// or will show, for the GL side to let go of in its order
+    /// (`GlContext::let_go`).
+    surfaces: Cell<u64>,
+    spent: RefCell<Vec<(u64, gbm::Surface<Scanout>)>>,
     /// A mode and colour asked for and not yet on the wire.
     switch: RefCell<Option<Switch>>,
     /// The output as lit when this process started, until the first frame
@@ -1360,6 +1581,26 @@ struct SplitDisplay {
     /// refused" is the interesting line, and it is the one that would
     /// otherwise never be printed.
     asked: Cell<Option<crate::video::HdrStatic>>,
+    /// The kernel refused the commit with this film's HDR in it: not asked
+    /// again for it, and the film is stopped (`film_shown_or_refused`). With
+    /// `interface_in_film_curve` only.
+    hdr_refused: Cell<bool>,
+    /// With `interface_in_film_curve` only, as are the ones after it. Since
+    /// when a film's frames have waited with nothing under way for them, and
+    /// the player last refused for it (`film_shown_or_refused`).
+    film_waits_since: Cell<Option<std::time::Instant>>,
+    film_refused: Cell<Option<u32>>,
+    /// The player whose film's colours were asked for once more after the
+    /// kernel would not take them, since they last went on.
+    film_retried: Cell<Option<u32>>,
+    /// The matching whose film was last said to be shown (`FilmShown`).
+    film_told: Cell<u64>,
+    /// Since when an HDR film is over and its colours still on the wire.
+    film_over: Cell<Option<std::time::Instant>>,
+    /// The bits a colour the driver sends (`read_wire_bits`).
+    wire_bits: Cell<Option<u8>>,
+    /// The curve the frame now drawn is in (`curve::Pass`).
+    drawn_curve: Cell<Option<crate::curve::Curve>>,
 }
 
 impl SplitDisplay {
@@ -1618,15 +1859,17 @@ impl SplitDisplay {
             eprintln!("mediabox-tv.platform atomic properties unavailable: {e}");
         }
 
+        let stack = discovered.stack();
+        let _ = STACK.set(stack);
         let static_signature = mediabox_platform::source::static_signature(
             &mediabox_platform::Roots::from_env(),
             &discovered,
         );
         let (connector, crtc, mode, offer, colour, source, setting, inherited) =
-            find_output(&kms, &wanted, &static_signature)?;
+            find_output(&kms, &wanted, &static_signature, stack)?;
         let gbm_device = gbm::Device::new(OwnedFd::from(render_file))
             .map_err(|e| format!("create GBM device on {render_path}: {e}"))?;
-        if gbm_device.backend_name() != "armsoc" {
+        if gbm_device.backend_name() != stack.gl.gbm_backend {
             return Err(format!(
                 "software/non-vendor GBM rejected: backend={}",
                 gbm_device.backend_name()
@@ -1634,16 +1877,8 @@ impl SplitDisplay {
             .into());
         }
         let (width, height) = mode.size();
-        let gbm_surface = gbm_device
-            .create_surface::<Scanout>(
-                width.into(),
-                height.into(),
-                gbm::Format::Argb8888,
-                gbm::BufferObjectFlags::RENDERING
-                    | gbm::BufferObjectFlags::SCANOUT
-                    | gbm::BufferObjectFlags::LINEAR,
-            )
-            .map_err(|e| format!("create Mali GBM XRGB8888 surface: {e}"))?;
+        let gbm_surface = scanout_surface(&gbm_device, stack, width.into(), height.into())
+            .map_err(|e| format!("create {} GBM XRGB8888 surface: {e}", stack.gl.name))?;
 
         eprintln!(
             "mediabox-tv.platform split-kms render={} gbm={} display={} output={}-{} \
@@ -1676,15 +1911,17 @@ impl SplitDisplay {
         // The interface's own window goes on top of the film's, and its
         // surface carries alpha, so what this process draws is an overlay on a
         // film rather than a thing hidden behind one.
-        match crate::video::raise_interface(&kms, crtc) {
-            Some(raised) => eprintln!("mediabox-tv.video interface raised {raised}"),
-            None => eprintln!(
-                "mediabox-tv.video could not raise the interface above the film; \
-                 player controls will not be visible"
-            ),
+        if stack.planes == Planes::InterfaceRaised {
+            match crate::video::raise_interface(&kms, crtc) {
+                Some(raised) => eprintln!("mediabox-tv.video interface raised {raised}"),
+                None => eprintln!(
+                    "mediabox-tv.video could not raise the interface above the film; \
+                     player controls will not be visible"
+                ),
+            }
         }
 
-        let video = crate::video::VideoPlane::candidates(&kms, crtc, None);
+        let video = crate::video::film_planes(&kms, crtc, stack.planes);
         eprintln!(
             "mediabox-tv.video overlay candidates={} [{}]",
             video.len(),
@@ -1704,6 +1941,9 @@ impl SplitDisplay {
             .map_err(|e| format!("listen for the player on {socket}: {e}"))?;
         // What the planes were left with by whoever had them before.
         sink.adopt_planes(&kms, &video);
+        if !stack.veil {
+            sink.without_veil();
+        }
         eprintln!("mediabox-tv.video listening on {socket}");
 
         if let Some(offer) = &offer
@@ -1738,6 +1978,11 @@ impl SplitDisplay {
                 htotal * vtotal * 1_000_000 / u64::from(mode.clock()).max(1)
             );
         }
+        let out_fence = if stack.flip_waits_for_drawing {
+            Some(find_property(&kms, crtc, "OUT_FENCE_PTR").ok_or("the CRTC has no OUT_FENCE_PTR")?)
+        } else {
+            None
+        };
         let stage = Arc::new(Stage {
             state: Mutex::new(StageState {
                 sink,
@@ -1751,6 +1996,12 @@ impl SplitDisplay {
                 hold: false,
                 inflight: None,
                 stuck_since: None,
+                film_curve: stack.interface_in_film_curve,
+                coloured_for: None,
+                matching: false,
+                out_fence,
+                flip_fence: None,
+                busy_until: None,
                 flips_reconciled: 0,
                 flips_requeued: 0,
                 read_errors: 0,
@@ -1787,6 +2038,7 @@ impl SplitDisplay {
         }
         let display = Rc::new(Self {
             kms,
+            stack,
             connector,
             crtc,
             mode: Cell::new(mode),
@@ -1804,10 +2056,20 @@ impl SplitDisplay {
             refused_colour: RefCell::new(None),
             signalled: Cell::new(None),
             asked: Cell::new(None),
+            hdr_refused: Cell::new(false),
+            film_waits_since: Cell::new(None),
+            film_refused: Cell::new(None),
+            film_retried: Cell::new(None),
+            film_told: Cell::new(0),
+            film_over: Cell::new(None),
+            wire_bits: Cell::new(None),
+            drawn_curve: Cell::new(None),
             gbm_device,
             gbm_surface: RefCell::new(gbm_surface),
             generation: Cell::new(0),
             retired: RefCell::new(None),
+            surfaces: Cell::new(0),
+            spent: RefCell::default(),
             switch: RefCell::new(None),
             stage: Arc::clone(&stage),
             presentation: RefCell::new(Presentation::default()),
@@ -1896,10 +2158,15 @@ impl SplitDisplay {
         Ok(())
     }
 
+    /// The crystal's error, where the pixel clock can be set to take it out.
+    fn crystal(&self) -> Option<f64> {
+        crystal_ppm().filter(|_| self.stack.trims_pixel_clock)
+    }
+
     /// The mode as it goes on the wire, said once, its clock kept.
     fn wire_mode(&self) -> control::Mode {
         let mode = self.mode.get();
-        let wire = on_the_wire(mode, crystal_ppm());
+        let wire = on_the_wire(mode, self.crystal());
         self.wire_khz.set(wire.clock());
         say_wire(&mode, &wire);
         wire
@@ -2088,6 +2355,12 @@ impl SplitDisplay {
             Ok(()) => {
                 if self.dark.replace(false) {
                     eprintln!("mediabox-tv.platform the television is back");
+                    // What a television that was not there could not take is
+                    // asked of the one that is: nothing else came since.
+                    let refused = OUTPUT_REFUSED.with(|refused| refused.borrow_mut().take());
+                    if let Some((setting, trial)) = refused {
+                        apply_output(setting, trial, false);
+                    }
                 }
                 Ok(())
             }
@@ -2105,9 +2378,18 @@ impl SplitDisplay {
                     let mut s = self.stage.lock();
                     s.waiting_for_flip = false;
                     s.flip_ui_seq = None;
+                    s.forget_busy();
                     s.ui_next = None;
                     s.ui_done_seq = s.ui_seq;
                     s.ui_on_panel = false;
+                    if s.film_curve {
+                        // The first frame when it is back is SDR's; a film's
+                        // HDR is asked again on top of it.
+                        s.coloured_for = None;
+                        self.signalled.set(None);
+                        self.applied.set(None);
+                        self.hdr_refused.set(false);
+                    }
                 }
                 let mut state = self.presentation.borrow_mut();
                 state.pending_previous = None;
@@ -2174,13 +2456,40 @@ impl SplitDisplay {
                     }
                 }
                 // Its colour goes without a rehearsal (`atomic_modeset`).
+                // Without a colour it is SETCRTC's, which puts the frame on the
+                // CRTC's primary: where that plane is the film's, the one
+                // commit is the only way and its refusal is the answer.
+                let setcrtc = self.stack.planes == Planes::InterfaceRaised;
+                let mut refused = None;
+                // A television back under an HDR film: this commit is SDR, and
+                // the film's frame comes back with its colours, asked for on
+                // top of it (`FilmPart::Waiting`).
+                let state = &mut *s;
+                let film_off = self.stack.interface_in_film_curve
+                    && !state.sink.is_live()
+                    && state.film_hdr().is_some_and(|hdr| hdr.is_hdr());
+                let (showing, panel) = (state.sink.showing(), state.panel);
+                let mut off = None;
+                let mut film = |request: &mut control::atomic::AtomicModeReq| {
+                    if film_off {
+                        off = state.sink.stage_with_mode(self.crtc, &state.video, panel, crate::video::FilmPart::None, request);
+                    }
+                };
                 let atomic = kept
-                    || colour.is_some()
-                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour, None) {
+                    || (colour.is_some() || !setcrtc)
+                    && match self.atomic_modeset(frame.framebuffer, self.mode.get(), colour, None, showing, &mut film) {
                         Ok(()) => {
+                            if let Some(off) = off {
+                                state.sink.settle_with_mode(&state.video, off);
+                            }
                             self.applied.set(colour);
+                            self.read_wire_bits();
                             eprintln!("mediabox-tv.platform first frame: mode and colour in one commit");
                             true
+                        }
+                        Err(e) if !setcrtc => {
+                            refused = Some(e);
+                            false
                         }
                         Err(e) => {
                             eprintln!("mediabox-tv.platform first frame: one commit refused ({e}); SETCRTC");
@@ -2190,6 +2499,9 @@ impl SplitDisplay {
                 if atomic {
                     s.ui_on_panel = true;
                     drop(s);
+                } else if let Some(e) = refused {
+                    drop(s);
+                    return Err(format!("the first frame's atomic commit: {e}").into());
                 } else {
                     let set = self.kms.set_crtc(
                         self.crtc,
@@ -2266,7 +2578,17 @@ impl SplitDisplay {
             let (changes, shown) = s.sink.subtitle();
             publish_subtitle(changes, shown);
             s.subtitle_seen = changes;
-            s.hdr_seen = s.sink.hdr();
+            s.hdr_seen = s.film_hdr();
+            if s.film_curve {
+                let matching = film_deciding_now();
+                let over = std::mem::replace(&mut s.matching, matching) && !matching;
+                let film = s.sink.has_film();
+                FILM_HELD_BACK.store(film && s.film_waits(), std::sync::atomic::Ordering::Relaxed);
+                FILM_PLAYER.store(if film && !s.sink.is_live() { s.sink.peer() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+                if over {
+                    self.stage.poke();
+                }
+            }
             s.hdr_seen
         };
         self.signal_output_colour(hdr);
@@ -2311,13 +2633,18 @@ impl SplitDisplay {
     /// 60 Hz nothing carries it, and HDR is given up rather than asked for
     /// and silently subsampled.
     fn signal_output_colour(&self, film: Option<crate::video::HdrStatic>) {
+        if self.asked.get() != film {
+            self.hdr_refused.set(false);
+        }
         let offered = self.offer.as_ref().and_then(|offer| {
             let mode = offer.modes().find(|offered| same_mode(&self.mode.get(), offered))?;
             Some((offer, mode))
         });
         let setting = self.setting.borrow().clone();
         let hdr_colour = offered.and_then(|(offer, mode)| offer.hdr_colour(&setting, mode));
-        let fits = hdr_colour.is_some();
+        let fits = hdr_colour.is_some()
+            && !self.hdr_refused.get()
+            && offered.is_none_or(|(offer, _)| film.is_none_or(|film| offer.takes_curve(film.eotf)));
         let wanted = match film {
             Some(hdr) if hdr.is_hdr() && fits => Some(hdr),
             _ => None,
@@ -2325,7 +2652,14 @@ impl SplitDisplay {
         if self.asked.replace(film) != film {
             // A film asked again is tried again.
             self.refused_colour.replace(None);
+            self.film_over.set(None);
             match film {
+                Some(hdr) if hdr.is_hdr() && !fits && self.stack.interface_in_film_curve => eprintln!(
+                    "mediabox-tv.platform the film asks for HDR (eotf {}) and HDR10 cannot go \
+                     out at {}: its frames wait for a mode that carries it",
+                    hdr.eotf,
+                    self.timing.get().label()
+                ),
                 Some(hdr) if hdr.is_hdr() && !fits => eprintln!(
                     "mediabox-tv.platform the film asks for HDR (eotf {}) and HDR10 cannot go \
                      out at {}: sending SDR, the plane is tone-mapped",
@@ -2361,20 +2695,43 @@ impl SplitDisplay {
         };
         // What a refusal is kept against: asked for anything else -- another
         // film, mode or connector, or SDR again -- it no longer stands.
-        let asked = format!(
-            "{wanted:?} {format:?} {} {} {:?}",
-            timing.label(),
-            self.mode.get().clock(),
-            self.connector.handle()
-        );
+        let asked = self.colour_key(wanted, format);
         let refused = self.refused_colour.borrow().clone();
         if refused.as_deref().is_some_and(|refused| refused != asked) {
             self.refused_colour.replace(None);
         }
         if self.signalled.get() == wanted && self.applied.get() == format {
+            self.colours_settled(film);
             return;
         }
         if refused.as_deref() == Some(asked.as_str()) {
+            return;
+        }
+
+        // Where the planes have no curve, the interface's next frame is drawn
+        // in the film's and goes with these properties, and the film's frame,
+        // in one commit: a change of mode to the same one (`commit_switch`).
+        if self.stack.interface_in_film_curve {
+            // A film over: the kept mode is on its way from the daemon and
+            // takes the film's colours off with it, in one change of the wire.
+            // Until then the interface goes on in the film's curve.
+            if film.is_none() && self.signalled.get().is_some() {
+                let since = self.film_over.get().unwrap_or_else(|| {
+                    let now = std::time::Instant::now();
+                    self.film_over.set(Some(now));
+                    now
+                });
+                if since.elapsed() < FILM_OVER_PATIENCE {
+                    return;
+                }
+            }
+            self.film_over.set(None);
+            if self.presentation.borrow().current.is_some() {
+                let setting = self.setting.borrow().clone();
+                if let Err(error) = self.begin_switch(self.mode.get(), self.colour.get(), setting, self.trial.get()) {
+                    say_once(&format!("mediabox-tv.platform output colour not changed: {error}"));
+                }
+            }
             return;
         }
 
@@ -2388,6 +2745,7 @@ impl SplitDisplay {
         let mut colorspace = None;
         let mut depth = None;
         let mut pixel_format = None;
+        let mut max_bpc = None;
         for handle in properties.as_props_and_values().0.iter().copied() {
             let Ok(info) = self.kms.get_property(handle) else {
                 continue;
@@ -2397,6 +2755,7 @@ impl SplitDisplay {
                 Ok("Colorspace") => colorspace = Some(handle),
                 Ok("color_depth") => depth = Some(handle),
                 Ok("color_format") => pixel_format = Some(handle),
+                Ok("max bpc") => max_bpc = Some(handle),
                 _ => {}
             }
         }
@@ -2474,6 +2833,9 @@ impl SplitDisplay {
         if let (Some(property), Some(layout)) = (pixel_format, layout) {
             request.add_property(connector, property, Value::UnsignedRange(layout));
         }
+        if let (Some(property), Some(bits)) = (max_bpc, format.and_then(|mode| self.source.max_bpc_value(mode.bits))) {
+            request.add_property(connector, property, Value::UnsignedRange(bits));
+        }
         // What is on the wire changes only with a commit the kernel took: a
         // refused one leaves the state as it was, and the same colour is not
         // asked again until something else is (a new film, a new mode).
@@ -2508,6 +2870,153 @@ impl SplitDisplay {
         }
     }
 
+    /// The display is as `film` asks, or as near as it can be: its frames go
+    /// up (`StageState::film_waits`).
+    fn colours_settled(&self, film: Option<crate::video::HdrStatic>) {
+        if !self.stack.interface_in_film_curve {
+            return;
+        }
+        let mut s = self.stage.lock();
+        let (waited, asks) = (s.film_waits(), s.film_hdr());
+        // A broadcast is not matched to an HDR mode, and none is stopped for
+        // its colours: it is shown as the link is.
+        let shown = if s.sink.is_live() { asks.filter(|hdr| hdr.is_hdr()) } else { self.signalled.get() };
+        if s.coloured_for != shown {
+            s.coloured_for = shown;
+            drop(s);
+            self.stage.poke();
+        }
+        // Not where the colours are another's (`film_shown_or_refused`).
+        if asks.is_some() && asks == film && asks.filter(|hdr| hdr.is_hdr()) == shown {
+            let matching = MATCHING_HEARD.with(Cell::get);
+            if (waited || self.film_told.get() != matching)
+                && let Some(identity) = self.identity()
+            {
+                self.film_told.set(matching);
+                self.film_retried.set(None);
+                report(mediabox_core::OwnerReport::FilmShown { identity, matching });
+            }
+        }
+    }
+
+    /// A film whose frames wait and will not be shown is refused, with the
+    /// reason, for the interface to stop it (`video::refuse_film`): the kernel
+    /// would not take the colours, or nothing came that lets it be shown -- no
+    /// mode from the daemon, no colours on it -- in a while. Nothing is waited
+    /// for without an end but a television that is away, and a matching the
+    /// daemon says is under way (`film_deciding_now`, with its own).
+    fn film_shown_or_refused(&self) {
+        if !self.stack.interface_in_film_curve {
+            return;
+        }
+        let (waits, player, asks) = {
+            let s = self.stage.lock();
+            (s.film_waits() && s.ui_on_panel && s.sink.has_film(), s.sink.peer(), s.film_hdr())
+        };
+        if !waits || self.dark.get() || film_deciding_now() {
+            self.film_waits_since.set(None);
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = self.film_waits_since.get().unwrap_or_else(|| {
+            self.film_waits_since.set(Some(now));
+            now
+        });
+        let hdr = asks.is_some_and(|asks| asks.is_hdr());
+        // Said again only if the film is still there after a while.
+        let known = self.film_refused.get() != Some(player);
+        // One refusal may be a moment's: a link still training, a television
+        // just awake. A mode with the colours in it is the daemon's to ask for
+        // again (`HeldFilm::set_display`), and has the time to; colours the
+        // mode on the wire carries are asked for again here, once.
+        let refused = if hdr { self.hdr_refused.get() } else { self.refused_colour.borrow().is_some() };
+        if refused && known && self.film_retried.get() != Some(player) {
+            if since.elapsed() >= FILM_REFUSED_AGAIN {
+                self.film_retried.set(Some(player));
+                let why = self.refused_colour.replace(None);
+                self.hdr_refused.set(false);
+                if !hdr || self.hdr_for(&self.mode.get()).is_some() {
+                    eprintln!("mediabox-tv.platform player {player}'s film's colours were refused; asked for once more");
+                    self.signal_output_colour(asks);
+                } else {
+                    self.hdr_refused.set(true);
+                    self.refused_colour.replace(why);
+                }
+            }
+            return;
+        }
+        let why = match (hdr, self.hdr_refused.get(), self.refused_colour.borrow().is_some()) {
+            (true, true, _) if known => "ekran denetleyicisi HDR çıkışını kabul etmedi",
+            (false, _, true) if known => "ekran HDR çıkışından geri alınamadı",
+            _ if since.elapsed() < FILM_WAITS_PATIENCE => return,
+            (true, _, _) => "film HDR ve ekran şu anki görüntü ayarında HDR göstermiyor",
+            (false, _, _) => "ekran filmin renklerine ayarlanamadı",
+        };
+        eprintln!("mediabox-tv.platform player {player}'s film is not shown in colours not its own: {why}");
+        self.film_refused.set(Some(player));
+        self.film_waits_since.set(Some(now));
+        crate::video::refuse_film(player, why);
+    }
+
+    /// What was refused no longer stands.
+    fn ask_colours_afresh(&self) {
+        self.hdr_refused.set(false);
+        self.refused_colour.replace(None);
+    }
+
+    /// What a refused colour is kept against.
+    fn colour_key(&self, wanted: Option<crate::video::HdrStatic>, format: Option<mediabox_core::ColorMode>) -> String {
+        format!(
+            "{wanted:?} {format:?} {} {} {:?}",
+            self.timing.get().label(),
+            self.mode.get().clock(),
+            self.connector.handle()
+        )
+    }
+
+    /// The bits a colour the pipe really sends (`i915_current_bpc`), read
+    /// after a commit: `max bpc` is a ceiling, and i915 goes below it without
+    /// refusing (`intel_hdmi_compute_config`). Fewer than asked is said, and
+    /// reported as what is on the wire.
+    fn read_wire_bits(&self) {
+        if !self.stack.interface_in_film_curve {
+            return;
+        }
+        let asked = self.applied.get().map(|colour| colour.bits);
+        let index = self.kms.resource_handles().ok().and_then(|all| all.crtcs().iter().position(|crtc| *crtc == self.crtc));
+        // SAFETY: fstat fills a zeroed struct for an open descriptor.
+        let minor = unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            (libc::fstat(self.kms.as_fd().as_raw_fd(), &mut stat) == 0).then(|| libc::minor(stat.st_rdev))
+        };
+        let read = index.zip(minor).and_then(|(index, minor)| {
+            std::fs::read_to_string(format!("/sys/kernel/debug/dri/{minor}/crtc-{index}/i915_current_bpc")).ok()
+        });
+        let bits = read.as_deref().and_then(|text| text.strip_prefix("Current:")?.trim().parse::<u8>().ok());
+        self.wire_bits.set(bits);
+        match (bits, asked) {
+            (Some(bits), Some(asked)) if bits < asked => {
+                eprintln!("mediabox-tv.platform the driver sends {bits} bits a colour, {asked} were asked for");
+            }
+            (Some(bits), _) => eprintln!("mediabox-tv.platform the driver sends {bits} bits a colour"),
+            (None, _) => say_once("mediabox-tv.platform the bits a colour on the wire could not be read"),
+        }
+    }
+
+    /// The curve the next frame is to be drawn in: the film's, where the
+    /// commit it goes in, or the link as it is, is HDR.
+    fn curve(&self) -> Option<crate::curve::Curve> {
+        if !self.stack.interface_in_film_curve {
+            return None;
+        }
+        let film = if self.switch.borrow().is_some() {
+            self.hdr_for(&self.mode.get()).map(|(film, _)| film)
+        } else {
+            self.signalled.get()
+        };
+        film.map(|film| crate::curve::Curve::of(film.eotf))
+    }
+
     /// Asks for `mode`, with `colour` on the wire, from the next frame.
     ///
     /// A different size needs a surface of that size to draw the next frame
@@ -2522,29 +3031,31 @@ impl SplitDisplay {
         trial: Option<u64>,
     ) -> Result<bool, String> {
         self.wait_for_page_flip().map_err(|e| e.to_string())?;
+        if self.stack.egl_owns_buffers {
+            // One asked for before and not on the wire yet gives way: this one
+            // starts from what the panel shows, whose surface is the one kept.
+            let before = self.switch.borrow_mut().take();
+            if let Some(before) = before {
+                self.put_back(before);
+            }
+        }
         let previous_mode = self.mode.get();
+        let previous_generation = self.generation.get();
         let resized = mode.size() != previous_mode.size();
         if resized {
             let (width, height) = mode.size();
-            let surface = self
-                .gbm_device
-                .create_surface::<Scanout>(
-                    width.into(),
-                    height.into(),
-                    gbm::Format::Argb8888,
-                    gbm::BufferObjectFlags::RENDERING
-                        | gbm::BufferObjectFlags::SCANOUT
-                        | gbm::BufferObjectFlags::LINEAR,
-                )
+            let surface = scanout_surface(&self.gbm_device, self.stack, width.into(), height.into())
                 .map_err(|e| format!("create a {width}x{height} surface: {e}"))?;
             let old = self.gbm_surface.replace(surface);
             *self.retired.borrow_mut() = Some(old);
-            self.generation.set(self.generation.get() + 1);
+            self.surfaces.set(self.surfaces.get() + 1);
+            self.generation.set(if self.stack.egl_owns_buffers { self.surfaces.get() } else { previous_generation + 1 });
         }
         *self.switch.borrow_mut() = Some(Switch {
             previous_mode,
             previous_colour: self.colour.get(),
             previous_setting: (self.setting.replace(setting), self.trial.replace(trial)),
+            previous_generation,
             resized,
         });
         self.mode.set(mode);
@@ -2561,6 +3072,34 @@ impl SplitDisplay {
         Ok(resized)
     }
 
+    /// What was in force before `switch`, which is not going on the wire: the
+    /// setting, the mode and its colour, and the surface of the frame on the
+    /// panel.
+    fn put_back(&self, switch: Switch) {
+        let (setting, trial) = switch.previous_setting;
+        *self.setting.borrow_mut() = setting;
+        self.trial.set(trial);
+        self.mode.set(switch.previous_mode);
+        self.timing.set(timing_of(&switch.previous_mode));
+        self.colour.set(switch.previous_colour);
+        let (width, height) = switch.previous_mode.size();
+        MODE.with(|cell| {
+            cell.set((width.into(), height.into(), switch.previous_mode.vrefresh()))
+        });
+        if switch.resized
+            && let Some(old) = self.retired.borrow_mut().take()
+        {
+            let new = self.gbm_surface.replace(old);
+            if self.stack.egl_owns_buffers {
+                let of = self.generation.replace(switch.previous_generation);
+                self.spent.borrow_mut().push((of, new));
+            } else {
+                drop(new);
+                self.generation.set(self.generation.get() + 1);
+            }
+        }
+    }
+
     /// The first frame after `begin_switch`, with the mode and the colour, in
     /// one atomic commit -- asked first with `TEST_ONLY`, so a mode the kernel
     /// will not take changes nothing. One commit is one link training: the
@@ -2568,6 +3107,16 @@ impl SplitDisplay {
     /// each colour property.
     fn commit_switch(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let frame = self.import_front_buffer()?;
+        if self.stack.interface_in_film_curve && self.stage.lock().film_hdr() != self.asked.get() {
+            // The film's first frame has come since the loop last looked: its
+            // colours go in this commit too, on the loop's next pass.
+            return Ok(());
+        }
+        if self.drawn_curve.get() != self.curve() {
+            // What the film asks changed while the frame was drawn: the next
+            // one is drawn for it, and is the one that goes.
+            return Ok(());
+        }
         let switch = self.switch.borrow_mut().take().expect("a switch was asked for");
         let mode = self.mode.get();
         let colour = self.colour.get();
@@ -2582,12 +3131,60 @@ impl SplitDisplay {
         // television took two changes 0.35 s apart, the HDR picture between
         // them on an SDR RGB link (measured 2026-12-22). Refused, the mode
         // goes as it did, and HDR is asked on top.
-        let hdr = self.hdr_for(&mode);
-        let mut modeset = self.atomic_modeset(frame.framebuffer, mode, colour, hdr);
-        let hdr = match (&modeset, hdr) {
+        let mut hdr = self.hdr_for(&mode);
+        let showing = stage.sink.showing();
+        let film_curve = self.stack.interface_in_film_curve;
+        let mut film;
+        let mut modeset = {
+            use crate::video::{FilmPart, WithMode};
+            let state = &mut *stage;
+            let (width, height) = mode.size();
+            // The film's waiting frame goes with the colours it is of; in a
+            // mode without them nothing of it is shown.
+            let asks = state.film_hdr().filter(|hdr| hdr.is_hdr());
+            let own = asks == hdr.map(|(signalled, _)| signalled);
+            let live = state.sink.is_live();
+            let mut set = |part: FilmPart| {
+                let mut staged = None;
+                let made = self.atomic_modeset(frame.framebuffer, mode, colour, hdr, showing, &mut |request| {
+                    if film_curve {
+                        staged = state.sink.stage_with_mode(self.crtc, &state.video, (width.into(), height.into()), part, request);
+                    }
+                });
+                (made, staged)
+            };
+            let part = if own {
+                FilmPart::Waiting
+            } else if live {
+                FilmPart::Shown
+            } else {
+                FilmPart::None
+            };
+            let (mut made, mut staged) = set(part);
+            if let Err(error) = &made
+                && matches!(staged, Some(WithMode::Frame(_)))
+            {
+                // It may be the frame the display does not take, not the mode
+                // or its colours: without it, once.
+                eprintln!("mediabox-tv.platform the commit with the film's first frame in it was refused ({error}); without the frame");
+                (made, staged) = set(FilmPart::Shown);
+            }
+            film = staged;
+            made
+        };
+        if film_curve && modeset.is_err() {
+            film = None;
+            // The colours the film cannot have here are not asked again for
+            // it (`film_shown_or_refused`); a television gone is no answer.
+            if hdr.is_some() && !self.television_is_gone() {
+                self.hdr_refused.set(true);
+            }
+        }
+        hdr = match (&modeset, hdr) {
+            (Err(_), _) if film_curve => hdr,
             (Err(error), Some(_)) => {
                 eprintln!("mediabox-tv.platform the mode with HDR10 in it refused ({error}); the mode alone");
-                modeset = self.atomic_modeset(frame.framebuffer, mode, colour, None);
+                modeset = self.atomic_modeset(frame.framebuffer, mode, colour, None, showing, &mut |_| ());
                 None
             }
             (_, hdr) => hdr,
@@ -2595,12 +3192,21 @@ impl SplitDisplay {
         if modeset.is_ok() {
             stage.waiting_for_flip = false;
             stage.flip_ui_seq = None;
+            stage.forget_busy();
             stage.period_ns = period_of(&mode);
             let (width, height) = mode.size();
             stage.panel = (width.into(), height.into());
             stage.ui_on_panel = true;
+            if let Some(film) = film {
+                let state = &mut *stage;
+                state.sink.settle_with_mode(&state.video, film);
+                VIDEO.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // The vblanks known were of the mode before.
             stage.sink.forget_vblank();
+            if film_curve {
+                stage.coloured_for = hdr.map(|(film, _)| film);
+            }
         }
         drop(stage);
         match modeset {
@@ -2613,7 +3219,13 @@ impl SplitDisplay {
                 // from.
                 drop(pending);
                 drop(current);
-                drop(self.retired.borrow_mut().take());
+                let retired = self.retired.borrow_mut().take();
+                if self.stack.egl_owns_buffers {
+                    self.spent.borrow_mut().extend(retired.map(|old| (switch.previous_generation, old)));
+                    OUTPUT_REFUSED.with(|refused| refused.borrow_mut().take());
+                } else {
+                    drop(retired);
+                }
                 match hdr {
                     Some((film, hdr_colour)) => {
                         self.applied.set(Some(hdr_colour));
@@ -2625,6 +3237,7 @@ impl SplitDisplay {
                     }
                 }
                 OUTPUT_ERROR.with(|cell| cell.borrow_mut().take());
+                self.read_wire_bits();
                 let (width, height) = mode.size();
                 mediabox_core::timeline!(
                     "mode",
@@ -2647,15 +3260,30 @@ impl SplitDisplay {
             }
             Err(error) => {
                 mediabox_core::timeline!("mode-refused", "hz={}", mode.vrefresh());
+                // Said of the kernel only where it was asked.
+                let asked = !film_curve || mediabox_core::kernel_refused(&error);
                 eprintln!(
-                    "mediabox-tv.platform the kernel refused {} {}: {error}; staying on {}",
+                    "mediabox-tv.platform {} {} {}: {error}; staying on {}",
+                    if asked { "the kernel refused" } else { "the kernel was not asked for" },
                     self.timing.get().label(),
                     colour.map(|mode| mode.label()).unwrap_or_default(),
                     timing_of(&switch.previous_mode).label()
                 );
                 OUTPUT_ERROR.with(|cell| {
-                    *cell.borrow_mut() = Some(format!("Çekirdek bu modu kabul etmedi: {error}"))
+                    *cell.borrow_mut() = Some(if asked {
+                        format!("Çekirdek bu modu kabul etmedi: {error}")
+                    } else {
+                        format!("Arayüz bu modu kuramadı: {error}")
+                    })
                 });
+                if film_curve {
+                    // Not asked for again because the daemon's account still
+                    // has it (`follow_output`): its own word is waited for.
+                    let refused = (self.setting.borrow().clone(), self.trial.get());
+                    if refused != switch.previous_setting {
+                        OUTPUT_REFUSED.with(|cell| *cell.borrow_mut() = Some(refused));
+                    }
+                }
                 if let Some(identity) = self.identity() {
                     report(mediabox_core::OwnerReport::Failed {
                         identity,
@@ -2663,22 +3291,21 @@ impl SplitDisplay {
                         error: error.clone(),
                     });
                 }
-                let (setting, trial) = switch.previous_setting;
-                *self.setting.borrow_mut() = setting;
-                self.trial.set(trial);
-                self.mode.set(switch.previous_mode);
-                self.timing.set(timing_of(&switch.previous_mode));
-                self.colour.set(switch.previous_colour);
-                let (width, height) = switch.previous_mode.size();
-                MODE.with(|cell| {
-                    cell.set((width.into(), height.into(), switch.previous_mode.vrefresh()))
-                });
                 drop(frame);
-                if switch.resized
-                    && let Some(old) = self.retired.borrow_mut().take()
-                {
-                    drop(self.gbm_surface.replace(old));
-                    self.generation.set(self.generation.get() + 1);
+                self.put_back(switch);
+                if film_curve {
+                    // Only the colours were asked for: refused, they are not
+                    // asked again until something else is.
+                    if mode == self.mode.get() {
+                        let (wanted, format) = match hdr {
+                            Some((film, hdr_colour)) => (Some(film), Some(hdr_colour)),
+                            None => (None, self.colour.get()),
+                        };
+                        self.refused_colour.replace(Some(self.colour_key(wanted, format)));
+                    }
+                    if self.television_is_gone() {
+                        return Err(error.into());
+                    }
                 }
             }
         }
@@ -2692,7 +3319,8 @@ impl SplitDisplay {
     /// A commit the kernel would have to modeset for is refused, not made.
     fn commit_inherited(&self, framebuffer: control::framebuffer::Handle) -> Result<(), String> {
         use control::property::Value;
-        let plane = crate::video::primary_plane(&self.kms, self.crtc).ok_or("no primary plane on the lit CRTC")?;
+        let plane = crate::video::interface_plane(&self.kms, self.crtc, self.stack.planes)
+            .ok_or("no primary plane on the lit CRTC")?;
         let (width, height) = self.mode.get().size();
         let mut request = control::atomic::AtomicModeReq::new();
         for (name, value) in [
@@ -2720,13 +3348,16 @@ impl SplitDisplay {
 
     /// The commit itself: this CRTC on this connector at `mode`, the primary
     /// plane showing `framebuffer` over the whole of it, and the connector's
-    /// colour properties -- tested, then applied.
+    /// colour properties -- tested, then applied. `film`: a film's frame is
+    /// on its plane. `with` adds what else goes in the same commit.
     fn atomic_modeset(
         &self,
         framebuffer: control::framebuffer::Handle,
         mode: control::Mode,
         colour: Option<mediabox_core::ColorMode>,
         hdr: Option<(crate::video::HdrStatic, mediabox_core::ColorMode)>,
+        film: bool,
+        with: &mut dyn FnMut(&mut control::atomic::AtomicModeReq),
     ) -> Result<(), String> {
         use control::property::Value;
         let current = self
@@ -2749,7 +3380,7 @@ impl SplitDisplay {
                         plane.crtc() == Some(self.crtc) && plane.framebuffer() == current
                     })
                 }),
-            None => crate::video::primary_plane(&self.kms, self.crtc),
+            None => crate::video::interface_plane(&self.kms, self.crtc, self.stack.planes),
         }
         .ok_or("the interface's plane is not on the panel")?;
         fn need<H: control::ResourceHandle>(
@@ -2761,7 +3392,7 @@ impl SplitDisplay {
         }
         let connector = self.connector.handle();
         let (width, height) = mode.size();
-        let wire = on_the_wire(mode, crystal_ppm());
+        let wire = on_the_wire(mode, self.crystal());
         let blob = OwnedBlob {
             kms: &self.kms,
             value: self.kms.create_property_blob(&wire).map_err(|e| format!("mode blob: {e}"))?,
@@ -2789,6 +3420,19 @@ impl SplitDisplay {
         ] {
             request.add_property(plane, property, value);
         }
+        // The interface's first frame, not on the primary: what the display's
+        // owner before left there -- the kernel console -- goes off with it,
+        // or it is seen through the interface. Not a film of ours (`film`):
+        // the interface starts over when a television comes back, and a
+        // paused film sends no other frame.
+        if current.is_none()
+            && !film
+            && self.stack.planes == Planes::FilmOnPrimary
+            && let Some(primary) = crate::video::primary_plane(&self.kms, self.crtc)
+        {
+            request.add_property(primary, need(&self.kms, primary, "FB_ID")?, Value::Framebuffer(None));
+            request.add_property(primary, need(&self.kms, primary, "CRTC_ID")?, Value::CRTC(None));
+        }
         // `color_format` and `color_depth` as the source profile's vendor ABI
         // numbers them (on this driver rgb=0, ycbcr444=1, ycbcr422=2,
         // ycbcr420=3; depth in bits); SDR is `Colorspace` Default and no HDR
@@ -2812,11 +3456,13 @@ impl SplitDisplay {
             ),
             _ => (colour, 0, 0),
         };
+        with(&mut request);
         let mut carries_colour = false;
         if let Some(colour) = colour {
             for (name, value) in [
                 ("color_format", self.source.color_format_value(colour.format)),
                 ("color_depth", self.source.color_depth_value(colour.bits)),
+                ("max bpc", self.source.max_bpc_value(colour.bits)),
                 ("Colorspace", Some(space)),
                 ("HDR_OUTPUT_METADATA", Some(metadata_value)),
             ] {
@@ -2832,6 +3478,16 @@ impl SplitDisplay {
                     // the HDR before it still on the connector.
                     None if hdr.is_some() || self.signalled.get().is_some() => return Err(format!("the connector's {name} could not be read")),
                     None => {}
+                }
+            }
+        }
+        // No EDID, no colour to ask for: what an HDR film before a crash left
+        // on the connector is taken off all the same, and the link held to the
+        // least depth there is.
+        if colour.is_none() && self.stack.interface_in_film_curve {
+            for (name, value) in [("Colorspace", 0), ("HDR_OUTPUT_METADATA", 0), ("max bpc", 8)] {
+                if let Some(property) = find_property(&self.kms, connector, name) {
+                    request.add_property(connector, property, Value::UnsignedRange(value));
                 }
             }
         }
@@ -2877,8 +3533,8 @@ impl SplitDisplay {
     /// the colour the offer names for it at that mode. `None` for SDR, no
     /// film, or a mode that does not carry it.
     fn hdr_for(&self, mode: &control::Mode) -> Option<(crate::video::HdrStatic, mediabox_core::ColorMode)> {
-        let film = self.asked.get().filter(|hdr| hdr.is_hdr())?;
-        let offer = self.offer.as_ref()?;
+        let film = self.asked.get().filter(|hdr| hdr.is_hdr() && !self.hdr_refused.get())?;
+        let offer = self.offer.as_ref().filter(|offer| offer.takes_curve(film.eotf))?;
         let offered = offer.modes().find(|offered| same_mode(mode, offered))?;
         let colour = offer.hdr_colour(&self.setting.borrow(), offered)?;
         Some((film, colour))
@@ -2906,11 +3562,41 @@ impl SplitDisplay {
             trial: self.trial.get(),
             timing_key: timing.key(),
             label: timing.label(),
-            colour: self.applied.get(),
+            // As the driver sends it, where it says and that is less.
+            colour: self.applied.get().map(|colour| match self.wire_bits.get() {
+                Some(bits) if bits < colour.bits => mediabox_core::ColorMode::new(colour.format, bits),
+                _ => colour,
+            }),
             hdr: self.signalled.get().is_some(),
             hdr_metadata: self.signalled.get().map(|hdr| hdr.blob().to_vec()).unwrap_or_default(),
             sink_relinks: self.sink_relinks,
         }));
+    }
+
+    /// The connector back to SDR with nothing on the interface's plane.
+    fn leave_hdr(&self) {
+        use control::property::Value;
+        let connector = self.connector.handle();
+        let mut request = control::atomic::AtomicModeReq::new();
+        for (name, value) in [("Colorspace", 0), ("HDR_OUTPUT_METADATA", 0), ("max bpc", 8)] {
+            if let Some(property) = find_property(&self.kms, connector, name) {
+                request.add_property(connector, property, Value::UnsignedRange(value));
+            }
+        }
+        if let Some(plane) = self.primary_plane() {
+            for (name, value) in [("FB_ID", Value::Framebuffer(None)), ("CRTC_ID", Value::CRTC(None))] {
+                if let Some(property) = find_property(&self.kms, plane, name) {
+                    request.add_property(plane, property, value);
+                }
+            }
+        }
+        match self.kms.atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, request) {
+            Ok(()) => {
+                self.signalled.set(None);
+                eprintln!("mediabox-tv.platform the film's HDR is off the output before it is given up");
+            }
+            Err(error) => eprintln!("mediabox-tv.platform the output is left in HDR: {error}"),
+        }
     }
 
     fn release_display(&self) {
@@ -2931,7 +3617,15 @@ impl SplitDisplay {
         // And the stacking order, which belongs to the connector rather than to
         // whoever set it: Kodi assigns this port's windows for itself and must
         // not inherit a primary this process raised.
-        crate::video::lower_interface(&self.kms, self.crtc);
+        if self.stack.planes == Planes::InterfaceRaised {
+            crate::video::lower_interface(&self.kms, self.crtc);
+        }
+        // An HDR film's display, left as it is, would show the next owner's SDR
+        // through BT.2020 and PQ, and this process's last frame is drawn in
+        // that curve: back to SDR, and black, in one commit.
+        if self.stack.interface_in_film_curve && self.signalled.get().is_some() {
+            self.leave_hdr();
+        }
         // The CRTC is left lit, on this process's last frame, and the device
         // is handed to systemd instead of closed; see `fdstore`. Switching it
         // off here -- as this used to -- is what let the kernel console put the
@@ -3029,10 +3723,11 @@ fn property_signature(
             Ok("color_depth") => signature.color_depth = enums(),
             Ok("Colorspace") => signature.colorspace = enums(),
             Ok("HDR_OUTPUT_METADATA") => signature.hdr_output_metadata = true,
+            Ok("max bpc") => signature.max_bpc = true,
             _ => {}
         }
     }
-    signature
+    signature.settled()
 }
 
 /// The connector discovery chose, found again through the open KMS device.
@@ -3045,6 +3740,7 @@ fn find_output(
     kms: &SharedKms,
     wanted: &str,
     static_signature: &mediabox_platform::source::StaticSignature,
+    stack: &mediabox_platform::Stack,
 ) -> Result<
     (
         control::connector::Info,
@@ -3065,12 +3761,17 @@ fn find_output(
         .connectors()
         .iter()
         .find_map(|handle| {
-            let connector = kms.get_connector(*handle, false).ok()?;
+            let mut connector = kms.get_connector(*handle, false).ok()?;
             let name = format!(
                 "{}-{}",
                 connector.interface().as_str(),
                 connector.interface_id()
             );
+            // As DRM master: the modes the sink has, not the ones the kernel
+            // console kept.
+            if stack.probe_connector && name == wanted {
+                connector = kms.get_connector(*handle, true).ok()?;
+            }
             (name == wanted
                 && connector.state() == control::connector::State::Connected
                 && !connector.modes().is_empty())
@@ -3240,7 +3941,7 @@ fn find_output(
     // is the last owner's output, and is set up again as before; so is an
     // output that is not lit -- a display connected later.
     let mut inherited = None;
-    let lit = if crate::fdstore::adopted() { None } else { lit_output(kms, &connector, resolved.profile) };
+    let lit = if crate::fdstore::adopted() || !stack.lit_by_product { None } else { lit_output(kms, &connector, resolved.profile) };
     if let Some(found) = lit {
         let (lit_crtc, at, wire, lit_colour) = found;
         if lit_crtc != crtc {
@@ -3387,7 +4088,12 @@ struct GlContext {
     /// replaced by one of another size (`SplitDisplay::generation`).
     surface: RefCell<glutin::surface::Surface<WindowSurface>>,
     generation: Cell<u64>,
+    /// With `Stack::egl_owns_buffers`: the ones over the display's other GBM
+    /// surfaces, by `generation`, for as long as those are kept.
+    others: RefCell<Vec<(u64, glutin::surface::Surface<WindowSurface>)>>,
     display: Rc<SplitDisplay>,
+    /// The interface in an HDR film's curve, where the planes have none.
+    curve: Option<crate::curve::Pass>,
 }
 
 impl GlContext {
@@ -3429,9 +4135,11 @@ impl GlContext {
             egl_string(&gl_display, 0x3054).unwrap_or_else(|| gl_display.version_string());
         let gl_vendor = gl_string(&gl_display, 0x1F00).unwrap_or_else(|| "unknown".into());
         let gl_renderer = gl_string(&gl_display, 0x1F01).unwrap_or_else(|| "unknown".into());
-        if egl_vendor != "ARM" || !gl_renderer.contains("Mali") {
+        let gl = display.stack.gl;
+        if egl_vendor != gl.egl_vendor || !gl_renderer.contains(gl.renderer) {
             return Err(format!(
-                "software/non-Mali EGL rejected: EGL_VENDOR={egl_vendor} GL_RENDERER={gl_renderer}"
+                "software/non-{} EGL rejected: EGL_VENDOR={egl_vendor} GL_RENDERER={gl_renderer}",
+                gl.name
             )
             .into());
         }
@@ -3440,12 +4148,22 @@ impl GlContext {
             egl_vendor, egl_version, gl_vendor, gl_renderer
         );
         crate::spatial::gl::context_made();
+        let curve = if display.stack.interface_in_film_curve {
+            Some(
+                crate::curve::Pass::new(|name| gl_display.get_proc_address(name))
+                    .map_err(|e| format!("the interface's HDR pass: {e}"))?,
+            )
+        } else {
+            None
+        };
         let generation = display.generation.get();
         Ok(Self {
+            curve,
             context,
             config,
             surface: RefCell::new(surface),
             generation: Cell::new(generation),
+            others: RefCell::default(),
             display,
         })
     }
@@ -3454,9 +4172,23 @@ impl GlContext {
     /// replaced. The old one is destroyed here, before the GBM surface it drew
     /// into is -- that one outlives it until the first frame of the new size
     /// is on the panel.
+    ///
+    /// Except where it owns the buffers (`Stack::egl_owns_buffers`): the frame
+    /// on the panel is in one of them, so it is kept with its GBM surface, and
+    /// is the one drawn through again if the new size is refused.
     fn follow_surface(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let generation = self.display.generation.get();
         if self.generation.get() == generation {
+            return Ok(());
+        }
+        if self.display.stack.egl_owns_buffers {
+            let mut others = self.others.borrow_mut();
+            let surface = match others.iter().position(|(of, _)| *of == generation) {
+                Some(at) => others.swap_remove(at).1,
+                None => window_surface(&self.config, &self.display).map_err(|e| e.to_string())?,
+            };
+            self.context.make_current(&surface)?;
+            others.push((self.generation.replace(generation), self.surface.replace(surface)));
             return Ok(());
         }
         let surface = window_surface(&self.config, &self.display).map_err(|e| e.to_string())?;
@@ -3464,6 +4196,48 @@ impl GlContext {
         drop(self.surface.replace(surface));
         self.generation.set(generation);
         Ok(())
+    }
+
+    /// The surfaces the display is done with (`SplitDisplay::spent`), at once:
+    /// nothing drawn through any more, the EGL surface first and then the GBM
+    /// surface under it. The other way round the next GBM surface can have the
+    /// address of one an EGL surface still names, and is refused as in use
+    /// (Mesa, `_eglNativeSurfaceAlreadyUsed`: EGL_BAD_ALLOC).
+    fn let_go(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.display.spent.borrow().is_empty() {
+            return Ok(());
+        }
+        self.follow_surface()?;
+        for (of, surface) in self.display.spent.take() {
+            self.others.borrow_mut().retain(|(other, _)| *other != of);
+            drop(surface);
+        }
+        Ok(())
+    }
+}
+
+/// The surface the interface is drawn into and scanned out from.
+fn scanout_surface(
+    device: &gbm::Device<OwnedFd>,
+    stack: &mediabox_platform::Stack,
+    width: u32,
+    height: u32,
+) -> std::io::Result<gbm::Surface<Scanout>> {
+    let usage = gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::SCANOUT;
+    match stack.surface {
+        Surface::Linear => device.create_surface(
+            width,
+            height,
+            gbm::Format::Argb8888,
+            usage | gbm::BufferObjectFlags::LINEAR,
+        ),
+        Surface::Tiled(modifiers) => device.create_surface_with_modifiers2(
+            width,
+            height,
+            gbm::Format::Argb8888,
+            modifiers.iter().map(|modifier| gbm::Modifier::from(*modifier)),
+            usage,
+        ),
     }
 }
 
@@ -3595,6 +4369,10 @@ unsafe impl OpenGLInterface for GlContext {
         if !self.context.is_current() {
             self.context.make_current(&*self.surface.borrow())?;
         }
+        if let Some(pass) = &self.curve {
+            let size = self.display.size();
+            pass.begin(self.display.curve(), (size.width, size.height))?;
+        }
         Ok(())
     }
 
@@ -3625,12 +4403,16 @@ unsafe impl OpenGLInterface for GlContext {
             self.capture(&path);
         }
 
+        if let Some(pass) = &self.curve {
+            self.display.drawn_curve.set(pass.end());
+        }
+
         let at = std::time::Instant::now();
         self.surface.borrow().swap_buffers(&self.context)?;
         let swapped = at.elapsed();
 
         let at = std::time::Instant::now();
-        let answer = self.display.present();
+        let answer = self.display.present().and_then(|()| self.let_go());
         let presented = at.elapsed();
 
         add_phase(|phases| {
@@ -3653,7 +4435,7 @@ unsafe impl OpenGLInterface for GlContext {
         let real = self.context.display().get_proc_address(name);
         #[cfg(feature = "gl-count")]
         let real = crate::glcount::wrap(name, real);
-        real
+        if self.curve.is_some() { crate::curve::wrap(name, real) } else { real }
     }
 }
 
@@ -3756,6 +4538,11 @@ impl SplitWindow {
             eprintln!("mediabox-tv.platform no offer: this display's EDID could not be read");
             return;
         };
+        // The daemon asks: for what it asked before, a refusal is tried again
+        // (`HeldFilm::set_display`, once).
+        if display.stack.interface_in_film_curve {
+            display.ask_colours_afresh();
+        }
         let setting = setting.for_sink(&offer.edid_sha256);
         let Some(target) = offer.resolve(setting.resolution) else { return };
         let colour = offer.colour(&setting, target);
@@ -3775,6 +4562,7 @@ impl SplitWindow {
         // Nothing measured yet (a boot's first process, its first seconds):
         // the panel keeps what it shows, the film too, until it is.
         let ppm = match crystal_ppm() {
+            _ if !display.stack.trims_pixel_clock => None,
             Some(ppm) => Some(ppm),
             None => {
                 let _held = display.hold();
@@ -4633,6 +5421,11 @@ impl Platform for SplitPlatform {
             // The film is the presentation thread's; what it has for the
             // interface (a subtitle, HDR) is taken here.
             self.window.display.sync_presented();
+            self.window.display.film_shown_or_refused();
+            // The film's colours go with the interface's next frame.
+            if self.window.display.stack.interface_in_film_curve && self.window.display.switch.borrow().is_some() {
+                self.window.redraw.set(true);
+            }
             let timeout = if self.window.redraw.get() {
                 0
             } else {
@@ -5013,6 +5806,9 @@ thread_local! {
     static OUTPUT_REPORT_DUE: Cell<bool> = const { Cell::new(false) };
     /// Why the last mode asked for is not on the wire, when the kernel said no.
     static OUTPUT_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The setting last asked for that did not go on the wire, until one is
+    /// asked for or goes on. Only with `Stack::interface_in_film_curve`.
+    static OUTPUT_REFUSED: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
     /// The setting on the wire and its trial, as last reported.
     static ON_WIRE: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
     /// The output and sink this process drives.
@@ -5033,6 +5829,7 @@ pub fn apply_output(setting: mediabox_core::OutputSetting, trial: Option<u64>, c
                 *chosen && *pending == setting && *pending_trial == trial
             });
         OUTPUT_ASKED.with(|asked| *asked.borrow_mut() = Some((setting.clone(), trial)));
+        OUTPUT_REFUSED.with(|refused| refused.borrow_mut().take());
         *wanted = Some((setting, trial, content));
     });
 }
@@ -5050,6 +5847,13 @@ pub fn follow_output(setting: mediabox_core::OutputSetting, trial: Option<u64>, 
     if polled && (there.is_none() || OUTPUT_ASKED.with(|asked| *asked.borrow() == said)) {
         return;
     }
+    // Refused here, and the account is the answer to that very report: asked
+    // for again, it is refused, reported and answered again, some 120 times a
+    // second (measured on the EQ14, 2026-12-27). Whether it is tried once more
+    // is the daemon's to say, and that comes as an `Apply`.
+    if OUTPUT_REFUSED.with(|refused| refused.borrow().is_some() && *refused.borrow() == said) {
+        return;
+    }
     if there != said || OUTPUT_WANTED.with(|wanted| wanted.borrow().is_some()) {
         apply_output(setting, trial, content);
     } else {
@@ -5064,6 +5868,18 @@ const FILM_DECIDING_PATIENCE: Duration = Duration::from_secs(10);
 /// How long a mode a film's frame rate chose waits for the film's first
 /// picture, so that its HDR goes in the mode's commit.
 const FIRST_PICTURE_PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long a film's frames wait with nothing said to be under way for them
+/// before the film is refused (`film_shown_or_refused`).
+const FILM_WAITS_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long after a film's colours were refused they are asked for once more.
+/// The daemon looks at a film that plays once a second.
+const FILM_REFUSED_AGAIN: Duration = Duration::from_millis(2500);
+
+/// How long an ended HDR film's colours stay on for the kept mode to come from
+/// the daemon and take them off: its follower looks once a second.
+const FILM_OVER_PATIENCE: Duration = Duration::from_secs(3);
 
 thread_local! {
     /// The matching the daemon holds a film for (`OutputEvent::FilmDeciding`),

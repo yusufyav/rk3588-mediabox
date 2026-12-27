@@ -1,0 +1,10 @@
+it87: the hwmon driver of ITE Super I/O chips, with the IT8613E that Debian's
+own it87 does not know.
+
+  origin   https://github.com/frankcrawford/it87
+  commit   17ad433163ea77c3a5418ecb2c16312cb4a41464 (2026-12-26)
+  licence  GPL-2.0-or-later (it87.c), its text in COPYING
+  files    it87.c, compat.h, Makefile, COPYING; unchanged
+
+The source is installed with the product and is built on the box, by
+mediabox-fan-driver, for the kernel that is running.

@@ -227,6 +227,8 @@ pub fn read(answer: Option<&Value>) -> VitalsModel {
                         .filter_map(celsius)
                         .reduce(f64::max)
                 })
+                // An Intel machine's whole package.
+                .or_else(|| entries.iter().find(|entry| named(entry) == "x86_pkg_temp").and_then(celsius))
         })
         .filter(|value| value.is_finite());
 

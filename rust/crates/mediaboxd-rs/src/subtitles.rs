@@ -502,6 +502,64 @@ impl Subtitles {
         tokio::spawn(async move { this.settle(number, session, watch, duration).await });
     }
 
+    /// A film taken up from a daemon before this one (`AppState::adopt_film`):
+    /// the subtitle on it stays, as the viewer's own choice would. What can be
+    /// fetched is looked for again, for the menu, and the files the player
+    /// already has are known again by their address and title.
+    pub fn adopt(
+        self: &Arc<Self>,
+        number: u64,
+        session: String,
+        watch: Option<mediabox_core::WatchRef>,
+        duration: Option<u64>,
+    ) {
+        *self.film.lock().unwrap() = Some(Film {
+            number,
+            session: session.clone(),
+            manual: true,
+            ..Film::default()
+        });
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            Arc::clone(&this).settle(number, session, watch, duration).await;
+            this.know_loaded(number).await;
+        });
+    }
+
+    async fn know_loaded(&self, number: u64) {
+        let _whole = self.adding.lock().await;
+        let _selecting = self.selecting.lock().await;
+        let tracks = self.player.tracks().await;
+        self.with_film(number, |film| {
+            if film.selected.is_some() {
+                return;
+            }
+            let mut on = "off".to_string();
+            for track in tracks.iter().filter(|track| track.get("type").and_then(Value::as_str) == Some("sub")) {
+                let text = |name: &str| track.get(name).and_then(Value::as_str);
+                let Some(mpv) = track.get("id").and_then(Value::as_i64) else { continue };
+                let mut id = format!("emb:{mpv}");
+                if let Some(url) = text("external-filename").filter(|url| is_worker_file(url)) {
+                    let key = url.rsplit('/').next().and_then(|name| name.split('.').next()).unwrap_or_default();
+                    let Some(candidate) = film.candidates.iter().find(|candidate| {
+                        !film.loaded.contains_key(&candidate.id)
+                            && Some(title_for(candidate).as_str()) == text("title")
+                            && canonical(candidate.language.as_deref()) == canonical(text("lang"))
+                    }) else {
+                        continue;
+                    };
+                    id = candidate.id.clone();
+                    let loaded = Loaded { key: key.into(), url: url.into(), mpv, last: None, viewer: candidate.needs_viewer() };
+                    film.loaded.insert(id.clone(), loaded);
+                }
+                if track.get("selected").and_then(Value::as_bool) == Some(true) {
+                    on = id;
+                }
+            }
+            film.selected = Some(on);
+        });
+    }
+
     async fn settle(
         self: Arc<Self>,
         number: u64,

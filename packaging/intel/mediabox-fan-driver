@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+#
+# The driver of the chip the fan hangs on, on an Intel box whose fan the product
+# knows: the kernel's own it87 where that knows the chip (Linux 7.4), and the
+# product's build of it (packaging/intel/it87) elsewhere.
+#
+#   mediabox-fan-driver load     load it, built first where this kernel has none
+#   mediabox-fan-driver unload   the firmware's curve back, and the driver out
+#   mediabox-fan-driver known    whether this is such a box
+#   mediabox-fan-driver builds   whether it is one the driver is built for
+#
+# Built here and not by DKMS: DKMS builds inside the installation of a kernel,
+# and a build that fails there fails the kernel's package. Here a new kernel is
+# installed as if there were no driver, and gets one at its first boot, if its
+# headers are there. Nothing is put under /lib/modules.
+#
+# Whatever goes wrong, this says why in $says, which the settings screen shows,
+# and ends well: with no driver the fan runs by the firmware's curve, as it did
+# before the product, and no start or install waits for or fails with it.
+#
+# None of the driver's parameters is given: `force_id`, `fix_pwm_polarity` and
+# `ignore_resource_conflict` override what it refuses for a reason.
+set -uo pipefail
+umask 022
+
+root="${MEDIABOX_FAN_ROOT:-}"
+source_dir="${MEDIABOX_FAN_SOURCE:-/opt/rk3588-mediabox/share/it87}"
+built="$root/var/lib/mediabox-fan"
+says="$root/run/mediabox-fan/driver"
+state="$root/var/lib/mediabox/fan-chip.json"
+kernel="$(uname -r)"
+
+say() {
+  echo "$1"
+  mkdir -p "${says%/*}"
+  printf '%s\n' "$1" >"$says.new" && mv -f "$says.new" "$says"
+}
+
+# Another machine's fan is on another chip or another of its outputs.
+known_box() {
+  [ "$(cat "$root/sys/class/dmi/id/sys_vendor" 2>/dev/null)" = AZW ] &&
+    [ "$(cat "$root/sys/class/dmi/id/product_name" 2>/dev/null)" = EQ ]
+}
+
+chip() {
+  local hwmon
+  for hwmon in "$root"/sys/class/hwmon/hwmon*; do
+    if [ "$(cat "$hwmon/name" 2>/dev/null)" = it8613 ]; then
+      echo "$hwmon"
+      return
+    fi
+  done
+  return 1
+}
+
+# build <module>: whole and for this kernel, or not at all.
+build() {
+  local work="$built/.build" headers="/lib/modules/$kernel/build" file
+  [ -e "$headers/Makefile" ] || {
+    say "çekirdek $kernel için başlık dosyaları kurulu değil, fan sürücüsü derlenemedi"
+    return 1
+  }
+  # The compiler is the headers' own dependency, under its versioned name.
+  command -v make >/dev/null || {
+    say "make kurulu değil, fan sürücüsü derlenemedi"
+    return 1
+  }
+  say "fan sürücüsü çekirdek $kernel için derleniyor"
+  rm -rf "$work"
+  mkdir -p "$work" "${1%/*}"
+  for file in it87.c compat.h Makefile; do
+    cp "$source_dir/$file" "$work/" || { say "fan sürücüsünün kaynağı kopyalanamadı"; return 1; }
+  done
+  if ! nice -n 19 timeout 600 make -C "$work" TARGET="$kernel" DRIVER_VERSION=17ad433 modules \
+    >"$built/build.log" 2>&1 ||
+    [ "$(modinfo -F vermagic "$work/it87.ko" 2>/dev/null | cut -d' ' -f1)" != "$kernel" ]; then
+    tail -n 20 "$built/build.log"
+    say "fan sürücüsü çekirdek $kernel için derlenemedi ($built/build.log)"
+    return 1
+  fi
+  sync -f "$work/it87.ko"
+  mv -f "$work/it87.ko" "$1" || { say "derlenen fan sürücüsü yerine konamadı"; return 1; }
+  rm -rf "$work"
+}
+
+# own <module>: the product's driver in the kernel and the chip found.
+own() {
+  local depends error
+  [ -s "$1" ] || build "$1" || return
+  depends="$(modinfo -F depends "$1" | tr , ' ')"
+  # shellcheck disable=SC2086 # names, one word each
+  [ -z "$depends" ] || modprobe -a $depends
+  if ! error="$(insmod "$1" 2>&1)"; then
+    say "fan sürücüsü yüklenemedi: ${error##*: }"
+    return 1
+  fi
+  chip >/dev/null || { say "fan sürücüsü yüklendi ama fan çipini bulamadı"; return 1; }
+}
+
+# The kernel's own driver: from 7.4 on it knows this chip, and nothing has to be
+# built or signed here. An older one finds nothing and is out again, out of the
+# way of the product's.
+kernels() {
+  if [ -d "$root/sys/module/it87" ]; then rmmod it87 2>/dev/null; fi
+  modprobe it87 2>/dev/null && chip >/dev/null && return
+  if [ -d "$root/sys/module/it87" ]; then rmmod it87 2>/dev/null; fi
+  return 1
+}
+
+load() {
+  local module sum old
+  known_box || { say "bu makinenin fan bağlantısı bilinmiyor"; return; }
+  # Each build is of one source and one kernel, and is named by them.
+  sum="$(cat "$source_dir"/{it87.c,compat.h,Makefile} | sha256sum | cut -c1-16)"
+  module="$built/$kernel/$sum/it87.ko"
+  if ! chip >/dev/null; then
+    kernels || own "$module" || return
+  fi
+  say "it87 yüklü"
+  # Builds of kernels that are gone, and of other sources.
+  for old in "$built"/*/*/; do
+    [ -d "$old" ] || continue
+    old="${old%/}"
+    if [ "${old##*/}" != "$sum" ] || [ ! -d "/lib/modules/$(basename "${old%/*}")" ]; then rm -rf "$old"; fi
+  done
+  rmdir "$built"/*/ 2>/dev/null
+}
+
+# Whether the product's driver is needed under this kernel, and with it what it
+# is built with. The kernel's own is tried where nothing drives the chip, and
+# is not left in. Only the product's says a version (MODULE_VERSION in it87.c).
+builds() {
+  known_box || return
+  if chip >/dev/null; then
+    [ -e "$root/sys/module/it87/version" ]
+    return
+  fi
+  kernels || return 0
+  rmmod it87 2>/dev/null
+  return 1
+}
+
+# cools <off> <start> <full> <slope> <duty>: a curve that may be written, by the
+# daemon's rule (FanChipCurve::unfit). Temperatures in millidegrees.
+cools() {
+  [ $# = 5 ] && [ "$1" -le "$2" ] && [ "$2" -lt "$3" ] &&
+    [ "$1" -le 60000 ] && [ "$2" -le 75000 ] && [ "$3" -le 95000 ] &&
+    [ "$4" -le 127 ] && [ "$5" -ge 50 ] && [ "$5" -le 255 ] &&
+    { [ "$4" -ge 1 ] || [ "$5" = 255 ]; }
+}
+
+# The firmware's registers are in the daemon's record under the driver's own
+# names, one to a line. The record is of this boot once the daemon has held it
+# against the chip; an older one may be of a curve the firmware no longer has,
+# and what is in the chip stays. Nor is anything written where the record
+# has no curve of the product's in the chip ("written"): the firmware's is there;
+# or where that was found with a higher start in this boot than is kept
+# ("raised_start"): the lower one is not put back.
+# A record that would not cool is not written: the product's curve stays then.
+# Only the five registers held to that are written, whatever else is in it, in
+# the daemon's order: where the fan may be off comes last (Fan::write). As there,
+# the first that is refused ends it: every mixture of the two curves cools, and
+# the chip is left to follow it.
+unload() {
+  local hwmon name value i curve=() names=(point1_temp point2_temp point3_temp slope start)
+  if hwmon="$(chip)"; then
+    if grep -qsF "\"$(cat "$root/proc/sys/kernel/random/boot_id")\"" "$state" &&
+      grep -qs '^ *"written": {' "$state" &&
+      ! grep -qs '^ *"raised_start": [0-9]' "$state"; then
+      for name in "${names[@]}"; do
+        value="$(sed -n 's/^ *"pwm2_auto_'"$name"'": \([0-9]\{1,6\}\),\{0,1\}$/\1/p' "$state")"
+        curve+=("${value:-x}")
+      done
+      if cools "${curve[@]}" 2>/dev/null; then
+        for i in 1 2 3 4 0; do
+          name="pwm2_auto_${names[i]}"
+          printf '%s' "${curve[i]}" >"$hwmon/$name" || { echo "$name: yazılamadı"; break; }
+        done
+      else
+        echo "kayıttaki BIOS eğrisi (${curve[*]}) soğutmaz, yazılmadı; çipteki eğri kalıyor"
+      fi
+      [ "$(cat "$hwmon/pwm2_enable")" = 2 ] || echo 2 >"$hwmon/pwm2_enable"
+    fi
+    [ -n "$root" ] || rmmod it87
+  fi
+  rm -f "$says"
+}
+
+case "${1:-}" in
+  load) load ;;
+  unload) unload ;;
+  known) known_box; exit ;;
+  builds) builds; exit ;;
+  *) echo "usage: mediabox-fan-driver load | unload | known | builds" >&2; exit 2 ;;
+esac
+exit 0

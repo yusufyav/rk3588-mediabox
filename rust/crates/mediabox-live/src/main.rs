@@ -142,6 +142,7 @@ fn sound_plan_from(
         eprintln!("mediabox-live: geliştirici çalıştırması: ses MEDIABOX_LIVE_AUDIO_DEVICE={device}");
         return Ok(Audio {
             device: (!device.is_empty() && device != "none").then_some(device),
+            pcm_device: None,
             passthrough: Vec::new(),
             gain: 1.0,
             muted: false,

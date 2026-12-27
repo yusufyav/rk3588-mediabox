@@ -200,6 +200,49 @@ from `config/alsa/mediabox-hdmi.conf.in` for whichever card the selected output
 has, and Kodi's profile is rewritten to name it — both by
 `packaging/mediabox-hdmi-prepare`, before anything draws.
 
+Without a device tree (an Intel machine) the card is one for every output and
+the analog jacks, and the display driver writes the sink's ELD to the PCM the
+sound has to go to. The PCM whose ELD names the connector's sink is that
+output's (`audio::bind_by_eld`); two sinks of the same model are reported
+ambiguous, not guessed. The ELD is empty for about 75 ms of every mode change
+(i915 clears it with the pipe; measured on an N150), while the kernel keeps the
+sink's PCM for it. The display observer therefore keeps what it measured in
+this boot in `/run/mediabox-display-observer/hdmi-sound.json`, and that stands
+for the same connector and EDID until the ELD is back. Its unit is allowed
+the sound cards' control devices only by an Intel drop-in
+(`packaging/systemd/intel/mediabox-display-observer.service.d/`).
+
+### The fan
+
+With a device tree the fan is the `pwmfan` hwmon device and the kernel's
+(`mediaboxd-rs/src/fan.rs`). Without one it hangs on a Super I/O chip, whose
+own automatic mode is given the curve (`fan_chip.rs`); the daemon sets no duty
+on either. Which output of which chip the processor's fan is on cannot be read,
+so it is a table by the firmware's vendor and product name, and on a machine
+that is not in it nothing is loaded or written. The driver of the IT8613E is
+not Debian's: its source is in `packaging/intel/it87`, and
+`mediabox-fan-driver` builds it on the box for the kernel that is running; a
+kernel whose own `it87` knows the chip (7.4 on) is the last resort where that
+fails. The firmware's curve is read and kept before anything is written. Until
+somebody chooses, the chip is then given Dengeli; "BIOS eğrisi" is a choice like
+the others, and a choice is kept over restarts and updates.
+
+### The HDMI signal level
+
+Also a table with one row: a Beelink EQ14 (`AZW`/`EQ`) whose firmware's table
+(VBT) is the measured one, by its SHA-256. The BIOS's name does not decide:
+`TWEQF001`, `TWEQF003` and `TWEQF005` have the same table, byte for byte. It
+asks for level 4, with which two in five 4K60 links came up faulty under Linux
+6.12 and 7.4 alike, and none of 70 with level 5. `mediabox-hdmi-level` reads the
+box's own VBT, has `mediabox-platform vbt-level5` change the two HDMI outputs'
+level and nothing else, and names the result to i915 in
+`/etc/default/grub.d/60-mediabox-hdmi.cfg`, for the next boot. On another box,
+or with any other table, nothing is written. Once the BIOS has another version
+or date than the one the copy was made under, the copy is taken away, and the
+next boot starts from the firmware's own table. It says what is so in one line,
+`/run/mediabox-hdmi-level/status`, which an install prints. An RK3588 has
+neither the script nor the command.
+
 ### The CEC adapter
 
 A directory listing rather than an inference: the adapter is registered as a

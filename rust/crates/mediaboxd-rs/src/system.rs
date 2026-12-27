@@ -305,9 +305,23 @@ fn machine() -> String {
                 format!("{model} · RK3588")
             }
         })
-        // A board whose device tree says nothing is still an RK3588: the
-        // product does not run anywhere else. Naming a specific board here
-        // would be the same mistake in a smaller place.
+        // A machine with no device tree has the firmware's own words instead
+        // (SMBIOS): "AZW EQ".
+        .or_else(|| {
+            let word = |name: &str| {
+                std::fs::read_to_string(format!("/sys/class/dmi/id/{name}"))
+                    .ok()
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            };
+            let product = word("product_name")?;
+            Some(match word("sys_vendor") {
+                Some(vendor) => format!("{vendor} {product}"),
+                None => product,
+            })
+        })
+        // A board that says nothing at all is taken for an RK3588. Naming a
+        // specific board here would be the same mistake in a smaller place.
         .unwrap_or_else(|| "RK3588".to_string())
 }
 

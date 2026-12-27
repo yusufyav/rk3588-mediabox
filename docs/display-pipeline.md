@@ -678,7 +678,10 @@ display was once lost:
   did not become master, `GETCONNECTOR` never with a zero count (a forced
   probe), closed at once -- and only for a connector and EDID not read before.
   What was read is kept in the runtime directory, so a restart does not read
-  again.
+  again. On i915 (`Stack::master_by_ioctl`) the second check is the kernel's own
+  (`DRM_IOCTL_AUTH_MAGIC`, as libdrm's `drmIsMaster`), and a `clients` table that
+  is missing or of an unknown form does not stop the read: debugfs is not a
+  stable interface, and Linux 7.3 changed that table.
 * **The transition lock's meaning:** exclusive is a handover (the control
   plane, `mediabox-display-changed`); shared is the observer's read. The guard
   and the recovery ask with a shared lock, so a Kodi that ends while the
@@ -916,6 +919,103 @@ film frames are coming (one in the last 120 ms), until this period's frame
 arrives or 4 ms before the vblank. Paused or with no film, nothing waits.
 After: 2 of 2404 frames dropped while drawing (0.1 %), 0.2 % otherwise, most
 of those at seeks.
+
+## 18. On i915 the film is under the interface by being on the primary
+
+Everything above is Rockchip's VOP2. On Intel (`mediabox_platform::stack`,
+from the bound DRM driver) three things are the other way round:
+
+* `zpos` cannot be written and the primary is the lowest plane, so the film
+  goes on the primary and the interface on the first overlay. SETCRTC would
+  put the interface on the primary; the first frame is one atomic commit or an
+  error, and it takes the kernel console off the primary with it.
+* Both are scanned out Y-tiled. Measured on the N150 over a 4K59.94 P010 film,
+  2026-12-26, a 2160p interface of three full-screen layers and a PQ pass
+  drawn every frame: 1 flip of 4194 missed Y-tiled, 2094 linear. Y-tiled is
+  not enough by itself. The same three layers blended straight into the
+  scanned-out surface, without the PQ pass, missed half the flips: 16.8 ms of
+  GPU time a frame, over the 16.68 there are. The PQ pass draws from an
+  intermediate texture, which Mesa keeps compressed; with that compression off
+  it missed half as well (21.6 ms), and with blending off the direct drawing
+  missed none (11.3 ms). A compressed scanout surface
+  (`I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS`) brought it to 9.7 ms and no miss;
+  the product does not use one yet.
+* The connector has `max bpc` and `Colorspace`, no `color_format`, and the
+  driver sends 4:2:0 by itself when RGB does not fit without saying so. The
+  source profile therefore offers only what fits as RGB.
+
+And one of Mesa's, which a change of resolution meets
+(`Stack::egl_owns_buffers`): destroying an EGL window surface destroys the
+buffers of the GBM surface under it (`dri2_drm_destroy_surface`), one that is
+locked and on the panel included. Its framebuffer goes with it, and the kernel
+turns the interface's plane off. Every 4K to 1080p change failed on the EQ14
+that way (2026-12-27: "the interface's plane is not on the panel", then EINVAL
+for the next frame, and the interface ended). Mali's EGL leaves a locked buffer
+alone. So on Mesa the EGL surface of the size before is kept with its GBM
+surface until a frame of the new size is on the panel, is drawn through again
+if that size is refused, and whichever is not needed goes EGL surface first: a
+GBM surface freed under a living EGL surface leaves its address to the next
+one, and `eglCreateWindowSurface` refuses that as already in use, by the name
+of "out of memory".
+
+### HDR on i915
+
+A plane has no transfer curve (`EOTF`): what is blended goes on the wire as it
+is, and nothing shows a PQ film on an SDR link in its own colours. So
+(`Stack::interface_in_film_curve`, `SourceCaps::hdr_film_resizes`):
+
+* **An HDR film goes to a mode that carries HDR.** RGB at twelve bits is what
+  there is: 4K up to 30 Hz where the sink takes 445 MHz; 1080p otherwise, at
+  the film's own rate (`OutputOffer::hdr_content_mode`). This is the one case
+  where a film changes the resolution, and it holds with "match the refresh"
+  off as well.
+* **One commit.** The mode, `max bpc`, `Colorspace`, `HDR_OUTPUT_METADATA`, the
+  film's first frame and an interface frame drawn for it go together
+  (`commit_switch`). Until then the film's frames wait
+  (`StageState::film_waits`). Back to SDR is the same commit the other way: a
+  film over, its colours stay on for up to three seconds, for the kept mode
+  from the daemon to take them off with it. A film opened while another plays
+  takes the display over from it: the one before leaves its mode and colours
+  until the new one's are known, or there is to be none (`Output::film_opening`).
+  A frame taken off with its colours
+  comes back with them (`WithMode::Again`): a paused player sends no other.
+* **Never in the wrong colours.** The daemon holds the film, however slow its
+  source, until the interface says the display is set for it
+  (`mediaboxd-rs/src/held_film.rs`, `OwnerReport::FilmShown`). An unknown
+  frame rate is taken as 23.976 and matched again only if the frames run at
+  another. Where the display cannot be set -- no mode list, no answer, a commit
+  refused twice -- the film stops and says why; no wait is without an end. A
+  broadcast is the exception: it is shown as the link is.
+* **The player describes the film as the worker decided.** The worker knows the
+  colours an MP4 names in its container alone (`colr`), which Debian 13's
+  ffprobe gives only without its decoder (`-nofind_stream_info`,
+  `inspector/ffprobe.rs`); mpv does not, and takes a
+  file that names none for SDR. Before the film is let go, `video-out-params`
+  is held against the worker's decision; where they differ the frames are
+  described anew (`vf=format=convert=no`, no sample moved) and read again. A
+  film the player goes on describing otherwise is not shown.
+* **A film outlives the daemon.** What plays, and what the display was set to
+  for it, is in `/run/mediabox/film.json` (`film_record.rs`); a daemon that
+  starts under a playing film takes it up before it serves anybody. The unit's
+  runtime directory is kept through a restart for it
+  (`packaging/systemd/intel/mediaboxd-rs.service.d`).
+* **The depth sent is read back** (`i915_current_bpc` in debugfs): `max bpc` is
+  a ceiling, and the driver goes below it without a word.
+* **The interface is drawn in sRGB into a texture, and written to the surface
+  in the film's curve** (`mediabox-tv/src/curve.rs`): PQ or HLG, BT.2020, white
+  at 203 cd/m2. The planes blend in that curve, so alpha is worked out again;
+  exact over black and over a 100 cd/m2 grey, close between them, and too dark
+  over highlights. On an SDR link none of it runs.
+* **What the worker is told.** Its profile is SDR; each request from the
+  control plane names the HDR formats the display plugged in now carries
+  (`display.hdrFormats`). No HDR display, no HDR source. Dolby Vision without a
+  base layer (Profile 5), or of a kind that does not say what it is, is
+  refused; the rest plays by its base layer, as tagged, or as its
+  compatibility id defines it: 1 and 6 HDR10, 4 HLG.
+* **Left clean.** The interface takes HDR off the output before giving it up;
+  after a crash its first frame writes every one of these properties.
+
+An RK3588 does none of this: VOP2 reads each plane in its own curve.
 
 ## The smoke test
 

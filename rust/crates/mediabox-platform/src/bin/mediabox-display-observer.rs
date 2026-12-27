@@ -54,6 +54,7 @@ fn main() -> std::process::ExitCode {
                     .as_ref()
                     .map(|node| node.device.clone())
                     .unwrap_or_default(),
+                master_by_ioctl: platform.stack().master_by_ioctl,
             })
         }));
     }

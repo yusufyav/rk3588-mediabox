@@ -113,6 +113,9 @@ pub enum CadenceFit {
     Exact { repeats: u32 },
     /// Frames alternately held for three refreshes and for two: 24p at 60 Hz.
     Pulldown32,
+    /// No regular pattern. Never `fit`'s answer: only of a mode an HDR film
+    /// is shown at because no other carries it (`hdr_content_mode`).
+    Uneven,
 }
 
 impl CadenceFit {
@@ -121,6 +124,7 @@ impl CadenceFit {
         match self {
             CadenceFit::Exact { repeats } => repeats,
             CadenceFit::Pulldown32 => 1000,
+            CadenceFit::Uneven => 2000,
         }
     }
 
@@ -129,6 +133,7 @@ impl CadenceFit {
             CadenceFit::Exact { repeats: 1 } => "birebir".into(),
             CadenceFit::Exact { repeats } => format!("{repeats}×"),
             CadenceFit::Pulldown32 => "3:2".into(),
+            CadenceFit::Uneven => "uymuyor".into(),
         }
     }
 }

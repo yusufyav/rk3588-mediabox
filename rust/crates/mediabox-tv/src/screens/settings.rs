@@ -1778,6 +1778,13 @@ fn audio(status: Option<&Value>) -> Row {
 
 pub const COOLING: &str = "Soğutma";
 
+/// The board is one the product's device tree describes: a fan, lights or a
+/// CEC adapter that is not found there is a fault with a reason. On any other
+/// machine it is a part the machine does not have.
+fn described_board() -> bool {
+    crate::platform::stack().device_tree
+}
+
 /// The card that opens the fan editor, or a reading that says why there is no
 /// fan to edit.
 fn cooling(status: Option<&Value>) -> Row {
@@ -1789,6 +1796,9 @@ fn cooling(status: Option<&Value>) -> Row {
                 _ => String::new(),
             };
             Row::link(Page::Cooling, now, "")
+        }
+        Some(fan) if !described_board() && fan.control_backend != mediabox_core::FAN_CHIP_BACKEND => {
+            Row::reading("Fan", "Yok")
         }
         Some(fan) => Row::toned(
             "Fan",
@@ -1896,6 +1906,9 @@ fn leds(status: Option<&Value>) -> (Option<Row>, Vec<Row>) {
     let red = Row::reading("Kırmızı led", "Kapatılamaz");
 
     if flag(status, "/leds/available") != Some(true) {
+        if !described_board() {
+            return (None, vec![Row::reading("Kart ledleri", "Yok")]);
+        }
         // Either the daemon has not answered yet, or this is not a board whose
         // lights are on gpio-leds. Either way there is nothing to press.
         let reason =
@@ -2084,6 +2097,13 @@ fn cec_state(cec: &mediabox_core::CecStatus) -> (String, &'static str) {
 fn tv_and_remote(status: Option<&Value>, diagnostics: Option<&Value>) -> Vec<Row> {
     let dash = || "—".to_string();
     let cec = cec_status(status);
+    if !described_board() && cec.as_ref().is_some_and(|cec| !cec.available) {
+        return vec![
+            Row::reading("HDMI-CEC", "Yok"),
+            Row::header("Telefon kumandası"),
+            Row::reading("Uzaktan kumanda", remote_address(diagnostics)),
+        ];
+    }
     let enabled = cec.as_ref().is_some_and(|cec| cec.settings.enabled);
     let (state, tone) = cec.as_ref().map(cec_state).unwrap_or_else(|| ("Okunuyor…".into(), ""));
     vec![

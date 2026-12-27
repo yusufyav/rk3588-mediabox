@@ -243,7 +243,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The kept volume, back on the softvol control of the card it is on.
     {
         let audio = Arc::clone(&state.audio);
-        tokio::task::spawn_blocking(move || audio.restore());
+        let (state, runtime) = (Arc::clone(&state), tokio::runtime::Handle::current());
+        tokio::task::spawn_blocking(move || {
+            audio.restore();
+            // Its look at the devices said whether the outputs share a card:
+            // then sound follows the television from one to the other.
+            if audio.shared_card() {
+                runtime.spawn(mediaboxd_rs::audio::follow_display(
+                    Arc::clone(&state.audio),
+                    Arc::clone(&state.player),
+                    Arc::clone(&state.kodi),
+                    Arc::clone(&state.output),
+                ));
+            }
+        });
     }
     // And moved to a Bluetooth headset when one connects, and back.
     tokio::spawn(mediaboxd_rs::audio::follow_headsets(
@@ -310,7 +323,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.ethernet.recover().await;
     // A board nobody has saved a curve on gets this product's default for its
     // next boot, instead of whatever its vendor tree says.
-    if let Err(error) = state.fan.seed_default() {
+    // Where a chip drives the fan, the curve saved for it is written again: the
+    // firmware's is in it after every boot.
+    if state.fan.on_chip() {
+        let state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("mediabox-fan-chip".into())
+            .spawn(move || {
+                // Heard from before the first look, so that no load is missed.
+                let events = mediabox_platform::observer::Uevents::open();
+                state.fan.start_chip();
+                match events {
+                    Ok(events) => state.fan.follow_chip(&events),
+                    Err(error) => eprintln!("mediaboxd.fan a driver loaded again will not be noticed: {error}"),
+                }
+            });
+    } else if let Err(error) = state.fan.seed_default() {
         eprintln!("mediaboxd.fan default curve not written: {error}");
     }
 
@@ -470,6 +498,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Before the first answer about the display is given: the interface follows
+    // what it says.
+    let film_playing = state.adopt_film().await;
+
     let unix = UnixListener::bind(&args.socket)?;
     let unix_task = tokio::spawn(serve_unix(unix, state.clone()));
     let mut web_tasks = Vec::new();
@@ -517,6 +549,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // answers "not installed" and carries on as the control plane for whatever
     // else is on the screen.
     match mediaboxd_rs::owner::read() {
+        // The interface has it: a film this daemon took up is on it, and one
+        // cannot play without the interface. A claim is a change of hands,
+        // which ends what the display was set to for the film.
+        _ if film_playing => eprintln!("mediaboxd-rs: ekran arayüzde; süren film sahiplenildi"),
         mediaboxd_rs::owner::DisplayOwner::MediaBox => {
             match state.switch_surface(Surface::Ui).await {
                 Ok(_) => eprintln!("mediaboxd-rs: ekran arayüze verildi (tercih: mediabox)"),

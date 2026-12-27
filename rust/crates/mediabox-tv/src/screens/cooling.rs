@@ -22,17 +22,30 @@
 //! [`FanCurve::kernel_steps`]), so the drawing and the fan differ by less than
 //! a degree. The board's own curve, before one of these is saved, is steps,
 //! and is drawn as steps.
+//!
+//! On a box whose Super I/O chip drives the fan ([`FanStatus::chip`]) the same
+//! page edits what that chip can hold: two points and the line between them
+//! ([`FanChipCurve`]). A saved curve is running at once there. The firmware's
+//! own curve is a choice beside the presets, given by one press and not
+//! edited; "Varsayılana dön" is the product's default, [`FAN_CHIP_DEFAULT`].
 
 use super::settings::EditorTarget;
 use crate::pointer::Aim;
 use mediabox_core::{
-    FAN_CURVE_MAX_POINTS, FAN_CURVE_MIN_POINTS, FAN_PWM_MAX, FAN_TEMP_MAX_C, FanBoardFix, FanCurve,
-    FanProfile, FanStatus, fan_pwm_allowed, fan_pwm_from_percent, fan_pwm_percent,
+    FAN_CHIP_DEFAULT, FAN_CURVE_MAX_POINTS, FAN_CURVE_MIN_POINTS, FAN_PWM_MAX, FAN_TEMP_MAX_C,
+    FanBoardFix, FanChip, FanChipCurve, FanCurve, FanProfile, FanStatus, fan_chip_preset,
+    fan_pwm_allowed, fan_pwm_from_percent, fan_pwm_percent,
 };
 
 /// The temperature the graph's right edge stands for. A little past the last
 /// temperature a point may have, so the throttling band is on the graph.
 pub const GRAPH_MAX_C: f64 = 80.0;
+
+/// The same where a chip drives the fan: a firmware's curve is full at 90 °C.
+const CHIP_GRAPH_MAX_C: f64 = 100.0;
+
+/// [`TICK_CLEAR_C`] on that wider scale.
+const CHIP_TICK_CLEAR_C: f64 = 11.5;
 
 /// A tick label this close to the current temperature is left out: the
 /// temperature's own label sits on the axis there.
@@ -150,10 +163,13 @@ impl Cooling {
 
     /// Takes the daemon's latest answer. The draft is taken from it once and
     /// is the viewer's after that: a poll must not move a point somebody just
-    /// stepped.
+    /// stepped. On a chip a draft nobody has touched follows it: the default
+    /// goes into the chip some seconds after the first start, and a curve
+    /// given from the browser is running at once.
     pub fn load(&mut self, status: Option<FanStatus>) {
         self.status = status;
-        if self.draft.is_none() {
+        let follows = self.chip().is_some() && !self.unsaved() && self.edit.is_none();
+        if self.draft.is_none() || follows {
             let start = self
                 .status
                 .as_ref()
@@ -200,7 +216,10 @@ impl Cooling {
     /// The daemon saved this product's default curve: it is what the next
     /// boot runs, on every board.
     pub fn reset_done(&mut self, pending: bool) {
-        let own = FanCurve::product_default();
+        let own = self
+            .chip()
+            .and_then(|_| fan_chip_preset(FAN_CHIP_DEFAULT))
+            .unwrap_or_else(FanCurve::product_default);
         self.base = Some(own.clone());
         self.draft = Some(own);
         self.edit = None;
@@ -213,6 +232,41 @@ impl Cooling {
         self.prompt = pending;
         // "Later" first: a stray Ok must not restart the appliance.
         self.prompt_idx = 1;
+    }
+
+    fn chip(&self) -> Option<&FanChip> {
+        self.status.as_ref()?.chip.as_ref()
+    }
+
+    /// The firmware's curve is on the page: something to look at, and to
+    /// leave by choosing another.
+    fn firmware_shown(&self) -> bool {
+        self.chip().is_some()
+            && self.draft.as_ref().is_some_and(|draft| draft.profile == FanProfile::Board)
+    }
+
+    /// Why this box cannot run a curve; none where it can.
+    fn refusal(&self, curve: &FanCurve) -> Option<String> {
+        match self.chip() {
+            Some(chip) => FanChipCurve::from_curve(curve, &chip.firmware)
+                .err()
+                .map(|why| why.to_string()),
+            None => curve.validate().err().map(|why| why.to_string()),
+        }
+    }
+
+    /// On a chip, a change it could not run is put back, with the reason.
+    /// Elsewhere the curve's own editing keeps the rules.
+    fn put_back(&mut self, before: FanCurve) -> bool {
+        if self.chip().is_none() {
+            return false;
+        }
+        let Some(why) = self.draft.as_ref().and_then(|draft| self.refusal(draft)) else {
+            return false;
+        };
+        self.draft = Some(before);
+        self.note = sentence(&why);
+        true
     }
 
     fn count(&self) -> usize {
@@ -235,17 +289,23 @@ impl Cooling {
 
     /// The preset chips: label, and whether it can be pressed. The custom
     /// chip says which curve this is and is never pressed: a curve becomes
-    /// custom by being edited.
+    /// custom by being edited. The firmware's is not loaded to be edited but
+    /// given to the chip by the press.
     fn chips(&self) -> Vec<(FanProfile, bool)> {
-        vec![
+        let mut chips = vec![
             (FanProfile::Balanced, true),
             (FanProfile::Cool, true),
             (FanProfile::Custom, false),
-        ]
+        ];
+        if self.chip().is_some() {
+            chips.push((FanProfile::Board, true));
+        }
+        chips
     }
 
     fn can_add(&self, row: usize) -> bool {
-        self.count() < FAN_CURVE_MAX_POINTS
+        self.chip().is_none()
+            && self.count() < FAN_CURVE_MAX_POINTS
             && self
                 .draft
                 .clone()
@@ -253,7 +313,7 @@ impl Cooling {
     }
 
     fn can_remove(&self, row: usize) -> bool {
-        self.count() > FAN_CURVE_MIN_POINTS && row < self.last_row()
+        self.chip().is_none() && self.count() > FAN_CURVE_MIN_POINTS && row < self.last_row()
     }
 
     /// Which cells of a row can take the focus: the temperature always, the
@@ -267,7 +327,7 @@ impl Cooling {
     fn row_cells(&self, row: usize) -> [bool; 4] {
         [
             true,
-            row < self.last_row(),
+            row < self.last_row() && !self.firmware_shown(),
             self.can_add(row),
             self.can_remove(row),
         ]
@@ -290,9 +350,10 @@ impl Cooling {
     }
 
     pub fn actions(&self) -> Vec<(Act, bool)> {
-        let valid = self.draft.as_ref().is_some_and(|d| d.validate().is_ok());
+        let valid = self.draft.as_ref().is_some_and(|d| self.refusal(d).is_none());
         vec![
-            (Act::Save, self.unsaved() && valid),
+            // On a chip, a saved curve that is not in it can be written again.
+            (Act::Save, (self.unsaved() || (self.chip().is_some() && self.stale())) && valid),
             (Act::Undo, self.unsaved()),
             (Act::Reset, true),
             (Act::Advanced, true),
@@ -405,11 +466,15 @@ impl Cooling {
             self.edit.as_mut().expect("open").typed.clear();
             let up = dy < 0;
             let draft = self.draft.as_mut().expect("available means a draft");
+            let before = draft.clone();
             let changed = if col == 0 {
                 draft.step_temperature(row, up)
             } else {
                 draft.step_pwm(row, up)
             };
+            if changed && self.put_back(before) {
+                return Nav::Moved;
+            }
             self.note = if changed {
                 String::new()
             } else {
@@ -588,11 +653,21 @@ impl Cooling {
                 if !on {
                     return Press::Nothing;
                 }
-                self.draft = FanCurve::preset(profile);
+                if let Some(chip) = self.chip().filter(|_| profile == FanProfile::Board) {
+                    return Press::Save(chip.firmware.as_curve(FanProfile::Board));
+                }
+                self.draft = match self.chip() {
+                    Some(_) => fan_chip_preset(profile),
+                    None => FanCurve::preset(profile),
+                };
                 self.note = format!("{} yüklendi. Kaydedince uygulanır.", profile.label());
                 Press::Changed
             }
             Zone::Table if self.col < 2 => {
+                if self.firmware_shown() {
+                    self.note = "BIOS'un eğrisi değiştirilmez: Dengeli ya da Serin'i seçip onu değiştirin.".into();
+                    return Press::Changed;
+                }
                 if !self.cell_editable(self.row, self.col) {
                     return Press::Nothing;
                 }
@@ -626,7 +701,7 @@ impl Cooling {
                 }
                 match act {
                     Act::Save => match self.draft.clone() {
-                        Some(draft) if draft.validate().is_ok() => Press::Save(draft),
+                        Some(draft) if self.refusal(&draft).is_none() => Press::Save(draft),
                         _ => Press::Nothing,
                     },
                     Act::Undo => {
@@ -699,7 +774,9 @@ impl Cooling {
     }
 
     fn cell_editable(&self, row: usize, col: usize) -> bool {
-        row < self.count() && (col == 0 || (col == 1 && row < self.last_row()))
+        !self.firmware_shown()
+            && row < self.count()
+            && (col == 0 || (col == 1 && row < self.last_row()))
     }
 
     fn open(&mut self, typed: String) {
@@ -725,19 +802,28 @@ impl Cooling {
         }
         let value: u32 = edit.typed.parse().unwrap_or(u32::MAX);
         let draft = self.draft.as_mut().expect("available means a draft");
+        let before = draft.clone();
         let accepted = if edit.col == 0 {
             draft.set_temperature(edit.row, value)
         } else {
             fan_pwm_from_percent(value).is_some_and(|pwm| draft.set_pwm(edit.row, pwm))
         };
-        if accepted {
+        if accepted && self.put_back(before) {
+            if let Some(open) = self.edit.as_mut() {
+                open.typed.clear();
+            }
+        } else if accepted {
             self.edit = None;
             self.note.clear();
         } else {
             self.note = if edit.col == 1
                 && fan_pwm_from_percent(value).is_some_and(|pwm| !fan_pwm_allowed(pwm))
             {
-                "%1–19 fanın durabildiği aralık: 0 ya da en az %20 yazın.".into()
+                if self.chip().is_some() {
+                    "%20 altı fanı durdurabilir: en az %20 yazın.".into()
+                } else {
+                    "%1–19 fanın durabildiği aralık: 0 ya da en az %20 yazın.".into()
+                }
             } else {
                 self.limit_note(edit.row, edit.col)
             };
@@ -754,7 +840,9 @@ impl Cooling {
         };
         if col == 0 {
             let (low, high) = draft.temperature_bounds(row);
-            let why = if row == self.last_row() && high == FAN_TEMP_MAX_C {
+            let why = if self.chip().is_some() {
+                ""
+            } else if row == self.last_row() && high == FAN_TEMP_MAX_C {
                 " (kısma 75 °C'de başlar)"
             } else {
                 " (komşu noktaların arası)"
@@ -783,6 +871,9 @@ impl Cooling {
             Some(hz) => format!("{hz:.0} Hz"),
             None => "—".into(),
         };
+        if let Some(chip) = &status.chip {
+            return chip_info(status, chip, frequency);
+        }
         let fix = match status.board_fix {
             FanBoardFix::Active => "Etkin",
             FanBoardFix::Missing => "Gerekli ama etkin değil",
@@ -829,6 +920,13 @@ impl Cooling {
         ]
     }
 
+    fn profile_label(&self, profile: FanProfile) -> &'static str {
+        match profile {
+            FanProfile::Board if self.chip().is_some() => "BIOS eğrisi",
+            _ => profile.label(),
+        }
+    }
+
     /// Everything the screen draws, composed from the three curves and the
     /// focus.
     pub fn view(&self) -> View {
@@ -844,6 +942,11 @@ impl Cooling {
             };
         };
         let draft = self.draft.clone().expect("available means a draft");
+        let chip = status.chip.as_ref();
+        let (max_c, tick_clear_c) = match chip {
+            Some(_) => (CHIP_GRAPH_MAX_C, CHIP_TICK_CLEAR_C),
+            None => (GRAPH_MAX_C, TICK_CLEAR_C),
+        };
         let active = status.curve.clone();
         let now = status.temperature_c;
         let unsaved = self.unsaved();
@@ -855,14 +958,16 @@ impl Cooling {
             ("Yeniden başlatma bekliyor", "warn")
         } else if stale {
             ("Kayıtlı", "")
+        } else if self.firmware_shown() {
+            ("BIOS yönetiyor", "")
         } else {
             ("Eğri etkin", "good")
         };
 
-        // The graph: x from 0 to GRAPH_MAX_C, y from 0 to full duty, both as
+        // The graph: x from 0 to `max_c`, y from 0 to full duty, both as
         // fractions of the plot, so the steps, the points and the ticks share
         // one scale whatever shape the plot is.
-        let x = |celsius: f64| (celsius / GRAPH_MAX_C).clamp(0.0, 1.0);
+        let x = |celsius: f64| (celsius / max_c).clamp(0.0, 1.0);
         let y = |pwm: u32| f64::from(pwm) / f64::from(FAN_PWM_MAX);
         let last = draft.points.len() - 1;
         let points = draft
@@ -888,22 +993,25 @@ impl Cooling {
             None
         };
         let previous = before.map_or_else(Vec::new, |before| {
+            if let Some(chip) = chip {
+                return pieces(&chip_line(&before, chip, max_c), max_c);
+            }
             draft
                 .changed_ranges(&before, GRAPH_MAX_C as u32)
                 .into_iter()
                 .flat_map(|(from, to)| {
-                    pieces(&before.polyline_within(GRAPH_MAX_C, f64::from(from), f64::from(to)))
+                    pieces(&before.polyline_within(GRAPH_MAX_C, f64::from(from), f64::from(to)), GRAPH_MAX_C)
                 })
                 .collect()
         });
         let now_duty = status.pwm.map(y);
-        let x_ticks = (0..=8)
+        let x_ticks = (0..=(max_c / 10.0) as u32)
             .map(|i| {
                 let c = f64::from(i * 10);
                 Tick {
                     at: x(c),
                     label: format!("{}°", i * 10),
-                    shown: now.is_none_or(|now| (c - now).abs() >= TICK_CLEAR_C),
+                    shown: now.is_none_or(|now| (c - now).abs() >= tick_clear_c),
                 }
             })
             .collect();
@@ -965,7 +1073,7 @@ impl Cooling {
             .iter()
             .enumerate()
             .map(|(i, (profile, on))| Chip {
-                label: profile.label().into(),
+                label: self.profile_label(*profile).into(),
                 enabled: *on,
                 on: draft.profile == *profile,
                 focused: !self.prompt && self.zone == Zone::Profile && self.idx == i,
@@ -983,6 +1091,7 @@ impl Cooling {
             .enumerate()
             .map(|(i, (act, on))| {
                 let label = match act {
+                    Act::Reset if chip.is_some() => "Varsayılana dön (Dengeli)",
                     Act::Save => "Kaydet",
                     Act::Undo => "Geri al",
                     Act::Reset => "Varsayılana dön",
@@ -1011,7 +1120,11 @@ impl Cooling {
             if edit.col == 0 {
                 "Rakamla yazın ya da ▲▼ 1 °C · OK onayla · Geri vazgeç".into()
             } else {
-                "Yüzde yazın ya da ▲▼ 5 PWM · 1–19 % atlanır · OK onayla".into()
+                if chip.is_some() {
+                    "Yüzde yazın ya da ▲▼ 5 PWM · OK onayla · Geri vazgeç".into()
+                } else {
+                    "Yüzde yazın ya da ▲▼ 5 PWM · 1–19 % atlanır · OK onayla".into()
+                }
             }
         } else if let Some(warning) = status.warning.clone() {
             warning
@@ -1019,6 +1132,8 @@ impl Cooling {
             "Bu noktayla sonraki arasına yeni nokta ekler.".into()
         } else if self.zone == Zone::Table && self.col == 3 {
             "Bu noktayı siler.".into()
+        } else if self.firmware_shown() {
+            "BIOS'un eğrisi: Dengeli ya da Serin'i seçip değiştirebilirsiniz.".into()
         } else {
             "Son nokta güvenlik için %100'de sabit.".into()
         };
@@ -1038,15 +1153,22 @@ impl Cooling {
             duty: status
                 .pwm
                 .map_or_else(|| "—".into(), |pwm| format!("%{}", percent(pwm))),
-            duty_raw: status
-                .pwm
-                .map_or_else(String::new, |pwm| format!("{pwm}/255")),
+            duty_raw: match (chip, status.rpm) {
+                (Some(_), Some(rpm)) => format!("{rpm} dev/dk"),
+                (Some(_), None) => String::new(),
+                (None, _) => status
+                    .pwm
+                    .map_or_else(String::new, |pwm| format!("{pwm}/255")),
+            },
             curve: format!("{} nokta", draft.points.len()),
-            profile: draft.profile.label().into(),
+            profile: self.profile_label(draft.profile).into(),
             state: state.into(),
             state_tone: state_tone.into(),
             chips,
-            line: line(&draft),
+            line: match chip {
+                Some(chip) => pieces(&chip_line(&draft, chip, max_c), max_c),
+                None => line(&draft),
+            },
             previous_line: previous,
             points,
             x_ticks,
@@ -1057,11 +1179,18 @@ impl Cooling {
             now_duty: status
                 .pwm
                 .map_or_else(String::new, |pwm| format!("%{}", percent(pwm))),
-            trip_x: x(f64::from(FAN_TEMP_MAX_C)),
+            trip_x: if chip.is_some() { 1.0 } else { x(f64::from(FAN_TEMP_MAX_C)) },
+            trip_label: if chip.is_some() { "" } else { "KISMA ≥ 75 °C" }.into(),
+            on_chip: chip.is_some(),
+            heat_label: if chip.is_some() { "SICAKLIK" } else { "SOC SICAKLIĞI" }.into(),
             callout,
             callout_editing: edit.is_some(),
             rows,
-            count: format!("{} / {FAN_CURVE_MAX_POINTS}", draft.points.len()),
+            count: if chip.is_some() {
+                String::new()
+            } else {
+                format!("{} / {FAN_CURVE_MAX_POINTS}", draft.points.len())
+            },
             actions,
             note,
             advanced: self.advanced,
@@ -1088,12 +1217,72 @@ fn percent(pwm: u32) -> u32 {
 /// fifth while the points sat where they belong. Pieces are placed by the
 /// same two functions as the points, whatever shape the plot is.
 pub fn line(curve: &FanCurve) -> Vec<Segment> {
-    pieces(&curve.polyline(GRAPH_MAX_C))
+    pieces(&curve.polyline(GRAPH_MAX_C), GRAPH_MAX_C)
+}
+
+/// The same for a curve a chip runs: the start duty below its first point,
+/// where the kernel's would be off.
+fn chip_line(curve: &FanCurve, chip: &FanChip, until: f64) -> Vec<(f64, f64)> {
+    if curve.profile == FanProfile::Board {
+        return chip.firmware.polyline(until);
+    }
+    FanChipCurve::from_curve(curve, &chip.firmware)
+        .unwrap_or(chip.running)
+        .polyline(until)
+}
+
+/// The technical readings of a box whose chip drives the fan.
+fn chip_info(status: &FanStatus, chip: &FanChip, frequency: String) -> Vec<(String, String)> {
+    let dash = || "—".to_string();
+    let celsius = |value: Option<f64>| value.map_or_else(dash, |c| format!("{c:.1} °C"));
+    let running = &chip.running;
+    vec![
+        ("Denetleyen".into(), "ITE IT8613E · kendi otomatik kipi".into()),
+        ("Kart".into(), status.board.clone().unwrap_or_else(dash)),
+        (
+            "Dönüş hızı".into(),
+            status.rpm.map_or_else(|| "Okunamadı".into(), |rpm| format!("{rpm} dev/dk")),
+        ),
+        (
+            "Fan gücü".into(),
+            status.pwm.map_or_else(dash, |pwm| {
+                let from = if chip.duty_from_curve { "eğriden" } else { "çipten" };
+                format!("{pwm} / 255 · {from}")
+            }),
+        ),
+        (
+            format!("Fanın izlediği sensör ({}. kanal)", chip.channel),
+            celsius(status.temperature_c),
+        ),
+        ("İşlemcinin kendi sensörü".into(), celsius(chip.cpu_c)),
+        (
+            "Çipteki eğri".into(),
+            format!(
+                "{} °C'ye kadar %{} · tam güç {} °C",
+                running.start_c,
+                percent(running.start_pwm),
+                running.full_c
+            ),
+        ),
+        ("Çipteki eğim".into(), format!("{:.1} PWM / °C", f64::from(running.slope) / 8.0)),
+        ("PWM frekansı".into(), frequency),
+    ]
+}
+
+/// A reason as a sentence of the page's.
+fn sentence(why: &str) -> String {
+    let mut letters = why.chars();
+    let first: String = match letters.next() {
+        Some('i') => "İ".into(),
+        Some(letter) => letter.to_uppercase().collect(),
+        None => String::new(),
+    };
+    format!("{first}{}.", letters.as_str())
 }
 
 /// Corners in °C and duty, as straight pieces in fractions of the plot.
-fn pieces(corners: &[(f64, f64)]) -> Vec<Segment> {
-    let x = |celsius: f64| (celsius / GRAPH_MAX_C).clamp(0.0, 1.0);
+fn pieces(corners: &[(f64, f64)], max_c: f64) -> Vec<Segment> {
+    let x = |celsius: f64| (celsius / max_c).clamp(0.0, 1.0);
     let y = |pwm: f64| pwm / f64::from(FAN_PWM_MAX);
     corners
         .windows(2)
@@ -1190,6 +1379,10 @@ pub struct View {
     pub now_temperature: String,
     pub now_duty: String,
     pub trip_x: f64,
+    /// The band's name; empty where there is no band.
+    pub trip_label: String,
+    pub heat_label: String,
+    pub on_chip: bool,
     /// The selected point's label, the one text inside the plot.
     pub callout: String,
     pub callout_editing: bool,
@@ -1231,6 +1424,7 @@ mod tests {
             boot_config_ready: true,
             warning: None,
             error: None,
+            chip: None,
         }
     }
 

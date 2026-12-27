@@ -1,0 +1,22 @@
+# Intel only; not part of an RK3588 install, whose fan is the kernel's.
+#
+# Type=exec: started is enough. Under a new kernel this builds the driver
+# first, and neither the boot nor an install waits for that; the control plane
+# waits for the chip by itself. Stopping it, which a shutdown does too, puts
+# the firmware's curve back in the chip.
+[Unit]
+Description=Driver of the fan's chip
+ConditionPathExists=!/proc/device-tree
+After=local-fs.target
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+ExecStart=/opt/rk3588-mediabox/bin/mediabox-fan-driver load
+ExecStop=/opt/rk3588-mediabox/bin/mediabox-fan-driver unload
+TimeoutStopSec=30s
+RuntimeDirectory=mediabox-fan
+StateDirectory=mediabox-fan
+
+[Install]
+WantedBy=multi-user.target

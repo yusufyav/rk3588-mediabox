@@ -89,6 +89,9 @@ pub enum Signal {
     /// gave `vo_mediabox` a frame it can show. `video` is the track's own
     /// description, codec and profile, as mpv gives it.
     NoPicture { video: String },
+    /// The display could not be set for the film, and it is not shown in
+    /// colours that are not its own. `why` is the viewer's.
+    NotShown { why: String },
 }
 
 /// Where the film had got to when it stopped.
@@ -150,6 +153,7 @@ pub fn verdict(intent: Option<Intent>, signal: &Signal, reached: Reached) -> (Ou
             Outcome::Failed,
             Some("Oynatıcı beklenmedik biçimde kapandı.".to_string()),
         ),
+        Signal::NotShown { why } => (Outcome::Failed, Some(format!("Bu film gösterilemedi: {why}."))),
         Signal::NoPicture { video } => (
             Outcome::Failed,
             Some(format!(
@@ -415,6 +419,29 @@ impl Supervisor {
         };
         self.run(effects);
         number
+    }
+
+    /// A film a daemon before this one began, under the number it gave it: the
+    /// interface follows it by that. The numbers after it go on from there.
+    pub fn adopt(&self, number: u64, start: Start) {
+        self.lock().next = number.saturating_sub(1);
+        self.begin(start);
+    }
+
+    /// Film `number` of a daemon before this one was stopped, not taken up:
+    /// said to whoever still draws it. Its place was kept as it played, and
+    /// is not written again from here: this daemon does not know it.
+    pub fn lost(&self, number: u64, message: &str) {
+        let mut inner = self.lock();
+        inner.next = inner.next.max(number);
+        inner.finished = Some(Finished {
+            film: number,
+            player: PlayerKind::Here,
+            outcome: Outcome::Failed,
+            position: 0.0,
+            duration: None,
+            message: Some(message.to_string()),
+        });
     }
 
     /// A film is being started: its session may exist before its film does,

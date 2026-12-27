@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+#
+# The HDMI signal level of the one Intel box it was measured on, a Beelink EQ14:
+# 5 in place of the firmware's 4, with which two in five of its 4K60 links come
+# up faulty.
+#
+#   mediabox-hdmi-level apply        see to it, for the next boot
+#   mediabox-hdmi-level keep <dir>   copy what is in place into <dir>
+#   mediabox-hdmi-level back <dir>   put that back, or take all of it away
+#
+# i915 has the level from the firmware's table (VBT) as it loads. The box's own
+# table is read here, with nothing of ours in the kernel, changed in those two
+# fields (mediabox-platform vbt-level5) and given to i915 by name from the next
+# boot on. It has to be the measured one, whatever the BIOS is called that has
+# it: TWEQF001, TWEQF003 and TWEQF005 do. No table is in the product.
+#
+# The same file has GRUB and the kernel's first screen come up at 1920x1080, off
+# the 594 MHz of 4K60; where the firmware has no such mode, GRUB takes the one
+# it took before.
+#
+# What is in place is two files: GRUB's and the table. The first says which BIOS
+# the second is of, and its sum; if either is not so any more, both go, and the
+# boot after that starts from the firmware's own. Nothing here restarts the box.
+# Without the table, or with half of one, i915 uses the firmware's
+# (firmware_get_vbt and intel_bios_get_vbt, the same in Linux 6.12 and 7.4), so
+# the line may be there without it.
+#
+# The same file says whose they are: GRUB's is the product's by its first two
+# lines, the table by the sum in them. It is there before the table comes and
+# until the table has gone. A file of these names that is not so known is
+# somebody's, and is neither removed nor written over. Only where GRUB's file is
+# the product's and the table is not the one it names, spoilt or somebody's, is
+# the table moved to a name beside it: i915 is not to read it.
+#
+# Whatever goes wrong, this says why in $says and ends well: the picture is
+# then as it was before the product, and no start or install fails with it.
+set -uo pipefail
+umask 022
+
+sys="${MEDIABOX_HDMI_LEVEL_SYS:-}/sys"
+platform="${MEDIABOX_HDMI_LEVEL_PLATFORM:-/opt/rk3588-mediabox/bin/mediabox-platform}"
+work=/run/mediabox-hdmi-level
+says="$work/status"
+name=mediabox/eq14-vbt.bin
+table="/lib/firmware/$name"
+line="i915.vbt_firmware=$name"
+grub_d=/etc/default/grub.d
+conf="$grub_d/60-mediabox-hdmi.cfg"
+menu=/boot/grub/grub.cfg
+
+# say <what is so>, and with it what of the table's could not be put right.
+stuck=
+say() {
+  local file now="$1$stuck"
+  for file in "$table".uymayan*; do
+    if [ -e "$file" ] || [ -L "$file" ]; then now+="; tanınmayan VBT dosyası $file adıyla duruyor"; fi
+  done
+  echo "$now"
+  mkdir -p "$work"
+  printf '%s\n' "$now" >"$says.new" && mv -f "$says.new" "$says"
+}
+
+dmi() { cat "$sys/class/dmi/id/$1" 2>/dev/null; }
+known_box() { [ "$(dmi sys_vendor)" = AZW ] && [ "$(dmi product_name)" = EQ ]; }
+
+# put <from> <to>: whole or not at all, and on the disk.
+put() {
+  mkdir -p "${2%/*}" &&
+    cp "$1" "$2.mediabox-new" &&
+    sync -f "$2.mediabox-new" &&
+    mv -fT "$2.mediabox-new" "$2" &&
+    sync -f "$2"
+}
+
+# mark <sum>: what GRUB's file says of the table it names.
+header="# Written by mediabox-hdmi-level (rk3588-mediabox), which also takes it away."
+now() { echo "$(dmi bios_version) $(dmi bios_date)"; }
+mark() { echo "# vbt $1 of BIOS $(now)"; }
+
+# said 1|2 [<file>]: what the product's own file says: the table's sum, or the
+# BIOS it was of.
+said() {
+  local file="${2:-$conf}"
+  [ "$(sed -n 1p "$file" 2>/dev/null)" = "$header" ] &&
+    sed -n "2s/^# vbt \([0-9a-f]\{64\}\) of BIOS \(.*\)\$/\\$1/p" "$file"
+}
+sum_of() { sha256sum 2>/dev/null <"$1" | cut -d' ' -f1; }
+our_conf() { [ -n "$(said 1)" ]; }
+our_table() { [ -f "$table" ] && our_conf && [ "$(sum_of "$table")" = "$(said 1)" ]; }
+a_table() { [ -e "$table" ] || [ -L "$table" ]; }
+
+# The first of GRUB's files, but for the product's, that gives i915 a table.
+theirs() {
+  local file
+  for file in /etc/default/grub "$grub_d"/*.cfg; do
+    if [ "$file" = "$conf" ] && our_conf; then continue; fi
+    if grep -qsE '^[^#]*i915\.vbt_firmware=' "$file"; then
+      echo "$file"
+      return
+    fi
+  done
+}
+
+# grub_file <sum>. A mode somebody has set in GRUB's own file stays.
+grub_file() {
+  cat <<CONF
+$header
+$(mark "$1")
+GRUB_CMDLINE_LINUX="\$GRUB_CMDLINE_LINUX $line"
+GRUB_GFXMODE="\${GRUB_GFXMODE:-1920x1080,auto}"
+GRUB_GFXPAYLOAD_LINUX="\${GRUB_GFXPAYLOAD_LINUX:-keep}"
+CONF
+}
+
+in_menu() { grep -qsF "$line" "${1:-$menu}"; }
+
+# What write_menu has beside the menu while it works. The old menu goes only when
+# the one in its place is on the disk.
+clear_menu() {
+  rm -f /boot/grub/grub.cfg.mediabox /boot/grub/grub.cfg.mediabox.new
+  [ -e "$menu.mediabox-old" ] || return 0
+  sync -f "$menu" && rm -f /boot/grub/grub.cfg.mediabox-old
+}
+
+# menu_loses <menu> <new menu>: why the second may not take the first one's
+# place, if it may not. The entry that starts by itself has to have the kernel it
+# has now, and the kernel and its initrd have to be there: a kernel's package cut
+# short leaves one without the other, and a new menu would start it. An entry
+# chosen for one boot stays the same too, and none is lost whose files are there.
+# Which entry starts is read as GRUB does: a place, an id or a title at each
+# level, from the menu or from what is saved in grubenv.
+menu_loses() {
+  local file there=" " env=/boot/grub/grubenv saved next
+  # shellcheck disable=SC2013 # paths in GRUB's menu, one word each
+  for file in $(awk '$1 ~ /^(linux|initrd)(efi|16)?$/ { for (i = 2; i <= ($1 ~ /^l/ ? 2 : NF); i++) print $i }' "$1" "$2" | sort -u); do
+    if [ -s "$file" ] || [ -s "/boot/${file##*/}" ]; then there+="$file "; fi
+  done
+  saved="$(sed -n 's/^prev_saved_entry=//p' "$env" 2>/dev/null)"
+  [ -n "$saved" ] || saved="$(sed -n 's/^saved_entry=//p' "$env" 2>/dev/null)"
+  next="$(sed -n 's/^next_entry=//p' "$env" 2>/dev/null)"
+  there="$there" saved="$saved" next_entry="$next" awk '
+    function unquoted(s,    t, i, q) {
+      q = substr(s, 1, 1)
+      if (q != "\047" && q != "\"") { sub(/[ \t{].*/, "", s); return s }
+      s = substr(s, 2)
+      while ((i = index(s, q))) {
+        t = t substr(s, 1, i - 1); s = substr(s, i + 1)
+        if (q != "\047" || substr(s, 1, 3) != "\\\047\047") break
+        t = t q; s = substr(s, 4)
+      }
+      return t
+    }
+    # The entry a choice leads to: its place in the menu, "0" or "1>2".
+    function chosen(m, want,    part, n, i, k, at, up) {
+      if (want == "") want = "0"
+      n = split(want, part, ">")
+      for (i = 1; i <= n; i++) {
+        at = ""
+        for (k = 0; k < count[m, up]; k++)
+          if (part[i] ~ /^[0-9]+$/ ? part[i] + 0 == k : part[i] == id[m, up k] || part[i] == title[m, up k]) { at = up k; break }
+        if (at == "") return ""
+        up = at ">"
+      }
+      while (kind[m, at] == "submenu") at = at ">0"
+      return kind[m, at] == "" ? "" : at
+    }
+    function is_there(files,    f, n, i) {
+      n = split(files, f, " ")
+      for (i = 1; i <= n; i++) if (!index(ENVIRON["there"], " " f[i] " ")) return 0
+      return 1
+    }
+    function no(why) { print why; done = 1; exit }
+    FNR == 1 { m++; depth = 0; up = ""; open[0] = "" }
+    { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
+    line ~ /^(menuentry|submenu)[ \t]/ {
+      at = up (count[m, up] + 0); count[m, up]++
+      kind[m, at] = $1; places[m, ++total[m]] = at
+      rest = line; sub(/^[a-z]+[ \t]+/, "", rest); title[m, at] = unquoted(rest)
+      if (match(rest, /(\$menuentry_id_option|--id)[ \t=]+/)) id[m, at] = unquoted(substr(rest, RSTART + RLENGTH))
+      if (line ~ /}$/) next
+      open[++depth] = up; if ($1 == "submenu") up = at ">"
+      next
+    }
+    line ~ /[{]$/ { open[++depth] = up; next }
+    line == "}" { up = open[depth--]; if (depth < 0) no("menü okunamadı"); next }
+    $1 ~ /^linux(efi|16)?$/ { kernel[m, at] = $2 }
+    $1 ~ /^initrd(efi|16)?$/ { $1 = ""; initrd[m, at] = $0 }
+    line ~ /^set default=/ && line !~ /next_entry/ { start[m] = unquoted(substr(line, 13)) }
+    END {
+      if (done) exit
+      if (m != 2 || depth != 0) no("menü okunamadı")
+      for (m = 1; m <= 2; m++) if (start[m] == "${saved_entry}") start[m] = ENVIRON["saved"]
+      a = chosen(1, start[1]); b = chosen(2, start[2])
+      if (a == "" || b == "" || kernel[1, a] == "" || kernel[2, b] == "") no("kendiliğinden açılan giriş menüde bulunamadı")
+      if (kernel[1, a] != kernel[2, b]) no("kendiliğinden açılan çekirdek değişecekti: " kernel[1, a] " yerine " kernel[2, b])
+      if (!is_there(kernel[2, b])) no(kernel[2, b] " yok ya da boş")
+      if (initrd[2, b] == "" || !is_there(initrd[2, b])) no(kernel[2, b] " çekirdeğinin initrd dosyası yok ya da boş")
+      if (ENVIRON["next_entry"] != "" && (a = chosen(1, ENVIRON["next_entry"])) != "") {
+        b = chosen(2, ENVIRON["next_entry"])
+        if (b == "" || kernel[1, a] != kernel[2, b]) no("sonraki açılış için seçilen giriş değişecekti")
+      }
+      for (i = 1; i <= total[1]; i++) {
+        a = places[1, i]
+        if (kind[1, a] != "menuentry" || !is_there(kernel[1, a] initrd[1, a])) continue
+        name = id[1, a] == "" ? title[1, a] : id[1, a]
+        for (k = 1; k <= total[2]; k++) {
+          b = places[2, k]
+          if (name == (id[2, b] == "" ? title[2, b] : id[2, b]) && kernel[1, a] == kernel[2, b] &&
+            (initrd[1, a] == "" || initrd[2, b] != "")) break
+        }
+        if (k > total[2]) no("menüden bir giriş kaybolacaktı: " title[1, a])
+      }
+    }' "$1" "$2"
+}
+
+# write_menu: GRUB's menu as its files have it now, or why not in $unwritten.
+# Not by update-grub, which empties the menu and then fills it: cut short there,
+# the box does not boot. Written beside it and put in its place at once. GRUB
+# reads the disk without the journal, so the old menu's blocks are kept until
+# the new name is on it.
+unwritten=
+write_menu() {
+  local new="$menu.mediabox"
+  unwritten="diske yazılamıyor"
+  clear_menu || return
+  if ! timeout 90 grub-mkconfig -o "$new" >"$work/grub.log" 2>&1; then
+    unwritten="grub-mkconfig başarısız ($work/grub.log)"
+  # As it is to be: with the line where a file gives it, else without.
+  elif our_conf && ! in_menu "$new"; then
+    unwritten="satır menüye girmedi"
+  elif ! our_conf && in_menu "$new" && ! grep -qsF "$line" "$(theirs)"; then
+    unwritten="satır menüden çıkmadı"
+  else
+    unwritten="$(menu_loses "$menu" "$new" || echo "menü okunamadı")"
+  fi
+  if [ -z "$unwritten" ]; then
+    unwritten="diske yazılamadı"
+    if chmod --reference="$menu" "$new" && chown --reference="$menu" "$new" &&
+      sync -f "$new" && ln "$menu" "$menu.mediabox-old" && mv -fT "$new" "$menu" && clear_menu; then
+      return 0
+    fi
+  fi
+  clear_menu
+  return 1
+}
+
+# remove_files: the product's own, the table first. GRUB's file stays until the
+# table is gone from its name, on the disk too: without it nobody would know the
+# table for the product's any more.
+remove_files() {
+  local aside="$table.uymayan" n=1
+  stuck=
+  if our_table; then
+    rm -f /lib/firmware/mediabox/eq14-vbt.bin
+  elif our_conf && a_table; then
+    while [ -e "$aside" ] || [ -L "$aside" ]; do aside="$table.uymayan$((++n))"; done
+    mv -nT "$table" "$aside"
+  fi
+  rm -f /lib/firmware/mediabox/eq14-vbt.bin.mediabox-new
+  rmdir /lib/firmware/mediabox 2>/dev/null
+  if our_conf && { a_table || { [ -d /lib/firmware ] && ! sync -f /lib/firmware; }; }; then
+    stuck="; $table kaldırılamadı"
+    return 1
+  fi
+  if our_conf; then rm -f /etc/default/grub.d/60-mediabox-hdmi.cfg; fi
+  rm -f /etc/default/grub.d/60-mediabox-hdmi.cfg.mediabox-new
+  return 0
+}
+
+# put_files <GRUB's file> <table>: GRUB's first, which says whose the table is.
+put_files() { put "$1" "$conf" && put "$2" "$table" && our_table; }
+
+# In the place of the product's files, once they are away: somebody's.
+others() {
+  local file
+  for file in "$conf" "$table"; do
+    if [ -e "$file" ] || [ -L "$file" ]; then echo "$file"; return; fi
+  done
+}
+
+# take_away: from there on the line, if it is left in the menu, does nothing.
+take_away() {
+  local had=
+  if our_conf; then had=yes; fi
+  remove_files || { echo "$table kaldırılamadı"; return; }
+  clear_menu
+  # The same line, of somebody's file, is not the product's to take out.
+  if ! in_menu || { [ -z "$had" ] && grep -qsF "$line" "$(theirs)"; }; then return; fi
+  write_menu || echo "GRUB menüsü yeniden yazılmadı: $unwritten; satır kaldı ama gösterdiği dosya yok, etkisiz"
+}
+
+# not_applied <why>. What the kernel was given at this boot it has until the next.
+not_applied() {
+  local until=
+  if our_table && grep -qsxF "$name" "$sys/module/i915/parameters/vbt_firmware"; then
+    until="; bu açılışta eski kopya etkin, sonrakinde BIOS'unki"
+  fi
+  take_away
+  [ -z "$stuck" ] || until=
+  say "uygulanmıyor: $1$until"
+}
+
+# The i915 device's debugfs directory, waited for: this may run before it is up.
+i915() {
+  local card slot tries
+  for ((tries = 0; tries < 40; tries++)); do
+    for card in "$sys"/class/drm/card*; do
+      grep -qsx DRIVER=i915 "$card/device/uevent" || continue
+      slot="$(sed -n 's/^PCI_SLOT_NAME=//p' "$card/device/uevent")"
+      if [ -e "$sys/kernel/debug/dri/$slot/i915_vbt" ]; then
+        echo "$sys/kernel/debug/dri/$slot"
+        return
+      fi
+    done
+    sleep 0.5
+  done
+  return 1
+}
+
+apply() {
+  local bios given device other sum why changed=
+  mkdir -p "$work"
+  known_box || { not_applied "yalnız ölçülen kart için (AZW EQ)"; return; }
+  bios="$(dmi bios_version)"
+  # Without it another BIOS would not be noticed.
+  [ -n "$bios" ] || { not_applied "BIOS sürümü okunamadı"; return; }
+  # Before anything that may not come up: the old BIOS's table goes in any case,
+  # and so does one that is not what was written.
+  if our_conf && [ "$(said 2)" != "$(now)" ]; then
+    changed="BIOS değişti, eski kopya kaldırıldı; "
+    take_away
+  elif our_conf && a_table && ! our_table; then
+    changed="VBT dosyası yazılan değil; "
+    take_away
+  fi
+  # Still there: GRUB's file goes on saying what it is of, and the next boot
+  # tries again. Past here a table in place is this BIOS's.
+  [ -z "$stuck" ] || { say "uygulanmıyor: ${changed%%[,;]*}"; return; }
+  if ! command -v grub-mkconfig >/dev/null || [ ! -s "$menu" ] || [ ! -d "$grub_d" ]; then
+    not_applied "bu sistem GRUB ile açılmıyor"
+    return
+  fi
+  other="$(theirs)"
+  [ -z "$other" ] || { not_applied "$other kendi VBT dosyasını veriyor"; return; }
+  # Not known what the kernel was given: what is in place stays as it is.
+  if ! device="$(i915)" || ! given="$(cat "$sys/module/i915/parameters/vbt_firmware" 2>/dev/null)"; then
+    if [ -n "$changed" ]; then
+      say "uygulanmıyor: ${changed}i915'in VBT'si okunamıyor"
+    else
+      say "bilinmiyor: i915'in VBT'si okunamıyor"
+    fi
+    return
+  fi
+  case "$given" in
+    "$name") ;;
+    "" | "(null)") given= ;;
+    *) not_applied "çekirdeğe başka bir VBT dosyası verilmiş ($given)"; return ;;
+  esac
+
+  if our_table; then
+    clear_menu
+    grub_file "$(said 1)" >"$work/conf"
+    if ! cmp -s "$work/conf" "$conf" || ! in_menu; then
+      put "$work/conf" "$conf" || { not_applied "dosyalar yazılamadı"; return; }
+      write_menu || { not_applied "GRUB menüsü değiştirilmedi: $unwritten"; return; }
+    fi
+    if [ -z "$given" ]; then
+      say "sonraki açılışta uygulanacak: HDMI seviyesi 5, BIOS $bios"
+    elif dmesg 2>/dev/null | grep -F "Requesting VBT firmware \"$name\" failed" >/dev/null; then
+      say "uygulanmıyor: çekirdek açılırken $table dosyasını okuyamadı, BIOS'unki kullanılıyor"
+    else
+      say "uygulanıyor: HDMI seviyesi 5, BIOS $bios"
+    fi
+    return
+  fi
+
+  # With a table given by name, the firmware's own is not what i915 shows.
+  if [ -n "$given" ]; then
+    take_away
+    [ -n "$changed" ] || changed="bu BIOS'a ait sağlam bir VBT kopyası yok; "
+    say "uygulanmıyor: ${changed}sonraki açılışta özgün VBT ile yeniden değerlendirilecek"
+    return
+  fi
+  take_away
+  [ -z "$stuck" ] || { say "uygulanmıyor"; return; }
+  other="$(others)"
+  [ -z "$other" ] || { say "uygulanmıyor: $other bu ürünün yazdığı dosya değil, dokunulmadı"; return; }
+  if ! cat "$device/i915_vbt" >"$work/original" 2>/dev/null; then
+    not_applied "BIOS'un VBT'si okunamadı"
+    return
+  fi
+  : >"$work/table"
+  if ! why="$("$platform" vbt-level5 "$work/original" "$work/table" 2>&1)" || [ ! -s "$work/table" ]; then
+    not_applied "${why:-VBT düzeltilemedi}"
+    return
+  fi
+  sum="$(sum_of "$work/table")"
+  grub_file "$sum" >"$work/conf"
+  put_files "$work/conf" "$work/table" || { not_applied "dosyalar yazılamadı"; return; }
+  write_menu || { not_applied "GRUB menüsü değiştirilmedi: $unwritten"; return; }
+  say "sonraki açılışta uygulanacak: HDMI seviyesi 5, BIOS $bios"
+}
+
+# Half of the two is nothing: it is kept as nothing, and goes back as nothing.
+keep() {
+  mkdir -p "$1" || return
+  if our_table; then cp "$table" "$1/table" && cp "$conf" "$1/conf"; fi
+}
+
+back() {
+  mkdir -p "$work"
+  if [ ! -s "$1/table" ] || [ ! -s "$1/conf" ]; then
+    take_away
+    return
+  fi
+  # Looked at before they are put where i915 reads: a rollback may end here.
+  if ! known_box || [ "$(said 2 "$1/conf")" != "$(now)" ]; then
+    echo "HDMI seviyesinin saklanan dosyaları başka bir BIOS'un ($(said 2 "$1/conf")), geri konmadı; şimdiki $(now)"
+    take_away
+    return
+  elif [ "$(sum_of "$1/table")" != "$(said 1 "$1/conf")" ]; then
+    echo "HDMI seviyesinin saklanan VBT dosyası bozuk, geri konmadı"
+    take_away
+    return
+  fi
+  if ! remove_files; then
+    echo "HDMI seviyesinin önceki dosyaları geri konmadı$stuck"
+  elif [ -n "$(others)" ]; then
+    echo "$(others) bu ürünün yazdığı dosya değil, dokunulmadı; HDMI seviyesinin önceki dosyaları geri konmadı"
+    take_away
+  elif ! put_files "$1/conf" "$1/table" || ! write_menu; then
+    echo "HDMI seviyesinin önceki dosyaları geri konamadı, kaldırılıyor: ${unwritten:-dosyalar yazılamadı}"
+    take_away
+  fi
+}
+
+case "${1:-}" in
+  apply) apply ;;
+  keep) keep "${2:?keep needs a directory}"; exit ;;
+  back) back "${2:?back needs a directory}" ;;
+  *) echo "usage: mediabox-hdmi-level apply | keep <dir> | back <dir>" >&2; exit 2 ;;
+esac
+exit 0

@@ -15,6 +15,7 @@ mod actions;
 mod appearance;
 mod board_gate;
 mod cover;
+mod curve;
 mod detail;
 mod fdstore;
 mod gamepad;
@@ -2857,10 +2858,15 @@ impl App {
                     .get("pending_reboot")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let saved = fan
+                // A chip runs a curve from the moment it is saved.
+                let live = fan.get("chip").is_some();
+                let saved: Option<mediabox_core::FanCurve> = fan
                     .get("configured")
                     .cloned()
                     .and_then(|curve| serde_json::from_value(curve).ok());
+                let firmwares = saved
+                    .as_ref()
+                    .is_some_and(|curve| curve.profile == mediabox_core::FanProfile::Board);
                 match (reset, saved) {
                     (true, _) => self.settings.cooling.reset_done(pending),
                     (false, Some(curve)) => self.settings.cooling.saved(curve, pending),
@@ -2873,6 +2879,9 @@ impl App {
                 }
                 self.say(
                     match (reset, pending) {
+                        (false, _) if live && firmwares => "Fan BIOS'un eğrisinde",
+                        (false, _) if live => "Fan eğrisi uygulandı",
+                        (true, _) if live => "Varsayılan eğri uygulandı: Dengeli",
                         (false, true) => "Fan eğrisi kaydedildi",
                         (false, false) => "Fan eğrisi zaten bu",
                         (true, true) => "Varsayılan fan eğrisine dönülecek",
@@ -5813,7 +5822,8 @@ impl App {
             // nothing, and is followed all the same: it is told it cannot be
             // shown below, rather than left playing sound over the menu.
             let refused = crate::video::refusal().is_some();
-            if self.handing_over || just_left || !(platform::video_showing() || refused) {
+            let stopping = STOPS_WAITING.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if self.handing_over || just_left || stopping || !(platform::video_showing() || refused) {
                 return;
             }
             // Pictures on the plane under Canlı TV: a channel the control plane
@@ -5951,7 +5961,15 @@ impl App {
             // none ("Sinyal Yok"), as a television does (Sony BRAVIA: every
             // message is the middleware's signal state, never a timeout).
             // The channel stays tuned until it plays or another is chosen.
-            if playing.live || playing.asked.elapsed() < playing.grace {
+            // The source has given its picture and the display is being set for
+            // it: that is no fault of the source's, and has its own ends with
+            // its own words (`platform::film_held_back`). The time it takes is
+            // not counted.
+            if platform::film_held_back() {
+                playing.held_until = Some(std::time::Instant::now());
+            }
+            let waited = playing.held_until.unwrap_or(playing.asked).elapsed();
+            if playing.live || waited < playing.grace {
                 return;
             }
             eprintln!("mediabox-tv.play here gave up: no frame in {:?}", playing.grace);
@@ -11749,6 +11767,7 @@ impl App {
             current_title: view.current_title.into(),
             current_line: view.current_line.into(),
             wire: out_screen(&view.wire),
+            same: view.same.into(),
             draft: out_screen(&view.draft),
             unsaved: view.unsaved,
             current_badges: model(
@@ -11946,6 +11965,9 @@ impl App {
             now_temperature: view.now_temperature.into(),
             now_duty: view.now_duty.into(),
             trip_x: view.trip_x as f32,
+            trip_label: view.trip_label.into(),
+            heat_label: view.heat_label.into(),
+            on_chip: view.on_chip,
             callout: view.callout.into(),
             callout_editing: view.callout_editing,
             rows: model(
@@ -12180,6 +12202,7 @@ fn out_screen(view: &screens::output::ScreenView) -> OutScreen {
         bits: view.bits,
         chroma: view.chroma.clone().into(),
         hdr: view.hdr,
+        unreported: view.unreported,
     }
 }
 
@@ -13434,6 +13457,9 @@ struct Playing {
     seen: bool,
     /// How long to wait for that first frame before calling the source dead.
     grace: Duration,
+    /// When that frame was last here and only the display was waited for
+    /// (`platform::film_held_back`); the grace runs from then.
+    held_until: Option<std::time::Instant>,
     /// The control plane's number for this film: how its ending is known.
     film: Option<u64>,
     /// Since when the plane has been dark after a picture.
@@ -13475,6 +13501,7 @@ impl Playing {
             polled: None,
             seen: false,
             grace: FIRST_FRAME_GRACE,
+            held_until: None,
             film: None,
             dark_since: None,
             adopted: false,
@@ -14359,7 +14386,32 @@ fn spawn_subtitle_setting(setting: SubtitleSetting) {
     let _ = queue.send(setting);
 }
 
+/// Stops of a film waiting for a control plane to hear them: the film they are
+/// for is not taken for one somebody else started meanwhile.
+static STOPS_WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Back pressed while the control plane was starting again. Where the film
+/// lives through that (`platform::film_player`), the press must too: asked
+/// until it is answered, of that player alone -- a film started since is
+/// another's.
+async fn stop_when_answered(client: &rpc::Client, player: u32) -> rpc::Result<Value> {
+    use std::sync::atomic::Ordering;
+    const PATIENCE: Duration = Duration::from_secs(15);
+    STOPS_WAITING.fetch_add(1, Ordering::SeqCst);
+    let since = Instant::now();
+    let answer = loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        match client.stop_here_if(player).await {
+            Err(rpc::Error::Io(_) | rpc::Error::Malformed(_)) if since.elapsed() < PATIENCE => {}
+            answer => break answer,
+        }
+    };
+    STOPS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    answer
+}
+
 fn spawn_here(command: HereCommand) {
+    let player = matches!(command, HereCommand::Stop).then(platform::film_player).flatten();
     detached("mediabox-tv-here", async move {
         let client = rpc::Client::new(socket_path());
         let answer = match command {
@@ -14423,7 +14475,10 @@ fn spawn_here(command: HereCommand) {
                     .transport_here(serde_json::json!({"scale": {"mode": mode}}))
                     .await
             }
-            HereCommand::Stop => client.stop_here().await,
+            HereCommand::Stop => match (client.stop_here().await, player) {
+                (Err(rpc::Error::Io(_) | rpc::Error::Malformed(_)), Some(pid)) => stop_when_answered(&client, pid).await,
+                (answer, _) => answer,
+            },
             HereCommand::StopPlayer(pid) => client.stop_here_if(pid).await,
         };
         if let Err(e) = answer {
@@ -14540,6 +14595,23 @@ fn spawn_play_here(
 fn play_refusal(error: &str) -> String {
     if error.contains("SOURCE_NOT_PREFERRED") {
         return "Bu kaynak açılamadı: yalnızca yedek olarak oynatılabiliyor. Başka bir kaynak seçin.".into();
+    }
+    if error.contains("DISPLAY_NOT_READ") {
+        return "Bu kaynak HDR; bağlı ekranın HDR gösterip göstermediği henüz okunamadı. Ekran açıkken yeniden deneyin.".into();
+    }
+    // Refused for what this display or this chip cannot show, with the reasons
+    // named (the worker's profiles other than the default one).
+    if platform::stack().capability_profile.is_some() && error.contains("SOURCE_UNSUPPORTED") {
+        let why = if error.contains("DV_PROFILE5_NO_BASE_LAYER") {
+            "Dolby Vision'ın HDR10 katmanı olmayan türünde ve renkleri yanlış çıkar"
+        } else if error.contains("DV_PROFILE_UNKNOWN") {
+            "Dolby Vision, ama altındaki görüntünün hangi biçimde olduğunu söylemiyor; renkleri yanlış çıkar"
+        } else if error.contains("HDR_FORMAT_UNSUPPORTED") {
+            "HDR ve bağlı ekran bunu bildirmiyor"
+        } else {
+            "bu cihazın oynatamadığı bir biçimde"
+        };
+        return format!("Bu kaynak {why}. Başka bir kaynak seçin.");
     }
     // The worker's own sentence when it wrote one, not the JSON around it.
     let reason = error

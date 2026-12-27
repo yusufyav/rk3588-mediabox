@@ -47,6 +47,14 @@ pub struct SourceCaps {
     /// HDR film: measured on the Plus at 2160p23.976 on a 600 MHz input,
     /// `rgb` and ten bits asked, `YUYV10_1X20` on the wire.
     pub hdr10_ycbcr422: bool,
+    /// An HDR film goes out as HDR or in the wrong colours: this source's
+    /// planes read no PQ or HLG for an SDR display. A film the chosen size
+    /// cannot carry in HDR is then shown at a smaller one that can
+    /// (`mediabox_core::OutputOffer::hdr_content_mode`).
+    pub hdr_film_resizes: bool,
+    /// Character rates its clock cannot make, both ends excluded. The driver
+    /// sends a mode whose deep colour falls there at the next depth down.
+    pub tmds_gap_khz: Option<(u32, u32)>,
 }
 
 /// RK3588 HDMI TX under the vendor kernel this product runs: the link limits
@@ -327,6 +335,13 @@ impl SinkVideo {
                 need_khz,
                 max_khz: source.max_tmds_khz,
             });
+        }
+        if let Some((from, to)) = source.tmds_gap_khz
+            && bits > 8
+            && need_khz > from
+            && need_khz < to
+        {
+            return Some(Refusal::SourceGap { need_khz });
         }
         None
     }
