@@ -33,8 +33,9 @@ const IW: &str = "/usr/sbin/iw";
 const IP: &str = "/usr/sbin/ip";
 const RFKILL: &str = "/usr/sbin/rfkill";
 const NETPLAN: &str = "/usr/sbin/netplan";
-const NETPLAN_CONFIGURE: &str = "netplan-configure.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+const JOURNALCTL: &str = "/usr/bin/journalctl";
 const WPA_CLI: &str = "/usr/sbin/wpa_cli";
 const RESOLVECTL: &str = "/usr/bin/resolvectl";
 /// Where wpa_cli opens the socket the supplicant answers on: somewhere both
@@ -102,6 +103,8 @@ const LAST_SCAN_AGE: Duration = Duration::from_secs(10 * 60);
 async fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
+        // What ran out of its time (`run_within`) does not go on behind it.
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| format!("{program} çalıştırılamadı: {error}"))?;
@@ -141,12 +144,256 @@ async fn run_within(limit: Duration, program: &str, args: &[&str]) -> Result<Str
     }
 }
 
-/// netplan, whose errors quote the line of the file they are about: that
-/// line can be a key, and is neither shown nor logged.
-async fn netplan(args: &[&str]) -> Result<String, String> {
-    run_within(CONNECT_TIMEOUT, NETPLAN, args)
-        .await
-        .map_err(|_| "netplan ağ ayarlarını uygulayamadı".to_string())
+/// Whether this is netplan 1.2 or later. An RK3588 box and Debian 13 have 1.1.
+fn configures_by_service() -> bool {
+    Path::new("/usr/lib/systemd/system/netplan-configure.service").exists()
+}
+
+/// How netplan is run on the system's own files.
+///
+/// Up to 1.1 what it writes is written by its generator, in PID 1. From 1.2 on
+/// the command writes it itself, and this unit's file system is read-only
+/// where it does. Measured with 1.2.3 under this unit's settings: "cannot
+/// create directory /run/netplan: Read-only file system" for the first network
+/// of a box, and for the next ones the same of /run/udev/rules.d. So there it
+/// is run by systemd, as a unit of its own; its errors still come back here
+/// and not to the journal, where they would be with the lines they quote.
+///
+/// The unit has one name, so there is never a second beside it, and a limit of
+/// its own inside `limit`. That one runs from when it has started; what is late
+/// to start is ended by `netplan_by`.
+fn netplan_command(by_service: bool, args: &[&str], limit: Duration) -> (&'static str, Vec<String>) {
+    let args = args.iter().map(ToString::to_string);
+    if !by_service {
+        return (NETPLAN, args.collect());
+    }
+    let mut full: Vec<String> = ["--quiet", "--wait", "--pipe", "--collect"].map(String::from).into();
+    full.push(format!("--unit={NETPLAN_UNIT}"));
+    full.push(format!("--property=RuntimeMaxSec={}", limit.saturating_sub(NETPLAN_SPARE).as_secs()));
+    full.push("--property=TimeoutStopSec=2".into());
+    full.push(NETPLAN.into());
+    full.extend(args);
+    (SYSTEMD_RUN, full)
+}
+
+/// How long before the caller's limit the unit's own runs out: two seconds to
+/// stop when asked, and what systemd takes to say so.
+const NETPLAN_SPARE: Duration = Duration::from_secs(5);
+const NETPLAN_UNIT: &str = "mediabox-netplan.service";
+/// One netplan at a time, the wires' and the radio's: the second waits, and its
+/// time starts when the first is done.
+static NETPLAN_RUNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// netplan on the system's own files. `step` is what it was for, for the
+/// journal; what comes back is for the screen.
+async fn netplan(step: &str, args: &[&str]) -> Result<(), String> {
+    netplan_within(CONNECT_TIMEOUT, step, args).await
+}
+
+pub(crate) async fn netplan_within(limit: Duration, step: &str, args: &[&str]) -> Result<(), String> {
+    let by_service = configures_by_service();
+    let (program, full) = netplan_command(by_service, args, limit);
+    netplan_by(step, program, &full, limit, by_service).await
+}
+
+/// Comes back when netplan has ended, whichever way: what is put back after a
+/// failure is not written under one still running.
+async fn netplan_by(
+    step: &str,
+    program: &str,
+    args: &[String],
+    limit: Duration,
+    by_service: bool,
+) -> Result<(), String> {
+    let _alone = NETPLAN_RUNS.lock().await;
+    let within = if by_service { limit.saturating_sub(NETPLAN_SPARE) } else { limit };
+    let started = std::time::Instant::now();
+    let said = match output_within(limit, program, args).await {
+        Ok(Ok(output)) if output.status.success() => return Ok(()),
+        Ok(Ok(_)) if started.elapsed() >= within => format!("{} saniyede bitmedi", within.as_secs()),
+        Ok(Ok(output)) => {
+            let code = output.status.code().map_or("yok".to_string(), |code| code.to_string());
+            format!("çıkış kodu {code}: {}", netplan_said(&String::from_utf8_lossy(&output.stderr), &NETPLAN_DIRS.map(Path::new)))
+        }
+        Ok(Err(error)) => format!("çalıştırılamadı: {error}"),
+        Err(_) => format!("{} saniyede bitmedi", limit.as_secs()),
+    };
+    if by_service {
+        // Ending systemd-run does not end the unit. One that is gone already
+        // is an error to both, and what is wanted.
+        let _ = run_within(Duration::from_secs(5), SYSTEMCTL, &["kill", "-s", "KILL", NETPLAN_UNIT]).await;
+        let _ = run_within(Duration::from_secs(10), SYSTEMCTL, &["stop", NETPLAN_UNIT]).await;
+        let state = run_within(
+            Duration::from_secs(5),
+            SYSTEMCTL,
+            &["show", "-p", "ActiveState", "--value", NETPLAN_UNIT],
+        )
+        .await;
+        if let Some(state) = not_stopped(&state) {
+            eprintln!("mediaboxd-rs: {step}: {NETPLAN_UNIT} durduğu doğrulanamadı: {state}");
+        }
+    }
+    let verb = args.iter().find(|arg| matches!(arg.as_str(), "apply" | "generate")).map_or("", String::as_str);
+    eprintln!("mediaboxd-rs: {step}: netplan {verb} başarısız: {said}");
+    Err(format!("Ağ ayarları uygulanamadı: {}", netplan_reason(&said)))
+}
+
+/// What a unit's ActiveState says if it is not that the unit has stopped.
+fn not_stopped(state: &Result<String, String>) -> Option<&str> {
+    match state {
+        Ok(state) => Some(state.trim()).filter(|state| !matches!(*state, "inactive" | "failed")),
+        Err(error) => Some(error),
+    }
+}
+
+/// A command's output, or, at `limit`, its end and that of whatever it had
+/// started: netplan writes its files from a process of its own, which outlived
+/// it (measured) when only netplan was ended.
+async fn output_within(
+    limit: Duration,
+    program: &str,
+    args: &[String],
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    use std::process::Stdio;
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(error) => return Ok(Err(error)),
+    };
+    let group = child.id().and_then(|id| i32::try_from(id).ok());
+    let mut output = std::pin::pin!(child.wait_with_output());
+    let done = tokio::time::timeout(limit, &mut output).await;
+    if done.is_err() && let Some(group) = group {
+        // SAFETY: a plain system call. The group is the child's own, and its
+        // number is not free while the child is held here.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    done
+}
+
+/// What netplan wrote on its way out, fit for the journal.
+///
+/// It quotes what it could not take, in quotation marks or without, and the
+/// lines of the file around it: any of it can be a key. So none of its text is
+/// passed on. What is known by its form is said in words from here, a file by
+/// its name as the directory has it; of the rest, only how much there was.
+fn netplan_said(stderr: &str, dirs: &[&Path]) -> String {
+    let mut known: Vec<String> = Vec::new();
+    let mut unknown = 0;
+    for line in stderr.lines().map(str::trim) {
+        // "Permissions … are too open" and the like: not why it failed.
+        if !line.contains(char::is_alphanumeric) || line.contains("WARNING **") {
+            continue;
+        }
+        match netplan_line(line, dirs) {
+            Some(said) if known.contains(&said) => {}
+            Some(said) => known.push(said),
+            None => unknown += 1,
+        }
+    }
+    match (known.is_empty(), unknown) {
+        (false, _) => known.join(" | "),
+        (true, 0) => "neden bildirmedi".into(),
+        (true, lines) => format!("tanınmayan hata, {lines} satır"),
+    }
+}
+
+/// Where netplan reads its files from.
+const NETPLAN_DIRS: [&str; 3] = [NETPLAN_DIR, "/run/netplan", "/usr/lib/netplan"];
+
+/// One line of it, if it is one of those known.
+fn netplan_line(line: &str, dirs: &[&Path]) -> Option<String> {
+    // "/etc/netplan/x.yaml:8:1: Invalid YAML: …"
+    if let Some(kind) = ["Invalid YAML", "Error in network definition"]
+        .into_iter()
+        .find(|kind| line.contains(&format!(": {kind}: ")))
+    {
+        let place = line.split_once(".yaml:").and_then(|(path, rest)| {
+            let file = netplan_file(&format!("{path}.yaml"), dirs)?;
+            let row: u32 = rest.split(':').next()?.parse().ok()?;
+            Some(format!("{}:{row}: ", file.display()))
+        });
+        return Some(format!("{}{kind}", place.unwrap_or_default()));
+    }
+    if let Some(sign) = ["Read-only file system", "No space left on device", "Permission denied", "Operation not permitted"]
+        .into_iter()
+        .find(|sign| line.ends_with(sign))
+    {
+        // "ERROR: cannot create directory /run/netplan: Read-only …"
+        let place = ["ERROR: cannot create directory ", "ERROR: cannot create file "]
+            .into_iter()
+            .find_map(|before| line.strip_prefix(before))
+            .and_then(|rest| {
+                let path = Path::new("/").join(rest.split(':').next()?);
+                ["/run/netplan", "/run/udev/rules.d", "/run/systemd/network", "/run/systemd/system", "/run/systemd/generator.late"]
+                    .into_iter()
+                    .find(|dir| path.starts_with(dir))
+            });
+        return Some(place.map_or(sign.into(), |dir| format!("{dir}: {sign}")));
+    }
+    // "… Command '['udevadm', 'control', '--reload']' returned non-zero exit status 1."
+    if let Some(program) = ["udevadm", "systemctl", "networkctl"]
+        .into_iter()
+        .find(|program| line.contains(&format!("Command '['{program}'")))
+    {
+        return Some(format!("{program} komutu başarısız"));
+    }
+    if line.contains("systemctl daemon-reload call failed") {
+        return Some("systemctl komutu başarısız".into());
+    }
+    if line.starts_with("Failed to start transient service unit") {
+        return Some("geçici birim başlatılamadı".into());
+    }
+    None
+}
+
+/// The file netplan names, if there is one, as its directory has it. One on
+/// trial in the scratch directory is a copy of the one it is called after.
+fn netplan_file(said: &str, dirs: &[&Path]) -> Option<PathBuf> {
+    let said = Path::new(said.strip_prefix(ADOPT_SCRATCH).unwrap_or(said));
+    dirs.iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path == said)
+}
+
+/// "/etc/netplan/x.yaml:8:1: …" -> "x.yaml:8".
+fn yaml_place(line: &str) -> Option<String> {
+    let (before, after) = line.split_once(".yaml:")?;
+    let number: String = after.chars().take_while(char::is_ascii_digit).collect();
+    let name = before.rsplit('/').next()?;
+    (!number.is_empty()).then(|| format!("{name}.yaml:{number}"))
+}
+
+/// The same in a few words, for the screen.
+fn netplan_reason(said: &str) -> String {
+    if let Some(place) = yaml_place(said) {
+        return format!("ağ dosyasında hata var ({place})");
+    }
+    for (sign, words) in [
+        ("Invalid YAML", "ağ dosyasında hata var"),
+        ("Error in network definition", "ağ dosyasında hata var"),
+        ("Read-only file system", "sistem dosyaları salt okunur"),
+        ("No space left", "diskte yer yok"),
+        ("Permission denied", "izin yok"),
+        ("Operation not permitted", "izin yok"),
+        ("saniyede bitmedi", "zaman aşımı"),
+        ("çalıştırılamadı", "netplan çalıştırılamadı"),
+    ] {
+        if said.contains(sign) {
+            return words.into();
+        }
+    }
+    "ayrıntısı günlükte".into()
 }
 
 fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
@@ -823,7 +1070,16 @@ async fn rendered_alone(file: &Path, interface: &str) -> Result<Vec<Configured>,
     let name = file.file_name().ok_or("dosya adı yok")?;
     std::fs::copy(file, dir.join(name))
         .map_err(|error| format!("{} kopyalanamadı: {error}", file.display()))?;
-    let generated = netplan(&["generate", "--root-dir", ADOPT_SCRATCH]).await;
+    // Everything it writes is under the scratch directory: run from here on
+    // every version.
+    let generated = netplan_by(
+        "Wi-Fi dosyası devralınırken",
+        NETPLAN,
+        &["generate", "--root-dir", ADOPT_SCRATCH].map(String::from),
+        CONNECT_TIMEOUT,
+        false,
+    )
+    .await;
     let text = std::fs::read_to_string(root.join(format!("run/netplan/wpa-{interface}.conf")));
     // Key material: gone as soon as it has been read.
     let _ = std::fs::remove_dir_all(&root);
@@ -898,20 +1154,15 @@ async fn adopt_foreign(interface: &str) -> Result<(), String> {
 /// Read-only file system" -- but netplan's generator runs in PID 1 on a
 /// reload, which is exactly what `netplan apply` itself relies on.
 ///
-/// From 1.2 on the generator writes units alone, and what networkd and the
-/// supplicant read is written by a service: measured, a reload left both as
-/// they were.
-pub(crate) async fn regenerate() -> Result<(), String> {
-    run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["daemon-reload"]).await?;
+/// From 1.2 on the generator writes units alone, and a reload leaves what
+/// networkd and the supplicant read as it was; `netplan generate` writes both.
+/// Not a restart of netplan-configure.service, which writes them too: the
+/// supplicant's unit requires it and is restarted with it (measured, 1.2.3).
+async fn regenerate(step: &str) -> Result<(), String> {
     if configures_by_service() {
-        run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["restart", NETPLAN_CONFIGURE]).await?;
+        return netplan(step, &["generate"]).await;
     }
-    Ok(())
-}
-
-/// netplan 1.2 or later. An RK3588 box and Debian 13 have 1.1.
-pub(crate) fn configures_by_service() -> bool {
-    Path::new("/usr/lib/systemd/system").join(NETPLAN_CONFIGURE).exists()
+    run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["daemon-reload"]).await.map(|_| ())
 }
 
 /// One verb to the supplicant netplan started for this interface. It says
@@ -1075,11 +1326,14 @@ pub async fn wifi_connect(
         Ok(None) => {}
         Ok(Some(error)) | Err(error) => eprintln!("mediaboxd-rs: Wi-Fi açılırken: {error}"),
     }
-    if let Err(error) = netplan(&["apply"]).await {
+    let since = std::time::SystemTime::now();
+    if let Err(error) = netplan("Wi-Fi ağına katılırken", &["apply"]).await {
         // Put the remembered set back the way it was, so a failed attempt does
         // not leave a network the board will keep trying at every boot.
         return Err(restore(&interface, ssid, &networks, &probe, error).await);
     }
+
+    let early = early_supplicant(&interface).await;
 
     // Asked for this one, not whichever the supplicant would pick. Rejoining a
     // remembered network changes nothing on disk, so `apply` restarts nothing
@@ -1087,6 +1341,7 @@ pub async fn wifi_connect(
     // join". `select_network` sets the others aside for the attempt; they are
     // put back below whatever happens.
     let selected = select(&interface, ssid).await;
+    let asked = std::time::SystemTime::now();
 
     // Association and a lease, polled rather than assumed.
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
@@ -1110,10 +1365,190 @@ pub async fn wifi_connect(
         Err(false) => {
             // A key that did not work is not kept: the network goes back to
             // what it was -- unknown, or its old key.
-            let error = "Ağa bağlanılamadı — parola yanlış olabilir".to_string();
+            let failure = why_not_joined(&interface, ssid, since, asked, early.as_deref()).await;
+            eprintln!("mediaboxd-rs: Wi-Fi ağına katılma başarısız: {failure:?}");
+            let error = failure.words();
             Err(if unchanged { error } else { restore(&interface, ssid, &networks, &probe, error).await })
         }
     }
+}
+
+/// Why a network was not joined, by what the supplicant said.
+#[derive(Debug, Clone, PartialEq)]
+enum JoinFailure {
+    /// The network turned the key down.
+    WrongKey,
+    /// Turned down for something else, with the 802.11 status code if it gave
+    /// one.
+    Refused(Option<u32>),
+    /// A scan made after the failure, and that worked, does not have it.
+    NotSeen,
+    /// In the air, and nothing said why it was not joined.
+    Seen,
+    /// What is in the air could not be found out.
+    NotScanned,
+    /// No supplicant answers for this interface.
+    NoSupplicant,
+}
+
+impl JoinFailure {
+    fn words(&self) -> String {
+        match self {
+            Self::WrongKey => "Parola yanlış".into(),
+            Self::Refused(Some(code)) => format!("Ağ bağlantıyı reddetti (kod {code})"),
+            Self::Refused(None) => "Ağ bağlantıyı reddetti".into(),
+            Self::NotSeen => "Ağ görünmüyor — kapalı ya da kapsama dışında olabilir".into(),
+            Self::Seen => "Ağ görünüyor ama bağlantı kurulamadı".into(),
+            Self::NotScanned => "Ağa bağlanılamadı — çevredeki ağlar taranamadı".into(),
+            Self::NoSupplicant => "Ağa bağlanılamadı — Wi-Fi hizmeti yanıt vermiyor".into(),
+        }
+    }
+}
+
+/// The supplicant running now, by its number, if this is the only network the
+/// board has: whatever that one tries is what was asked for.
+async fn early_supplicant(interface: &str) -> Option<String> {
+    if known_networks(interface).len() != 1 {
+        return None;
+    }
+    let unit = format!("netplan-wpa-{interface}.service");
+    let pid = run_within(Duration::from_secs(5), SYSTEMCTL, &["show", "-p", "MainPID", "--value", &unit]).await.ok()?;
+    Some(pid.trim().to_string()).filter(|pid| !pid.is_empty() && pid != "0")
+}
+
+/// One line of `journalctl -o short-unix`: when, whose, what.
+fn journal_line(line: &str) -> Option<(f64, &str, &str)> {
+    let (at, rest) = line.split_once(' ')?;
+    let (_, rest) = rest.split_once(' ')?;
+    let (from, message) = rest.split_once(": ")?;
+    let pid = from.strip_prefix("wpa_supplicant[")?.strip_suffix(']')?;
+    Some((at.parse().ok()?, pid, message))
+}
+
+/// What the supplicant's lines say about one attempt, if they say why it
+/// failed. `asked` is when it had been told to go to this network.
+///
+/// It starts on its own before that, and with one network written down that is
+/// already the attempt: there, a wrong key counts from the first line of
+/// `early`, the supplicant `apply` left running. The one before it had the key
+/// before. Anything else said until then is about whichever network it tried.
+///
+/// A weak signal can lose the handshake too; WRONG_KEY is the supplicant's own
+/// word for it, and nothing short of that is called a wrong password.
+fn said_of_join(journal: &str, ssid: &str, asked: f64, early: Option<&str>) -> Option<JoinFailure> {
+    // Which network each access point was tried for.
+    let mut tried: BTreeMap<&str, String> = BTreeMap::new();
+    let mut refused = None;
+    for (at, pid, line) in journal.lines().filter_map(journal_line) {
+        let after = at >= asked;
+        let counts = after || early == Some(pid);
+        let code = || {
+            let (_, rest) = line.split_once("status_code=")?;
+            rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()
+        };
+        if let Some((_, rest)) = line
+            .split_once("Trying to authenticate with ")
+            .or_else(|| line.split_once("Trying to associate with "))
+        {
+            if let Some((bssid, rest)) = rest.split_once(" (SSID='")
+                && let Some((name, _)) = rest.rsplit_once("' freq=")
+            {
+                tried.insert(bssid, unescape_wpa(name));
+            }
+        } else if let Some((_, rest)) = line.split_once("CTRL-EVENT-SSID-TEMP-DISABLED ") {
+            let named = rest
+                .split_once("ssid=\"")
+                .and_then(|(_, rest)| rest.rsplit_once("\" auth_failures="));
+            let Some((name, rest)) = named else { continue };
+            if unescape_wpa(name) != ssid {
+                continue;
+            }
+            if counts && rest.contains("reason=WRONG_KEY") {
+                return Some(JoinFailure::WrongKey);
+            }
+            if after {
+                refused = refused.or(Some(None));
+            }
+        } else if let Some((_, rest)) = line
+            .split_once("CTRL-EVENT-AUTH-REJECT ")
+            .or_else(|| line.split_once("CTRL-EVENT-ASSOC-REJECT "))
+        {
+            let bssid = rest.split(' ').next().unwrap_or("");
+            let network = tried.get(bssid.strip_prefix("bssid=").unwrap_or(bssid));
+            if network.is_some_and(|name| name != ssid) {
+                continue;
+            }
+            // SAE's own check of the password: "challenge failure".
+            if counts && network.is_some() && rest.contains("auth_type=3 ") && code() == Some(15) {
+                return Some(JoinFailure::WrongKey);
+            }
+            if after {
+                refused = Some(code());
+            }
+        }
+    }
+    refused.map(JoinFailure::Refused)
+}
+
+/// Whether a network is in the air; `None` is "could not be found out". What
+/// the kernel holds is enough to say it is, and never that it is not: that
+/// takes a scan made now, by this name for one that does not announce itself.
+/// The supplicant scanning at the same moment answers EBUSY, so it is asked
+/// again while there is time.
+async fn in_the_air(interface: &str, ssid: &str) -> Option<bool> {
+    let held = run_within(Duration::from_secs(5), IW, &["dev", interface, "scan", "dump"]).await;
+    if heard(&held, ssid) == Some(true) {
+        return Some(true);
+    }
+    let scan = async {
+        loop {
+            if let Some(answer) = heard(&run(IW, &["dev", interface, "scan", "ssid", ssid]).await, ssid) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(SCAN_TIMEOUT, scan).await.ok()
+}
+
+/// The same of one scan's answer; one that failed or was cut short is none.
+fn heard(scan: &Result<String, String>, ssid: &str) -> Option<bool> {
+    let text = scan.as_ref().ok().filter(|text| !text.contains("scan aborted"))?;
+    Some(parse_scan(text).iter().any(|network| network.ssid == ssid))
+}
+
+async fn why_not_joined(
+    interface: &str,
+    ssid: &str,
+    since: std::time::SystemTime,
+    asked: std::time::SystemTime,
+    early: Option<&str>,
+) -> JoinFailure {
+    let seconds =
+        |at: std::time::SystemTime| at.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |at| at.as_secs_f64());
+    let unit = format!("netplan-wpa-{interface}.service");
+    let from = format!("@{:.6}", seconds(since));
+    let journal = run_within(
+        Duration::from_secs(5),
+        JOURNALCTL,
+        &["--quiet", "--no-pager", "-o", "short-unix", "-u", &unit, "--since", &from],
+    )
+    .await
+    .unwrap_or_else(|error| {
+        eprintln!("mediaboxd-rs: {unit} günlüğü okunamadı: {error}");
+        String::new()
+    });
+    if let Some(failure) = said_of_join(&journal, ssid, seconds(asked), early) {
+        return failure;
+    }
+    let air = in_the_air(interface, ssid).await;
+    if air == Some(false) {
+        return JoinFailure::NotSeen;
+    }
+    if live_id(interface, ssid).await.is_err() {
+        return JoinFailure::NoSupplicant;
+    }
+    if air.is_some() { JoinFailure::Seen } else { JoinFailure::NotScanned }
 }
 
 /// The supplicant told to go to this network now. Answers whether the other
@@ -1141,19 +1576,32 @@ async fn restore(
     error: String,
 ) -> String {
     let kept = keep_networks(&NetworkFiles::system(), interface, networks, hidden);
+    let back;
     if networks.contains_key(ssid) {
         // The old key back in the running supplicant too.
-        let _ = netplan(&["apply"]).await;
+        back = netplan("önceki Wi-Fi ağına dönülürken", &["apply"]).await;
     } else {
-        let _ = regenerate().await;
+        back = regenerate("önceki Wi-Fi ağına dönülürken").await;
         if let Ok(Some(id)) = live_id(interface, ssid).await {
             let _ = wpa(interface, &["remove_network", &id]).await;
         }
     }
-    match kept {
-        Ok(()) => error,
-        Err(kept) => format!("{error}; önceki ağ kaydına dönülemedi: {kept}"),
+    with_restore(error, kept, back)
+}
+
+/// Why a join failed, and what of the way back did too.
+fn with_restore(error: String, kept: Result<(), String>, back: Result<(), String>) -> String {
+    let mut said = error.clone();
+    if let Err(kept) = kept {
+        said.push_str(&format!("; önceki ağ kaydına dönülemedi: {kept}"));
     }
+    match back {
+        Ok(()) => {}
+        // For the same reason: said once.
+        Err(back) if back == error => said.push_str("; önceki ayar da geri yüklenemedi"),
+        Err(back) => said.push_str(&format!("; önceki ayar geri yüklenemedi: {back}")),
+    }
+    said
 }
 
 pub async fn wifi_forget(ssid: &str) -> Result<Value, String> {
@@ -1176,9 +1624,7 @@ pub async fn wifi_forget(ssid: &str) -> Result<Value, String> {
     probe.remove(ssid);
     keep_networks(&NetworkFiles::system(), &interface, &networks, &probe)?;
     // The next boot, and /run, without the network.
-    if let Err(error) = regenerate().await {
-        eprintln!("mediaboxd-rs: netplan yeniden üretilemedi: {error}");
-    }
+    let regenerated = regenerate("Wi-Fi ağı unutulurken").await;
     // And the running supplicant, without restarting it: `netplan apply`
     // restarts it, which drops the link the board is on -- seven seconds
     // measured -- even when the network being forgotten is another one. If it
@@ -1188,10 +1634,13 @@ pub async fn wifi_forget(ssid: &str) -> Result<Value, String> {
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    if live.is_err()
-        && let Err(error) = netplan(&["apply"]).await
-    {
-        return Err(format!("Ağ kayıttan silindi ama açık bağlantıdan çıkarılamadı; yeniden başlatınca çıkar: {error}"));
+    if live.is_err() {
+        // Writes what `regenerate` does, too.
+        if let Err(error) = netplan("Wi-Fi ağı unutulurken", &["apply"]).await {
+            return Err(format!("Ağ kayıttan silindi ama açık bağlantıdan çıkarılamadı; yeniden başlatınca çıkar: {error}"));
+        }
+    } else if let Err(error) = regenerated {
+        return Err(format!("Ağ kayıttan silindi ama sistemin ağ ayarları yenilenemedi: {error}"));
     }
     Ok(wifi_status().await)
 }
@@ -1247,7 +1696,7 @@ async fn switch_radio<F: Future<Output = Result<(), String>>>(
 
 pub async fn wifi_power(on: bool) -> Result<Value, String> {
     let _changing = CHANGING.lock().await;
-    let unkept = switch_radio(Path::new(WIFI_OFF), on, rfkill_wifi).await?;
+    let mut unkept = switch_radio(Path::new(WIFI_OFF), on, rfkill_wifi).await?;
     if on {
         if let Some(interface) = wifi_interface() {
             let _ = run(IP, &["link", "set", &interface, "up"]).await;
@@ -1257,8 +1706,10 @@ pub async fn wifi_power(on: bool) -> Result<Value, String> {
             if !networks.is_empty() {
                 keep_networks(&NetworkFiles::system(), &interface, &networks, &hidden_networks())?;
             }
-            if Path::new(NETPLAN_FILE).exists() {
-                let _ = netplan(&["apply"]).await;
+            if Path::new(NETPLAN_FILE).exists()
+                && let Err(error) = netplan("Wi-Fi açılırken", &["apply"]).await
+            {
+                unkept = unkept.or(Some(format!("Wi-Fi açıldı ama kayıtlı ağlara bağlanamıyor. {error}")));
             }
         }
     }
@@ -2095,6 +2546,222 @@ mod tests {
         // shown on a television or written to a journal.
         let error = derive_psk("net", "hunter2").await.unwrap_err();
         assert!(!error.contains("hunter2"));
+    }
+
+    /// 1.1 is run as it always was; 1.2 by systemd, outside this unit's
+    /// read-only file system, and ended before the caller gives up on it.
+    #[test]
+    fn netplan_is_run_where_it_can_write() {
+        for verb in ["apply", "generate"] {
+            for (limit, own) in [(35, "--property=RuntimeMaxSec=30"), (20, "--property=RuntimeMaxSec=15")] {
+                let limit = Duration::from_secs(limit);
+                assert_eq!(netplan_command(false, &[verb], limit), (NETPLAN, vec![verb.to_string()]));
+                let (program, args) = netplan_command(true, &[verb], limit);
+                assert_eq!(program, SYSTEMD_RUN);
+                assert_eq!(
+                    args,
+                    ["--quiet", "--wait", "--pipe", "--collect", "--unit=mediabox-netplan.service", own, "--property=TimeoutStopSec=2", NETPLAN, verb]
+                );
+            }
+        }
+    }
+
+    /// Real errors of netplan 1.2.3, the values in them replaced: what is
+    /// known by its form is said, and of the rest nothing but its length.
+    #[test]
+    fn a_netplan_error_says_why_and_carries_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("90-x.yaml"), "").unwrap();
+        let etc = dir.path().display();
+        for (stderr, logged, shown) in [
+            (
+                "ERROR: cannot create directory /run/netplan: Read-only file system\n".to_string(),
+                "/run/netplan: Read-only file system".to_string(),
+                "sistem dosyaları salt okunur",
+            ),
+            (
+                "ERROR: cannot create file run/udev/rules.d/90-netplan.rules: Failed to create file “/run/udev/rules.d/90-netplan.rules.YPZI13”: Read-only file system\n".into(),
+                "/run/udev/rules.d: Read-only file system".into(),
+                "sistem dosyaları salt okunur",
+            ),
+            // A path nobody here knows, and one under a known one.
+            ("ERROR: cannot create file /run/SECRET: Permission denied\n".into(), "Permission denied".into(), "izin yok"),
+            ("ERROR: cannot create file /run/netplan/SECRET: Permission denied\n".into(), "/run/netplan: Permission denied".into(), "izin yok"),
+            // The line of the file under it, and one the value went on in.
+            (
+                format!("{etc}/90-x.yaml:8:1: Invalid YAML: did not find expected ',' or ']':\n          password: [SECRET\n          SECRET\n^\n"),
+                format!("{etc}/90-x.yaml:8: Invalid YAML"),
+                "ağ dosyasında hata var (90-x.yaml:8)",
+            ),
+            // The copy on trial is said as the file it is of.
+            (
+                format!("{ADOPT_SCRATCH}{etc}/90-x.yaml:5:14: Error in network definition: invalid boolean value SECRET\n"),
+                format!("{etc}/90-x.yaml:5: Error in network definition"),
+                "ağ dosyasında hata var (90-x.yaml:5)",
+            ),
+            // No such file: neither its name nor its numbers.
+            (
+                format!("{etc}/SECRET.yaml:12345678:1: Invalid YAML: SECRET\n"),
+                "Invalid YAML".into(),
+                "ağ dosyasında hata var",
+            ),
+            (
+                format!("{etc}/90-x.yaml:SECRET:1: Invalid YAML: SECRET\n"),
+                "Invalid YAML".into(),
+                "ağ dosyasında hata var",
+            ),
+            // Short, not quoted, nowhere near the word for it.
+            (
+                "** (configure:1): WARNING **: too open\nERROR: X: SECRET is not a key\n   12345678\n  SECRET\n".into(),
+                "tanınmayan hata, 3 satır".into(),
+                "ayrıntısı günlükte",
+            ),
+            (
+                "Traceback (most recent call last):\n  File \"x\", line 1\nCalledProcessError: Command '['udevadm', 'SECRET']' returned non-zero exit status 12345678.\n".into(),
+                "udevadm komutu başarısız".into(),
+                "ayrıntısı günlükte",
+            ),
+            ("Command '['SECRET']' returned non-zero exit status 1.\n".into(), "tanınmayan hata, 1 satır".into(), "ayrıntısı günlükte"),
+            (String::new(), "neden bildirmedi".into(), "ayrıntısı günlükte"),
+        ] {
+            let said = netplan_said(&stderr, &[dir.path()]);
+            assert_eq!(said, logged);
+            assert_eq!(netplan_reason(&said), shown);
+            assert!(!said.contains("SECRET") && !said.contains("12345678"));
+        }
+    }
+
+    #[test]
+    fn a_unit_is_stopped_only_when_systemd_says_so() {
+        for state in ["inactive\n", "failed\n"] {
+            assert_eq!(not_stopped(&Ok(state.into())), None);
+        }
+        for state in ["active", "activating", "deactivating"] {
+            assert_eq!(not_stopped(&Ok(format!("{state}\n"))), Some(state));
+        }
+        assert_eq!(not_stopped(&Err("systemctl zaman aşımına uğradı".into())), Some("systemctl zaman aşımına uğradı"));
+    }
+
+    /// The wires' netplan and the radio's, asked for together: one name for
+    /// both, so one after the other.
+    #[tokio::test]
+    async fn two_netplans_do_not_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        let script = ["-c".to_string(), format!("mkdir {0} && sleep 0.2 && rmdir {0}", held.display())];
+        let limit = Duration::from_secs(5);
+        let run = || netplan_by("deneme", "/bin/sh", &script, limit, false);
+        assert_eq!(tokio::join!(run(), run()), (Ok(()), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn a_netplan_that_cannot_be_run_or_does_not_end_is_said_so() {
+        let limit = Duration::from_millis(300);
+        let error = netplan_by("deneme", "/nonexistent/netplan", &[], limit, false).await.unwrap_err();
+        assert_eq!(error, "Ağ ayarları uygulanamadı: netplan çalıştırılamadı");
+
+        // And neither it nor what it started is left running.
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let script = ["-c".to_string(), format!("(sleep 1; touch {}) & wait", late.display())];
+        let error = netplan_by("deneme", "/bin/sh", &script, limit, false).await.unwrap_err();
+        assert_eq!(error, "Ağ ayarları uygulanamadı: zaman aşımı");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!late.exists());
+    }
+
+    /// The supplicant's lines as `-o short-unix` gives them: (when, pid, line).
+    fn journal(lines: &[(u32, u32, &str)]) -> String {
+        lines.iter().map(|(at, pid, line)| format!("{at}.250000 eq14 wpa_supplicant[{pid}]: wlo1: {line}\n")).collect()
+    }
+
+    #[test]
+    fn a_wrong_password_is_only_said_when_the_supplicant_says_it() {
+        // Asked for at 100; what `apply` started is 7, what it stopped is 6.
+        let why = |lines: &[(u32, u32, &str)]| said_of_join(&journal(lines), "Yu Ağ", 100.0, Some("7"));
+        let of_many = |lines: &[(u32, u32, &str)]| said_of_join(&journal(lines), "Yu Ağ", 100.0, None);
+        let ours = r#"CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid="Yu A\xc4\x9f" auth_failures=1 duration=10 reason=WRONG_KEY"#;
+        let theirs = r#"CTRL-EVENT-SSID-TEMP-DISABLED id=1 ssid="cafe" auth_failures=1 duration=10 reason=WRONG_KEY"#;
+        let failed = r#"CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid="Yu A\xc4\x9f" auth_failures=1 duration=10 reason=CONN_FAILED"#;
+        assert_eq!(why(&[(101, 7, ours)]), Some(JoinFailure::WrongKey));
+        // The only network: tried, and turned down, before it was asked for.
+        assert_eq!(why(&[(99, 7, ours), (101, 7, "CTRL-EVENT-SCAN-STARTED ")]), Some(JoinFailure::WrongKey));
+        // The key before this one, in the supplicant before this one.
+        assert_eq!(why(&[(98, 6, ours), (99, 7, "CTRL-EVENT-SCAN-STARTED ")]), None);
+        // Even with nothing yet from the new one.
+        assert_eq!(why(&[(99, 6, ours)]), None);
+        // One of several: only once it was asked for.
+        assert_eq!(of_many(&[(99, 7, ours)]), None);
+        assert_eq!(of_many(&[(99, 7, ours), (101, 7, ours)]), Some(JoinFailure::WrongKey));
+        assert_eq!(why(&[(101, 7, theirs)]), None);
+        assert_eq!(why(&[(101, 7, failed)]), Some(JoinFailure::Refused(None)));
+        assert_eq!(why(&[(99, 7, failed)]), None);
+        assert_eq!(why(&[]), None);
+
+        // A refusal names the access point; whose it is, the line before says.
+        let sae = "CTRL-EVENT-AUTH-REJECT 02:00:00:00:00:01 auth_type=3 auth_transaction=2 status_code=15";
+        let try_ours = r"SME: Trying to authenticate with 02:00:00:00:00:01 (SSID='Yu A\xc4\x9f' freq=5180 MHz)";
+        let try_theirs = "SME: Trying to authenticate with 02:00:00:00:00:01 (SSID='cafe' freq=5180 MHz)";
+        assert_eq!(why(&[(101, 7, try_ours), (102, 7, sae)]), Some(JoinFailure::WrongKey));
+        assert_eq!(why(&[(98, 7, try_ours), (99, 7, sae)]), Some(JoinFailure::WrongKey));
+        assert_eq!(of_many(&[(98, 7, try_ours), (99, 7, sae)]), None);
+        assert_eq!(why(&[(101, 7, try_theirs), (102, 7, sae)]), None);
+        assert_eq!(why(&[(101, 7, sae)]), Some(JoinFailure::Refused(Some(15))));
+        assert_eq!(why(&[(99, 7, sae)]), None);
+        let full = "CTRL-EVENT-ASSOC-REJECT bssid=02:00:00:00:00:01 status_code=17";
+        assert_eq!(why(&[(101, 7, try_ours), (102, 7, full), (103, 7, failed)]), Some(JoinFailure::Refused(Some(17))));
+        assert_eq!(why(&[(101, 7, try_theirs), (102, 7, full)]), None);
+
+        for failure in [
+            JoinFailure::Refused(Some(17)),
+            JoinFailure::NotSeen,
+            JoinFailure::Seen,
+            JoinFailure::NotScanned,
+            JoinFailure::NoSupplicant,
+        ] {
+            assert!(!failure.words().contains("arola"), "{failure:?}");
+        }
+    }
+
+    /// Not on the list is one thing, no list another.
+    #[test]
+    fn a_scan_that_failed_does_not_say_a_network_is_gone() {
+        let scan = |ssid: &str| Ok(format!("BSS 02:00:00:00:00:01(on wlo1)\n\tfreq: 5180.0\n\tsignal: -50.00 dBm\n\tSSID: {ssid}\n"));
+        assert_eq!(heard(&scan("home"), "home"), Some(true));
+        assert_eq!(heard(&scan("cafe"), "home"), Some(false));
+        assert_eq!(heard(&Ok(String::new()), "home"), Some(false));
+        assert_eq!(heard(&Err("Device or resource busy".into()), "home"), None);
+        assert_eq!(heard(&Ok("scan aborted!\n".into()), "home"), None);
+    }
+
+    #[test]
+    fn a_way_back_that_failed_is_said() {
+        let failed = |why: &str| Err(why.to_string());
+        let said = |kept, back| with_restore("Parola yanlış".into(), kept, back);
+        assert_eq!(said(Ok(()), Ok(())), "Parola yanlış");
+        assert_eq!(said(Ok(()), failed("zaman aşımı")), "Parola yanlış; önceki ayar geri yüklenemedi: zaman aşımı");
+        assert_eq!(said(Ok(()), failed("Parola yanlış")), "Parola yanlış; önceki ayar da geri yüklenemedi");
+        assert_eq!(
+            said(failed("disk"), failed("ağ")),
+            "Parola yanlış; önceki ağ kaydına dönülemedi: disk; önceki ayar geri yüklenemedi: ağ"
+        );
+    }
+
+    /// The first network makes netplan's file, the second joins it there.
+    #[test]
+    fn a_second_network_is_written_beside_the_first() {
+        let key = |digit: &str| digit.repeat(64);
+        let mut networks = BTreeMap::from([("first".to_string(), key("1"))]);
+        let one = netplan_yaml("wlo1", &networks, &BTreeSet::new()).unwrap();
+        networks.insert("second".into(), key("2"));
+        let two = netplan_yaml("wlo1", &networks, &BTreeSet::new()).unwrap();
+        assert!(!one.contains("second"));
+        assert!(two.starts_with(&one), "{two}");
+        assert!(two.ends_with(&format!("        \"second\":\n          password: \"{}\"\n", key("2"))));
+        for yaml in [&one, &two] {
+            assert!(wifi_only(yaml, "wlo1"));
+            assert_eq!(yaml.matches("    wlo1:\n").count(), 1);
+        }
     }
 
     /// The list, the hidden ones and netplan's file: whichever of the three

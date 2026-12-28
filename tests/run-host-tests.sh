@@ -1276,6 +1276,33 @@ check "Wi-Fi off, no interface yet: still blocked before Bluetooth" "$(grep rfki
   "rfkill unblock wifi|rfkill block wifi|rfkill unblock bluetooth|"
 rm -rf "$wl"
 
+echo "-- the Arch install takes a radio nobody has, and no other"
+ar="$(mktemp -d)"; mkdir -p "$ar/bin" "$ar/net/wlo1/phy80211" "$ar/run"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nfor unit; do :; done\ngrep -qxF "$unit" "%s/held"\n' "$ar" >"$ar/bin/systemctl"; chmod +x "$ar/bin/systemctl"
+sed -e "s#/sys/class/net#$ar/net#g" -e "s#/run/netplan#$ar/run#g" "$here/scripts/intel/on-box-arch.sh" >"$ar/arch.sh"
+arch_radio() { PATH="$ar/bin:$PATH" bash -euc '. "$0"; network_known 2>&1 && echo taken || true' "$ar/arch.sh"; }
+: >"$ar/held"; echo down >"$ar/net/wlo1/operstate"
+check "a radio with no network yet is taken" "$(arch_radio)" "taken"
+echo iwd.service >"$ar/held"
+contains "one iwd has is not" "$(arch_radio)" 'but has iwd.service; nothing was changed'
+echo "wpa_supplicant@wlo1.service" >"$ar/held"
+contains "nor one with a supplicant of its own" "$(arch_radio)" 'but has wpa_supplicant@wlo1.service'
+: >"$ar/held"; echo up >"$ar/net/wlo1/operstate"
+lacks "nor one on somebody's network" "$(arch_radio)" 'taken'
+echo x >"$ar/run/wpa-wlo1.conf"
+check "one on netplan's network is" "$(arch_radio)" "taken"
+mv "$ar/net/wlo1" "$ar/net/wifi0"
+contains "a name the product does not look for is refused" "$(arch_radio)" 'called wifi0'
+for state in enabled enabled-runtime disabled; do
+  printf '#!/bin/sh\necho %s\n[ %s != disabled ]\n' "$state" "$state" >"$ar/bin/systemctl"
+  rm -rf "$ar/keep"; mkdir "$ar/keep"
+  PATH="$ar/bin:$PATH" bash -euc '. "$0"; network_keep "$1"' "$ar/arch.sh" "$ar/keep"
+  check "netplan's service $state before the install" "$(ls "$ar/keep")" \
+    "$([ "$state" = enabled ] || echo netplan-configure-off)"
+done
+rm -rf "$ar"
+
 echo "-- fan boot configuration"
 fs="$(mktemp -d)"
 fan_board() {

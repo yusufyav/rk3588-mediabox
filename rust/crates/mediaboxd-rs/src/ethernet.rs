@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 use mediabox_core::{ETHERNET_TRIAL_SECONDS, EthernetConfig, EthernetPort, EthernetStatus, EthernetTrial};
 use tokio::process::Command;
 
-const NETPLAN: &str = "/usr/sbin/netplan";
 const NETWORKCTL: &str = "/usr/bin/networkctl";
 const IP: &str = "/usr/sbin/ip";
 
@@ -80,9 +79,13 @@ struct Trial {
     interface: String,
     config: EthernetConfig,
     previous: EthernetConfig,
-    deadline: Instant,
+    /// When it is taken back. None until it is on the port: until then it is
+    /// nobody's to see, keep or take back, and no other is begun.
+    deadline: Option<Instant>,
     id: u64,
 }
+
+const APPLYING: &str = "Ağ ayarı hâlâ uygulanıyor; bitmesini bekleyin.";
 
 #[derive(Default)]
 struct State {
@@ -95,6 +98,9 @@ pub struct Ethernet {
     paths: EthernetPaths,
     /// False in the tests: files are written and nothing is run.
     commands: bool,
+    /// Held by a test to have `apply` still under way.
+    #[cfg(test)]
+    applying: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -114,6 +120,8 @@ impl Ethernet {
         Arc::new(Self {
             paths,
             commands,
+            #[cfg(test)]
+            applying: Default::default(),
             state: Mutex::new(State {
                 kept,
                 ..Default::default()
@@ -184,15 +192,14 @@ impl Ethernet {
                     }
                 })
                 .collect(),
-            trial: state.trial.as_ref().map(|trial| EthernetTrial {
-                interface: trial.interface.clone(),
-                config: trial.config.clone(),
-                previous: trial.previous.clone(),
-                seconds_left: trial
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs_f32()
-                    .ceil() as u32,
+            trial: state.trial.as_ref().and_then(|trial| {
+                let left = trial.deadline?.saturating_duration_since(Instant::now());
+                Some(EthernetTrial {
+                    interface: trial.interface.clone(),
+                    config: trial.config.clone(),
+                    previous: trial.previous.clone(),
+                    seconds_left: left.as_secs_f32().ceil() as u32,
+                })
             }),
             error: None,
         }
@@ -210,6 +217,9 @@ impl Ethernet {
         config.validate()?;
         let (id, text) = {
             let mut state = self.state();
+            if state.trial.as_ref().is_some_and(|trial| trial.deadline.is_none()) {
+                return Err(APPLYING.into());
+            }
             if let Some(trial) = &state.trial
                 && trial.interface != interface
             {
@@ -232,7 +242,7 @@ impl Ethernet {
                 interface: interface.to_string(),
                 config,
                 previous,
-                deadline: Instant::now() + Duration::from_secs(ETHERNET_TRIAL_SECONDS.into()),
+                deadline: None,
                 id,
             });
             (id, render(&with))
@@ -247,14 +257,21 @@ impl Ethernet {
         if let Err(error) = applied {
             // Nothing half-done is left behind: the trial goes, and whatever
             // did make it to networkd is put back.
-            self.state().trial = None;
             let _ = std::fs::remove_file(&self.paths.trial);
             let _ = self.apply(Some(interface)).await;
+            self.state().trial = None;
             return Err(error);
+        }
+        // Its time starts here, for the screen and for the clock below:
+        // netplan may have waited for the radio's.
+        let time = Duration::from_secs(ETHERNET_TRIAL_SECONDS.into());
+        match self.state().trial.as_mut() {
+            Some(trial) if trial.id == id => trial.deadline = Some(Instant::now() + time),
+            _ => return Err("Ağ ayarı uygulanırken geri alındı.".into()),
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(ETHERNET_TRIAL_SECONDS.into())).await;
+            tokio::time::sleep(time).await;
             this.take_back(Some(id), true).await;
         });
         Ok(self.status())
@@ -265,8 +282,8 @@ impl Ethernet {
     pub async fn keep(&self) -> Result<EthernetStatus, String> {
         let text = {
             let mut state = self.state();
-            let Some(trial) = state.trial.take() else {
-                return Err("Onay bekleyen bir ağ ayarı yok.".into());
+            let Some(trial) = state.trial.take_if(|trial| trial.deadline.is_some()) else {
+                return Err(nothing_to_answer(&state));
             };
             let mut kept = state.kept.clone();
             set(&mut kept, &trial.interface, trial.config.clone());
@@ -287,21 +304,21 @@ impl Ethernet {
 
     pub async fn revert(&self) -> Result<EthernetStatus, String> {
         if !self.take_back(None, false).await {
-            return Err("Onay bekleyen bir ağ ayarı yok.".into());
+            return Err(nothing_to_answer(&self.state()));
         }
         Ok(self.status())
     }
 
-    /// End the trial `id` (or whichever is running): the /run file goes and
+    /// End the trial `id` (or whichever is on its port): the /run file goes and
     /// the port is given back what was kept.
     async fn take_back(&self, id: Option<u64>, timed_out: bool) -> bool {
         let interface = {
             let mut state = self.state();
-            match &state.trial {
-                Some(trial) if id.is_none_or(|id| trial.id == id) => {}
-                _ => return false,
+            let ours = |trial: &mut Trial| trial.deadline.is_some() && id.is_none_or(|id| trial.id == id);
+            match state.trial.take_if(ours) {
+                Some(trial) => trial.interface,
+                None => return false,
             }
-            state.trial.take().expect("checked above").interface
         };
         if let Err(error) = remove_if_there(&self.paths.trial) {
             eprintln!("mediaboxd-rs: {error}");
@@ -318,20 +335,23 @@ impl Ethernet {
     /// Render and hand to networkd: generate, reload, and reconfigure the
     /// port that changed.
     async fn apply(&self, interface: Option<&str>) -> Result<(), String> {
+        #[cfg(test)]
+        let _done = self.applying.lock().await;
         if !self.commands {
             return Ok(());
         }
-        if crate::wireless::configures_by_service() {
-            crate::wireless::regenerate().await?;
-        } else {
-            run(NETPLAN, &["generate"]).await?;
-        }
+        crate::wireless::netplan_within(COMMAND_TIMEOUT, "kablolu ağ ayarlanırken", &["generate"]).await?;
         run(NETWORKCTL, &["reload"]).await?;
         if let Some(interface) = interface {
             run(NETWORKCTL, &["reconfigure", interface]).await?;
         }
         Ok(())
     }
+}
+
+/// Why there is no trial to keep or take back.
+fn nothing_to_answer(state: &State) -> String {
+    if state.trial.is_some() { APPLYING } else { "Onay bekleyen bir ağ ayarı yok." }.into()
 }
 
 fn set(configs: &mut BTreeMap<String, EthernetConfig>, interface: &str, config: EthernetConfig) {
@@ -584,6 +604,48 @@ mod tests {
         }
         assert!(ethernet.status().trial.is_none());
         assert!(!paths.trial.exists());
+    }
+
+    /// Until the address is on the port there is nothing to answer, whoever
+    /// asks; from then on the whole time is there, to see and to use.
+    #[tokio::test(start_paused = true)]
+    async fn a_trial_is_there_once_it_is_applied() {
+        let (dir, ethernet) = board();
+        let paths = EthernetPaths::under(dir.path());
+        let under_way = ethernet.applying.lock().await;
+        let this = Arc::clone(&ethernet);
+        let trying = tokio::spawn(async move { this.try_config("end0", fixed()).await });
+        // Longer than a trial has: netplan waited.
+        tokio::time::sleep(Duration::from_secs(2 * u64::from(ETHERNET_TRIAL_SECONDS))).await;
+        assert!(paths.trial.exists() && !trying.is_finished());
+        assert!(ethernet.status().trial.is_none());
+        assert_eq!(ethernet.keep().await.unwrap_err(), APPLYING);
+        assert_eq!(ethernet.revert().await.unwrap_err(), APPLYING);
+        for port in ["end0", "end1"] {
+            assert_eq!(ethernet.try_config(port, fixed()).await.unwrap_err(), APPLYING);
+        }
+        assert!(!paths.kept.exists() && !paths.state.exists());
+
+        drop(under_way);
+        let trial = trying.await.unwrap().unwrap().trial.expect("on trial");
+        assert_eq!((trial.interface.as_str(), trial.seconds_left), ("end0", ETHERNET_TRIAL_SECONDS));
+        tokio::time::sleep(Duration::from_secs(u64::from(ETHERNET_TRIAL_SECONDS) - 1)).await;
+        assert!(ethernet.status().trial.is_some(), "its whole time");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(ethernet.status().trial.is_none());
+        assert!(!paths.trial.exists());
+    }
+
+    /// One that could not be put on the port leaves the next one free to try.
+    #[tokio::test]
+    async fn a_trial_that_was_not_applied_is_gone() {
+        let (dir, ethernet) = board();
+        // Where its file goes there is a directory.
+        let trial = EthernetPaths::under(dir.path()).trial;
+        std::fs::create_dir_all(trial.join("x")).unwrap();
+        assert_ne!(ethernet.try_config("end0", fixed()).await.unwrap_err(), APPLYING);
+        std::fs::remove_dir_all(&trial).unwrap();
+        assert!(ethernet.try_config("end1", fixed()).await.unwrap().trial.is_some());
     }
 
     /// DHCP on trial for a port that was kept static still needs a file
