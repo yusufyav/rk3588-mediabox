@@ -613,6 +613,34 @@ fn say_wire(mode: &control::Mode, wire: &control::Mode) {
     }
 }
 
+/// Whether a commit failed for what passes, and not for what was asked: said of
+/// a commit only asked about (`TEST_ONLY`) and of one made alike.
+pub(crate) fn passing(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EINTR | libc::EAGAIN | libc::ENOMEM))
+}
+
+/// How often a commit that failed for what passes is made again, and after how
+/// long. The last answer then stands, whatever it is.
+const PASSING_AGAIN: u32 = 4;
+pub(crate) const PASSING_PAUSE: Duration = Duration::from_millis(20);
+
+/// A commit for a film whose mode is left if it is refused (`FilmModes`), or the
+/// question whether it would be (`TEST_ONLY`): made again, a few times, where it
+/// failed for what passes.
+pub(crate) fn commit_through(pause: Duration, mut commit: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut left = PASSING_AGAIN;
+    loop {
+        match commit() {
+            Err(error) if left > 0 && passing(&error) => {
+                eprintln!("mediabox-tv.platform the commit is made again: {error}");
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// One commit for this vblank: the interface's frame (`ui`, on its plane) if
 /// there is one, the waiting film frame if there is one, or both.
 /// Nonblocking, with an event when the vblank has passed; nothing else is
@@ -644,15 +672,25 @@ fn commit_on_stage(
     if let Some(property) = s.out_fence {
         request.add_raw_property(crtc.into(), property, fence_at);
     }
-    let committed = kms.atomic_commit(flags, request);
+    // The first frame of a film refused is its mode refused.
+    let first = s.film_curve && staged.is_some() && !s.sink.showing();
+    let committed = if first {
+        match kms.atomic_commit(flags, request.clone()) {
+            Err(e) if passing(&e) && e.raw_os_error() != Some(libc::EBUSY) => {
+                commit_through(PASSING_PAUSE, || kms.atomic_commit(flags, request.clone()))
+            }
+            answer => answer,
+        }
+    } else {
+        kms.atomic_commit(flags, request)
+    };
     // Busy is not a refusal of the film's frame: it stays, for the next try.
     if s.out_fence.is_some() && committed.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY)) {
         return Err(CommitError::Busy);
     }
     let mut film = None;
     if let Some(part) = staged {
-        let error = committed.as_ref().err().map(ToString::to_string);
-        film = s.sink.settle(&s.video, part, error.as_deref().map_or(Ok(()), Err));
+        film = s.sink.settle(&s.video, part, committed.as_ref().copied());
     }
     let committed = match (committed, staged, ui) {
         (Ok(()), _, _) => Ok(staged),
@@ -1170,6 +1208,10 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                         }
                     }
                 }
+                if s.film_curve && s.sink.frame_refused() {
+                    // The interface finds the film another mode.
+                    let _ = slint::invoke_from_event_loop(|| {});
+                }
             } else if s.busy_until.take().is_some() {
                 // Nothing left to try again.
                 s.stuck_since = None;
@@ -1502,6 +1544,72 @@ struct Switch {
     previous_setting: (mediabox_core::OutputSetting, Option<u64>),
     previous_generation: u64,
     resized: bool,
+    /// For a film: refused, it is the film's next mode that is tried.
+    film: bool,
+}
+
+/// Why a film is not shown whose frame no mode takes, in the viewer's words;
+/// what the frame was follows it.
+const NO_FILM_MODE: &str = "bağlı ekranın hiçbir kipi filmin görüntüsünü almıyor";
+
+/// A film's modes, as the daemon sent them, and how far they are gone through.
+struct Asking {
+    /// The daemon's number for them: what is said of them says it.
+    asked: u64,
+    /// The process id of the film's player, once it has been seen.
+    player: Option<u32>,
+    modes: mediabox_core::FilmModes,
+    /// The driver is still to be asked whether the film goes up where the
+    /// display is: an `Apply` comes with them only where it is to change.
+    due: bool,
+    /// None of them takes the film, and that has been said.
+    over: bool,
+    /// The last error that left one of them without being an answer about it
+    /// (`passing`), however often the commit was made again.
+    unanswered: Option<String>,
+}
+
+/// A film's modes as they came, and the daemon's number for them.
+type NumberedModes = (u64, Vec<mediabox_core::TimingKey>);
+
+impl Asking {
+    fn new(asked: u64, modes: Vec<mediabox_core::TimingKey>) -> Self {
+        Self { asked, player: None, modes: mediabox_core::FilmModes::new(modes), due: true, over: false, unanswered: None }
+    }
+
+    /// Whether they are the film's that `player` (0: none is there) plays. The
+    /// first one seen with them is theirs; another's film has its own coming.
+    fn is_of(&mut self, player: u32) -> bool {
+        player == 0 || *self.player.get_or_insert(player) == player
+    }
+}
+
+/// Why a film goes up at none of its modes, in the viewer's words. That no mode
+/// takes it is said only where each was answered for: `unanswered` is the error
+/// that was no answer, `frame` what the film's frame was.
+fn no_mode_why(unanswered: Option<&str>, frame: Option<&str>) -> String {
+    match (unanswered, frame) {
+        (Some(error), _) => format!("ekran filmin kipine geçirilemedi ({error})"),
+        (None, Some(frame)) => format!("{NO_FILM_MODE} ({frame})"),
+        (None, None) => NO_FILM_MODE.into(),
+    }
+}
+
+/// What becomes of a film whose mode was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterRefusal {
+    /// It was not one of the film's modes.
+    NotTheFilms,
+    Next,
+    Nowhere,
+}
+
+/// What the driver says of a film and its modes (`SplitDisplay::film_mode`).
+enum FilmGoes {
+    /// It was not asked: there is no film, no frame of it, or no list.
+    Unasked,
+    To(mediabox_core::TimingKey),
+    Nowhere,
 }
 
 struct SplitDisplay {
@@ -1606,6 +1714,9 @@ struct SplitDisplay {
     wire_bits: Cell<Option<u8>>,
     /// The curve the frame now drawn is in (`curve::Pass`).
     drawn_curve: Cell<Option<crate::curve::Curve>>,
+    /// The modes the film may go up at (`film_mode`); only with
+    /// `interface_in_film_curve`, as nothing sends them elsewhere.
+    film_modes: RefCell<Option<Asking>>,
 }
 
 impl SplitDisplay {
@@ -1949,6 +2060,9 @@ impl SplitDisplay {
         if !stack.veil {
             sink.without_veil();
         }
+        if stack.interface_in_film_curve {
+            sink.keep_refused();
+        }
         eprintln!("mediabox-tv.video listening on {socket}");
 
         if let Some(offer) = &offer
@@ -2069,6 +2183,7 @@ impl SplitDisplay {
             film_over: Cell::new(None),
             wire_bits: Cell::new(None),
             drawn_curve: Cell::new(None),
+            film_modes: RefCell::new(None),
             gbm_device,
             gbm_surface: RefCell::new(gbm_surface),
             generation: Cell::new(0),
@@ -2243,32 +2358,8 @@ impl SplitDisplay {
             }
         }
 
-        let dma_buf = bo
-            .fd_for_plane(0)
-            .map_err(|e| format!("export GBM BO as dma-buf: {e}"))?;
-        let imported_handle = self
-            .kms
-            .prime_fd_to_buffer(dma_buf.as_fd())
-            .map_err(|e| format!("DRM_IOCTL_PRIME_FD_TO_HANDLE(display device): {e}"))?;
-        let plane = ImportedPlane {
-            handle: imported_handle,
-            size: (bo.width(), bo.height()),
-            pitch: bo.stride_for_plane(0),
-            offset: bo.offset(0),
-            modifier: bo.modifier(),
-        };
-        let flags = if plane.modifier().is_some() {
-            control::FbCmd2Flags::MODIFIERS
-        } else {
-            control::FbCmd2Flags::empty()
-        };
-        let framebuffer = match self.kms.add_planar_framebuffer(&plane, flags) {
-            Ok(fb) => fb,
-            Err(e) => {
-                let _ = self.kms.close_buffer(imported_handle);
-                return Err(format!("DRM_IOCTL_MODE_ADDFB2(PRIME buffer): {e}").into());
-            }
-        };
+        let made = self.scanout_of(&bo)?;
+        let framebuffer = made.framebuffer;
 
         let imports = {
             let mut state = self.presentation.borrow_mut();
@@ -2298,26 +2389,53 @@ impl SplitDisplay {
             return Ok(PresentedFrame {
                 framebuffer,
                 _bo: bo,
-                _uncached: Some(Scanout {
-                    kms: self.kms.clone(),
-                    framebuffer,
-                    imported_handle,
-                    _dma_buf: dma_buf,
-                }),
+                _uncached: Some(made),
             });
         }
 
-        bo.set_userdata(Scanout {
-            kms: self.kms.clone(),
-            framebuffer,
-            imported_handle,
-            _dma_buf: dma_buf,
-        });
+        bo.set_userdata(made);
 
         Ok(PresentedFrame {
             framebuffer,
             _bo: bo,
             _uncached: None,
+        })
+    }
+
+    /// A buffer the display can show: exported, imported there, given a
+    /// framebuffer.
+    fn scanout_of<T: 'static>(&self, bo: &gbm::BufferObject<T>) -> Result<Scanout, String> {
+        let dma_buf = bo
+            .fd_for_plane(0)
+            .map_err(|e| format!("export GBM BO as dma-buf: {e}"))?;
+        let imported_handle = self
+            .kms
+            .prime_fd_to_buffer(dma_buf.as_fd())
+            .map_err(|e| format!("DRM_IOCTL_PRIME_FD_TO_HANDLE(display device): {e}"))?;
+        let plane = ImportedPlane {
+            handle: imported_handle,
+            size: (bo.width(), bo.height()),
+            pitch: bo.stride_for_plane(0),
+            offset: bo.offset(0),
+            modifier: bo.modifier(),
+        };
+        let flags = if plane.modifier().is_some() {
+            control::FbCmd2Flags::MODIFIERS
+        } else {
+            control::FbCmd2Flags::empty()
+        };
+        let framebuffer = match self.kms.add_planar_framebuffer(&plane, flags) {
+            Ok(fb) => fb,
+            Err(e) => {
+                let _ = self.kms.close_buffer(imported_handle);
+                return Err(format!("DRM_IOCTL_MODE_ADDFB2(PRIME buffer): {e}"));
+            }
+        };
+        Ok(Scanout {
+            kms: self.kms.clone(),
+            framebuffer,
+            imported_handle,
+            _dma_buf: dma_buf,
         })
     }
 
@@ -2731,9 +2849,14 @@ impl SplitDisplay {
                 }
             }
             self.film_over.set(None);
+            // One that is not to be shown has no colours on the wire either.
+            if film.is_some() && self.film_is_refused() {
+                return;
+            }
             if self.presentation.borrow().current.is_some() {
                 let setting = self.setting.borrow().clone();
-                if let Err(error) = self.begin_switch(self.mode.get(), self.colour.get(), setting, self.trial.get()) {
+                let films = film.is_some() || self.switch.borrow().as_ref().is_some_and(|switch| switch.film);
+                if let Err(error) = self.begin_switch(self.mode.get(), self.colour.get(), setting, self.trial.get(), films) {
                     say_once(&format!("mediabox-tv.platform output colour not changed: {error}"));
                 }
             }
@@ -2963,6 +3086,261 @@ impl SplitDisplay {
         crate::video::refuse_film(player, why);
     }
 
+    /// The first of the film's modes the driver takes its frame at: each asked
+    /// about, in their order, with the whole commit that would set it
+    /// (`TEST_ONLY`) -- the mode, the film's colours, its frame and one of the
+    /// interface's size. Nothing reaches the panel.
+    fn film_mode(&self) -> FilmGoes {
+        let mut asking = self.film_modes.borrow_mut();
+        let (Some(asking), Some(offer)) = (asking.as_mut(), self.offer.as_ref()) else {
+            return FilmGoes::Unasked;
+        };
+        if asking.over || asking.modes.current().is_none() {
+            return FilmGoes::Nowhere;
+        }
+        // The interface's plane is known by the frame on it.
+        if self.wait_for_page_flip().is_err() {
+            return FilmGoes::Unasked;
+        }
+        let stage = self.hold();
+        if !asking.is_of(stage.sink.peer()) {
+            return FilmGoes::Unasked;
+        }
+        let Some(label) = stage.sink.trial_label() else {
+            return FilmGoes::Unasked;
+        };
+        let film = stage.film_hdr();
+        let setting = self.setting.borrow().clone();
+        // Dropped after the last question: a framebuffer with its buffer.
+        let mut buffers: Vec<((u16, u16), Scanout, gbm::BufferObject<()>)> = Vec::new();
+        let found = asking.modes.pick(|key| {
+            let Some(offered) = offer.mode_by_key(key) else { return false };
+            let Some(mode) = self.connector.modes().iter().copied().find(|mode| same_mode(mode, offered)) else {
+                return false;
+            };
+            let size = mode.size();
+            if !buffers.iter().any(|(of, ..)| *of == size) {
+                match self.trial_buffer(size) {
+                    Ok((made, buffer)) => buffers.push((size, made, buffer)),
+                    // The commit itself is then the first question.
+                    Err(error) => {
+                        eprintln!("mediabox-tv.platform {} not asked about: {error}", offered.label);
+                        return true;
+                    }
+                }
+            }
+            let Some((_, made, _)) = buffers.iter().find(|(of, ..)| *of == size) else { return true };
+            let mut staged = false;
+            let answer = self.modeset(
+                made.framebuffer,
+                mode,
+                offer.colour(&setting, offered),
+                self.hdr_of(film, &mode),
+                stage.sink.showing(),
+                true,
+                &mut |request| {
+                    staged = stage.sink.stage_trial(self.crtc, &stage.video, (size.0.into(), size.1.into()), request);
+                },
+            );
+            match answer {
+                Ok(()) => {
+                    eprintln!("mediabox-tv.platform the driver takes the film's {label} at {}", offered.label);
+                    true
+                }
+                Err(error) if staged && mediabox_core::kernel_refused(&error) && !self.television_is_gone() => {
+                    eprintln!("mediabox-tv.platform the driver does not take the film's {label} at {}: {error}", offered.label);
+                    false
+                }
+                Err(error) => {
+                    eprintln!("mediabox-tv.platform {} not asked about: {error}", offered.label);
+                    true
+                }
+            }
+        });
+        match found {
+            Some(mode) => FilmGoes::To(mode),
+            None => FilmGoes::Nowhere,
+        }
+    }
+
+    /// A buffer like the interface's, `size` large, to ask the driver with.
+    fn trial_buffer(&self, size: (u16, u16)) -> Result<(Scanout, gbm::BufferObject<()>), String> {
+        let (width, height) = (size.0.into(), size.1.into());
+        let usage = gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::SCANOUT;
+        let format = gbm::Format::Argb8888;
+        let buffer = match self.stack.surface {
+            Surface::Linear => {
+                self.gbm_device.create_buffer_object::<()>(width, height, format, usage | gbm::BufferObjectFlags::LINEAR)
+            }
+            Surface::Tiled(modifiers) => self.gbm_device.create_buffer_object_with_modifiers2::<()>(
+                width,
+                height,
+                format,
+                modifiers.iter().map(|modifier| gbm::Modifier::from(*modifier)),
+                usage,
+            ),
+        }
+        .map_err(|e| format!("create a {width}x{height} buffer: {e}"))?;
+        Ok((self.scanout_of(&buffer)?, buffer))
+    }
+
+    /// `mode`, picked for the film, was refused after all: what comes next.
+    fn film_mode_refused(&self, mode: &control::Mode) -> AfterRefusal {
+        let key = timing_of(mode).key();
+        let mut asking = self.film_modes.borrow_mut();
+        let Some(asking) = asking.as_mut().filter(|asking| !asking.over && asking.modes.current() == Some(key)) else {
+            return AfterRefusal::NotTheFilms;
+        };
+        if self.trial.get().is_some() || self.television_is_gone() {
+            AfterRefusal::NotTheFilms
+        } else if asking.modes.refused(key) {
+            AfterRefusal::Next
+        } else {
+            AfterRefusal::Nowhere
+        }
+    }
+
+    /// The film goes up at none of its modes, and that has been said.
+    fn film_is_refused(&self) -> bool {
+        self.film_modes.borrow().as_ref().is_some_and(|asking| asking.over)
+    }
+
+    /// The film to the next of its modes, from the loop's next pass, through
+    /// the path the daemon's own `Apply` takes (`SplitWindow::switch_output`).
+    fn film_mode_again(&self, mut setting: mediabox_core::OutputSetting) {
+        let Some(key) = self.film_modes.borrow().as_ref().and_then(|asking| asking.modes.current()) else { return };
+        setting.resolution = mediabox_core::ResolutionChoice::Timing { key };
+        OUTPUT_WANTED.with(|wanted| {
+            wanted.borrow_mut().get_or_insert((setting, None, true));
+        });
+        let _ = slint::invoke_from_event_loop(|| {});
+    }
+
+    /// The film's modes followed, where no `Apply` has them gone through: the
+    /// driver asked before its first frame goes up whether it will, at the mode
+    /// that is on; and a mode it is refused at, however it was asked, left for
+    /// the next.
+    fn follow_film_mode(&self) {
+        /// A film that has been seen is not taken to another mode for a frame
+        /// or two; half of what it is given up for (`video::refusal`).
+        const REFUSED_WHILE_SHOWN: u32 = 12;
+        if let Some(heard) = FILM_MODES.with(|modes| modes.borrow_mut().take()) {
+            *self.film_modes.borrow_mut() = heard.map(|(asked, modes)| Asking::new(asked, modes));
+        }
+        // A film's that has made way for another: this one's are on their way,
+        // and until then it is nobody's to refuse.
+        {
+            let mut asking = self.film_modes.borrow_mut();
+            if asking.is_some() {
+                let (has_film, player) = {
+                    let s = self.stage.lock();
+                    (s.sink.has_film(), s.sink.peer())
+                };
+                if has_film && !asking.as_mut().is_some_and(|asking| asking.is_of(player)) {
+                    *asking = None;
+                }
+            }
+        }
+        if self.film_modes.borrow().as_ref().is_none_or(|asking| asking.over)
+            || self.switch.borrow().is_some()
+            || OUTPUT_WANTED.with(|wanted| wanted.borrow().is_some())
+            || self.trial.get().is_some()
+            || self.dark.get()
+            || self.presentation.borrow().current.is_none()
+        {
+            return;
+        }
+        let (showing, live, refused, known) = {
+            let s = self.stage.lock();
+            (
+                s.sink.showing(),
+                s.sink.is_live(),
+                s.sink.frame_refused(),
+                s.sink.has_film() && s.film_hdr() == self.asked.get(),
+            )
+        };
+        let on = self.timing.get().key();
+        let setting = self.setting.borrow().clone();
+        if refused && crate::video::refused_in_a_row() >= if showing { REFUSED_WHILE_SHOWN } else { 1 } {
+            let unanswered = self.stage.lock().sink.frame_unanswered().map(str::to_owned);
+            let left = self.film_modes.borrow_mut().as_mut().is_some_and(|asking| {
+                asking.due = false;
+                if unanswered.is_some() {
+                    asking.unanswered.clone_from(&unanswered);
+                }
+                asking.modes.refused(on)
+            });
+            if left {
+                let label = self.timing.get().label();
+                match unanswered {
+                    Some(error) => eprintln!("mediabox-tv.platform the film's frame could not be put up at {label} ({error}); its next mode"),
+                    None => eprintln!("mediabox-tv.platform the film's frame is refused at {label}; its next mode"),
+                }
+                crate::video::clear_refused();
+                self.film_mode_again(setting);
+            } else if !showing {
+                self.film_goes_nowhere(None);
+            }
+            return;
+        }
+        let first = {
+            let mut asking = self.film_modes.borrow_mut();
+            let Some(asking) = asking.as_mut().filter(|asking| asking.due) else { return };
+            // On the panel, it is taken; of live television the first frame is
+            // the question.
+            if !showing && !live && !known {
+                return;
+            }
+            asking.due = false;
+            !showing && !live && asking.modes.current() == Some(on)
+        };
+        if first {
+            match self.film_mode() {
+                FilmGoes::To(mode) if mode != on => self.film_mode_again(setting),
+                FilmGoes::Nowhere => self.film_goes_nowhere(None),
+                FilmGoes::To(_) | FilmGoes::Unasked => {}
+            }
+        }
+    }
+
+    /// No mode of this display takes the film: the daemon is told, by the
+    /// number of its match, and the viewer, once. The display stays as it is.
+    /// `why`: where it is not the driver that refused the film's frame.
+    fn film_goes_nowhere(&self, why: Option<String>) {
+        let (peer, label) = {
+            let s = self.stage.lock();
+            (s.sink.peer(), s.sink.trial_label())
+        };
+        let (asked, here, unanswered) = {
+            let mut asking = self.film_modes.borrow_mut();
+            let Some(asking) = asking.as_mut().filter(|asking| !asking.over) else { return };
+            asking.over = true;
+            (asking.asked, peer != 0 && asking.is_of(peer), asking.unanswered.take())
+        };
+        let why = why.unwrap_or_else(|| no_mode_why(unanswered.as_deref(), label.as_deref().filter(|_| here)));
+        eprintln!("mediabox-tv.platform player {peer}'s film is not shown: {why}");
+        if let Some(identity) = self.identity() {
+            report(mediabox_core::OwnerReport::FilmRefused { identity, asked, why: why.clone() });
+        }
+        if here {
+            crate::video::refuse_film(peer, &why);
+        }
+    }
+
+    /// Tells the daemon the film is at another of its modes than it was matched
+    /// to, before the `Applied` that says that mode is on.
+    fn say_film_mode(&self) {
+        let mode = self.timing.get().key();
+        let asking = self.film_modes.borrow();
+        if let Some(asking) = asking.as_ref()
+            && asking.modes.current() == Some(mode)
+            && asking.modes.instead(mode)
+            && let Some(identity) = self.identity()
+        {
+            report(mediabox_core::OwnerReport::FilmMode { identity, asked: asking.asked, timing_key: mode });
+        }
+    }
+
     /// What was refused no longer stands.
     fn ask_colours_afresh(&self) {
         self.hdr_refused.set(false);
@@ -3034,6 +3412,7 @@ impl SplitDisplay {
         colour: Option<mediabox_core::ColorMode>,
         setting: mediabox_core::OutputSetting,
         trial: Option<u64>,
+        film: bool,
     ) -> Result<bool, String> {
         self.wait_for_page_flip().map_err(|e| e.to_string())?;
         if self.stack.egl_owns_buffers {
@@ -3062,6 +3441,7 @@ impl SplitDisplay {
             previous_setting: (self.setting.replace(setting), self.trial.replace(trial)),
             previous_generation,
             resized,
+            film,
         });
         self.mode.set(mode);
         self.timing.set(timing_of(&mode));
@@ -3140,6 +3520,7 @@ impl SplitDisplay {
         let showing = stage.sink.showing();
         let film_curve = self.stack.interface_in_film_curve;
         let mut film;
+        let mut refused = AfterRefusal::NotTheFilms;
         let mut modeset = {
             use crate::video::{FilmPart, WithMode};
             let state = &mut *stage;
@@ -3166,7 +3547,11 @@ impl SplitDisplay {
                 FilmPart::None
             };
             let (mut made, mut staged) = set(part);
+            if made.is_err() && film_curve && switch.film {
+                refused = self.film_mode_refused(&mode);
+            }
             if let Err(error) = &made
+                && refused == AfterRefusal::NotTheFilms
                 && matches!(staged, Some(WithMode::Frame(_)))
             {
                 // It may be the frame the display does not take, not the mode
@@ -3177,6 +3562,33 @@ impl SplitDisplay {
             film = staged;
             made
         };
+        if let Err(error) = &modeset
+            && refused != AfterRefusal::NotTheFilms
+        {
+            // Asked about, it was taken; committed, it was not. Nothing has
+            // changed on the wire, and nothing does for a mode without the
+            // film: its next one, or none.
+            let next = refused == AfterRefusal::Next;
+            let answered = self.film_modes.borrow().as_ref().is_none_or(|asking| asking.unanswered.as_ref() != Some(error));
+            eprintln!(
+                "mediabox-tv.platform {} {} for the film ({error}); {}",
+                self.timing.get().label(),
+                if answered { "refused" } else { "could not be set" },
+                if next { "its next mode" } else { "it has no other" }
+            );
+            let panel = stage.panel;
+            stage.sink.fit_waiting(panel);
+            drop(stage);
+            drop(frame);
+            let asked = self.setting.borrow().clone();
+            self.put_back(switch);
+            if next {
+                self.film_mode_again(asked);
+            } else {
+                self.film_goes_nowhere(None);
+            }
+            return Ok(());
+        }
         if film_curve && modeset.is_err() {
             film = None;
             // The colours the film cannot have here are not asked again for
@@ -3259,6 +3671,7 @@ impl SplitDisplay {
                         None => String::new(),
                     }
                 );
+                self.say_film_mode();
                 // An HDR film, if one is playing and not in that commit, is
                 // signalled on top; one in it is already as asked.
                 self.signal_output_colour(self.asked.get());
@@ -3364,6 +3777,23 @@ impl SplitDisplay {
         film: bool,
         with: &mut dyn FnMut(&mut control::atomic::AtomicModeReq),
     ) -> Result<(), String> {
+        self.modeset(framebuffer, mode, colour, hdr, film, false, with)
+    }
+
+    /// `atomic_modeset`, or (`ask`) the same commit only asked about: the
+    /// driver checks it whole and nothing changes. `ask` is not for a driver
+    /// that a rehearsal leaves changed (below).
+    #[allow(clippy::too_many_arguments)]
+    fn modeset(
+        &self,
+        framebuffer: control::framebuffer::Handle,
+        mode: control::Mode,
+        colour: Option<mediabox_core::ColorMode>,
+        hdr: Option<(crate::video::HdrStatic, mediabox_core::ColorMode)>,
+        film: bool,
+        ask: bool,
+        with: &mut dyn FnMut(&mut control::atomic::AtomicModeReq),
+    ) -> Result<(), String> {
         use control::property::Value;
         let current = self
             .presentation
@@ -3402,8 +3832,10 @@ impl SplitDisplay {
             kms: &self.kms,
             value: self.kms.create_property_blob(&wire).map_err(|e| format!("mode blob: {e}"))?,
         };
-        self.wire_khz.set(wire.clock());
-        say_wire(&mode, &wire);
+        if !ask {
+            self.wire_khz.set(wire.clock());
+            say_wire(&mode, &wire);
+        }
         let mut request = control::atomic::AtomicModeReq::new();
         request.add_property(connector, need(&self.kms, connector, "CRTC_ID")?, Value::CRTC(Some(self.crtc)));
         request.add_property(self.crtc, need(&self.kms, self.crtc, "MODE_ID")?, blob.value);
@@ -3497,6 +3929,19 @@ impl SplitDisplay {
             }
         }
         let flags = control::AtomicCommitFlags::ALLOW_MODESET;
+        if ask {
+            let flags = flags | control::AtomicCommitFlags::TEST_ONLY;
+            return commit_through(PASSING_PAUSE, || self.kms.atomic_commit(flags, request.clone()))
+                .map_err(|e| {
+                    // Not an answer about the mode: nor is the display
+                    // being another's.
+                    if passing(&e) || matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+                        format!("not asked: {e}")
+                    } else {
+                        format!("TEST_ONLY: {e}")
+                    }
+                });
+        }
         // A commit that carries the connector's colour is never rehearsed --
         // the rule Kodi keeps too (patches/kodi/0014, AtomicRehearsal.h). The
         // 6.1.172 HDMI driver records the output format as sent during the
@@ -3516,18 +3961,27 @@ impl SplitDisplay {
         if carries_colour {
             eprintln!("mediabox-tv.platform the connector's colour is in this commit: committed without TEST_ONLY");
         }
+        // With a film's modes gone through, a refusal is the mode's.
+        let modes = self.film_modes.borrow().as_ref().is_some_and(|asking| !asking.over);
+        let make = |flags, what: &str| {
+            let commit = || self.kms.atomic_commit(flags, request.clone());
+            let made = if modes { commit_through(PASSING_PAUSE, commit) } else { commit() };
+            made.map_err(|e| {
+                let error = format!("{what}: {e}");
+                if passing(&e)
+                    && let Some(asking) = self.film_modes.borrow_mut().as_mut()
+                {
+                    asking.unanswered = Some(error.clone());
+                }
+                error
+            })
+        };
         let tested = if carries_colour {
             Ok(())
         } else {
-            self.kms
-                .atomic_commit(flags | control::AtomicCommitFlags::TEST_ONLY, request.clone())
-                .map_err(|e| format!("TEST_ONLY: {e}"))
+            make(flags | control::AtomicCommitFlags::TEST_ONLY, "TEST_ONLY")
         };
-        let result = tested.and_then(|()| {
-            self.kms
-                .atomic_commit(flags, request)
-                .map_err(|e| format!("commit: {e}"))
-        });
+        let result = tested.and_then(|()| make(flags, "commit"));
         drop(metadata);
         drop(blob);
         result
@@ -3538,7 +3992,16 @@ impl SplitDisplay {
     /// the colour the offer names for it at that mode. `None` for SDR, no
     /// film, or a mode that does not carry it.
     fn hdr_for(&self, mode: &control::Mode) -> Option<(crate::video::HdrStatic, mediabox_core::ColorMode)> {
-        let film = self.asked.get().filter(|hdr| hdr.is_hdr() && !self.hdr_refused.get())?;
+        self.hdr_of(self.asked.get().filter(|_| !self.hdr_refused.get()), mode)
+    }
+
+    /// The same, of a film that asks for `film`.
+    fn hdr_of(
+        &self,
+        film: Option<crate::video::HdrStatic>,
+        mode: &control::Mode,
+    ) -> Option<(crate::video::HdrStatic, mediabox_core::ColorMode)> {
+        let film = film.filter(|hdr| hdr.is_hdr())?;
         let offer = self.offer.as_ref().filter(|offer| offer.takes_curve(film.eotf))?;
         let offered = offer.modes().find(|offered| same_mode(mode, offered))?;
         let colour = offer.hdr_colour(&self.setting.borrow(), offered)?;
@@ -4565,8 +5028,9 @@ impl SplitWindow {
     }
 
     /// A setting from the daemon: the mode and colour it resolves to on this
-    /// display, from the next frame.
-    fn switch_output(&self, setting: mediabox_core::OutputSetting, trial: Option<u64>) {
+    /// display, from the next frame. `content`: a film chose it, and it is the
+    /// first of the film's modes the driver takes that goes on.
+    fn switch_output(&self, setting: mediabox_core::OutputSetting, trial: Option<u64>, content: bool) {
         let display = &self.display;
         let Some(offer) = display.offer.as_ref() else {
             eprintln!("mediabox-tv.platform no offer: this display's EDID could not be read");
@@ -4577,8 +5041,21 @@ impl SplitWindow {
         if display.stack.interface_in_film_curve {
             display.ask_colours_afresh();
         }
-        let setting = setting.for_sink(&offer.edid_sha256);
-        let Some(target) = offer.resolve(setting.resolution) else { return };
+        let mut setting = setting.for_sink(&offer.edid_sha256);
+        let Some(mut target) = offer.resolve(setting.resolution) else { return };
+        if content && trial.is_none() && display.film_modes.borrow().as_ref().is_some_and(|asking| asking.modes.has(target.timing_key)) {
+            let goes = match display.film_mode() {
+                FilmGoes::To(mode) => Some(mode),
+                FilmGoes::Nowhere => return display.film_goes_nowhere(None),
+                // Not asked now: one refused before is not gone back to.
+                FilmGoes::Unasked => display.film_modes.borrow().as_ref().and_then(|asking| asking.modes.current()),
+            };
+            if let Some(mode) = goes.filter(|mode| *mode != target.timing_key) {
+                setting.resolution = mediabox_core::ResolutionChoice::Timing { key: mode };
+                let Some(instead) = offer.mode_by_key(mode) else { return };
+                target = instead;
+            }
+        }
         let colour = offer.colour(&setting, target);
         let Some(mode) = display
             .connector
@@ -4607,6 +5084,7 @@ impl SplitWindow {
         if mode == display.mode.get() && colour == display.colour.get() && wire == display.wire_khz.get() {
             *display.setting.borrow_mut() = setting;
             display.trial.set(trial);
+            display.say_film_mode();
             display.report();
             return;
         }
@@ -4615,9 +5093,22 @@ impl SplitWindow {
             target.label,
             colour.map(|mode| mode.label()).unwrap_or_default()
         );
-        match display.begin_switch(mode, colour, setting, trial) {
+        match display.begin_switch(mode, colour, setting, trial, content) {
             Ok(_) => self.sync_size(),
-            Err(error) => eprintln!("mediabox-tv.platform switch not started: {error}"),
+            Err(error) => {
+                eprintln!("mediabox-tv.platform switch not started: {error}");
+                let refused = if content { display.film_mode_refused(&mode) } else { AfterRefusal::NotTheFilms };
+                match refused {
+                    AfterRefusal::Next => {
+                        let setting = display.setting.borrow().clone();
+                        display.film_mode_again(setting);
+                    }
+                    AfterRefusal::Nowhere => {
+                        display.film_goes_nowhere(Some(format!("arayüz ekranı filmin kipine geçiremedi ({error})")));
+                    }
+                    AfterRefusal::NotTheFilms => {}
+                }
+            }
         }
     }
 
@@ -5384,6 +5875,7 @@ impl Platform for SplitPlatform {
                 break;
             }
             self.drain_pointer();
+            self.window.display.follow_film_mode();
             // A mode a film's frame rate chose, asked before the film's first
             // picture is known, waits for it (a moment): that picture's HDR,
             // if it has any, then goes in the mode's own commit.
@@ -5399,9 +5891,9 @@ impl Platform for SplitPlatform {
                     });
                     since.elapsed() < FIRST_PICTURE_PATIENCE
                 });
-            if !waits && let Some((setting, trial, _)) = OUTPUT_WANTED.with(|wanted| wanted.borrow_mut().take()) {
+            if !waits && let Some((setting, trial, content)) = OUTPUT_WANTED.with(|wanted| wanted.borrow_mut().take()) {
                 CONTENT_WAITING.with(|since| since.set(None));
-                self.window.switch_output(setting, trial);
+                self.window.switch_output(setting, trial, content);
             }
             if FILM_DECIDED.with(|due| due.replace(false)) {
                 let display = &self.window.display;
@@ -5845,6 +6337,11 @@ thread_local! {
     static OUTPUT_REFUSED: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
     /// The setting on the wire and its trial, as last reported.
     static ON_WIRE: RefCell<Option<(mediabox_core::OutputSetting, Option<u64>)>> = const { RefCell::new(None) };
+    /// The film's modes heard of and not yet taken up (`follow_film_mode`);
+    /// inside, `None` where there are none any more.
+    static FILM_MODES: RefCell<Option<Option<NumberedModes>>> = const { RefCell::new(None) };
+    /// The number of the newest ones heard of.
+    static FILM_MODES_HEARD: Cell<u64> = const { Cell::new(0) };
     /// The output and sink this process drives.
     static IDENTITY: RefCell<Option<mediabox_core::DisplayIdentity>> = const { RefCell::new(None) };
 }
@@ -5866,6 +6363,24 @@ pub fn apply_output(setting: mediabox_core::OutputSetting, trial: Option<u64>, c
         OUTPUT_REFUSED.with(|refused| refused.borrow_mut().take());
         *wanted = Some((setting, trial, content));
     });
+}
+
+/// The modes the film being matched may go up at, best first
+/// (`OutputEvent::FilmModes`). `asked` numbers them: the same ones heard of
+/// again, or older ones, start nothing.
+pub fn film_modes(asked: u64, modes: Vec<mediabox_core::TimingKey>) {
+    if FILM_MODES_HEARD.with(|heard| heard.replace(heard.get().max(asked))) < asked {
+        FILM_MODES.with(|now| *now.borrow_mut() = Some(Some((asked, modes))));
+    }
+}
+
+/// The daemon had no film with modes to go through at `as_of`.
+pub fn no_film_modes(as_of: u64) {
+    // Heard to there: modes asked for before it and come late are of a film
+    // that is over.
+    if FILM_MODES_HEARD.with(|heard| heard.replace(heard.get().max(as_of))) < as_of {
+        FILM_MODES.with(|now| *now.borrow_mut() = Some(None));
+    }
 }
 
 /// The daemon's newest account of the display has `setting` (trial `trial`)
@@ -6049,6 +6564,62 @@ fn timing_of(mode: &control::Mode) -> mediabox_platform::video::Timing {
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    #[test]
+    fn modes_asked_for_before_there_were_none_are_not_taken_up() {
+        let taken = || FILM_MODES.with(|modes| modes.borrow_mut().take());
+        let modes = vec![timing_of(&mode_4k50()).key()];
+        film_modes(10, modes.clone());
+        assert_eq!(taken(), Some(Some((10, modes.clone()))));
+        no_film_modes(30);
+        assert_eq!(taken(), Some(None));
+        film_modes(20, modes.clone());
+        assert_eq!(taken(), None, "late, and of a film that is over");
+        film_modes(40, modes.clone());
+        assert_eq!(taken(), Some(Some((40, modes))));
+        no_film_modes(35);
+        assert_eq!(taken(), None, "an account from before them");
+    }
+
+    #[test]
+    fn a_commit_that_failed_for_what_passes_is_made_again_and_not_for_ever() {
+        let tries = |answers: &[i32]| {
+            let mut made = 0;
+            let answer = commit_through(Duration::ZERO, || {
+                let errno = answers[made.min(answers.len() - 1)];
+                made += 1;
+                if errno == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(errno)) }
+            });
+            (made, answer.err().and_then(|error| error.raw_os_error()))
+        };
+        for errno in [libc::EBUSY, libc::EINTR, libc::EAGAIN, libc::ENOMEM] {
+            assert_eq!(tries(&[errno, 0]), (2, None));
+            assert_eq!(tries(&[errno]), (1 + PASSING_AGAIN as usize, Some(errno)));
+        }
+        // Answers, both of them: the mode's, and whose the display is.
+        for errno in [libc::EINVAL, libc::ERANGE, libc::EACCES, libc::EPERM] {
+            assert_eq!(tries(&[errno, 0]), (1, Some(errno)));
+        }
+        assert_eq!(tries(&[libc::EBUSY, libc::EINVAL]), (2, Some(libc::EINVAL)));
+    }
+
+    #[test]
+    fn that_no_mode_takes_a_film_is_said_only_of_answers() {
+        let frame = Some("P010 3840x1600");
+        assert_eq!(no_mode_why(None, frame), format!("{NO_FILM_MODE} (P010 3840x1600)"));
+        assert_eq!(no_mode_why(None, None), NO_FILM_MODE);
+        let busy = no_mode_why(Some("commit: Device or resource busy (os error 16)"), frame);
+        assert!(busy.contains("os error 16") && !busy.contains(NO_FILM_MODE), "{busy}");
+    }
+
+    #[test]
+    fn a_film_s_modes_are_not_the_next_film_s() {
+        let mut asking = Asking::new(5, vec![timing_of(&mode_4k50()).key()]);
+        assert!(asking.is_of(0), "no player yet");
+        assert!(asking.is_of(100) && asking.is_of(100));
+        assert!(!asking.is_of(200), "another's film");
+        assert!(asking.is_of(100));
+    }
 
     fn mode_4k50() -> control::Mode {
         let mut info: drm_ffi::drm_mode_modeinfo = unsafe { std::mem::zeroed() };

@@ -85,6 +85,11 @@ fn note_refused(player: u32, reason: &str) {
     }
 }
 
+/// How many of the film's frames in a row were refused.
+pub fn refused_in_a_row() -> u32 {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
 /// A frame of the film was committed, or the film changed: the count starts
 /// again.
 pub fn clear_refused() {
@@ -1597,6 +1602,9 @@ struct Pending<D: ControlDevice> {
     panel: (u32, u32),
 }
 
+/// A frame the driver is asked about: where it goes, on a panel how large.
+type TrialFrame<'a, D> = (&'a Imported<D>, FrameInfo, Rect, (u32, u32));
+
 /// The film on the panel: the socket, the plane it settled on, and the frames
 /// the display controller has not finished with.
 pub struct Sink<D: ControlDevice + Clone> {
@@ -1613,6 +1621,15 @@ pub struct Sink<D: ControlDevice + Clone> {
     /// are sent to the Surface to be rendered at the same VSYNC, the last one
     /// will be shown, and the other ones will be dropped").
     pending: VecDeque<Pending<D>>,
+    /// The film frame the display refused last, kept until one is committed,
+    /// where the mode is then changed for it (`keep_refused`): the driver is
+    /// asked with it which mode it would go up at, and a held film sends no
+    /// other.
+    rejected: Option<Pending<D>>,
+    keep_rejected: bool,
+    /// What it came back for, where that was no answer about it
+    /// (`platform::passing`).
+    unanswered: Option<String>,
     /// The last vblank, CLOCK_MONOTONIC ns, and the refresh period: when the
     /// next ones fall. None until the kernel has said, and again after a
     /// mode change: the grid of the mode before is not this one's.
@@ -1717,6 +1734,9 @@ impl<D: ControlDevice + Clone> Sink<D> {
             chosen: None,
             shown: VecDeque::new(),
             pending: VecDeque::new(),
+            rejected: None,
+            keep_rejected: false,
+            unanswered: None,
             vblank: None,
             no_vblank: false,
             snap: None,
@@ -1759,6 +1779,66 @@ impl<D: ControlDevice + Clone> Sink<D> {
     /// (`yuv_4k`) -- is not this display stack's.
     pub fn without_veil(&mut self) {
         self.veil_unwanted = true;
+    }
+
+    /// A film whose frame the display refuses is taken to another mode: the
+    /// frame is kept for it (`rejected`).
+    pub fn keep_refused(&mut self) {
+        self.keep_rejected = true;
+    }
+
+    /// A frame the display would not take: kept, or back to the player.
+    /// `unanswered`: the error, where it was not the display's answer.
+    fn turn_back(&mut self, frame: Pending<D>, unanswered: Option<String>) {
+        self.unanswered = unanswered;
+        let gone = if self.keep_rejected { self.rejected.replace(frame) } else { Some(frame) };
+        if let Some(gone) = gone {
+            self.server.release(gone.id);
+        }
+    }
+
+    /// The display refused the film's last frame, and none has gone up since.
+    pub fn frame_refused(&self) -> bool {
+        self.rejected.is_some()
+    }
+
+    /// Why the frame refused last came back, where the display did not say no to
+    /// it: what failed is said, and not that it does not take the film.
+    pub fn frame_unanswered(&self) -> Option<&str> {
+        self.unanswered.as_deref().filter(|_| self.rejected.is_some())
+    }
+
+    /// The film's frame the driver can be asked about: the one waiting, or
+    /// refused, or on the panel; and where it was to go, on a panel how large.
+    fn trial_frame(&self) -> Option<TrialFrame<'_, D>> {
+        if let Some(frame) = self.pending.front().or(self.rejected.as_ref()) {
+            return Some((&frame.imported, frame.info, frame.dst, frame.panel));
+        }
+        let (picture, panel) = self.picture.filter(|_| self.on)?;
+        Some((&self.shown.back()?.1, self.last?, picture, panel))
+    }
+
+    /// What that frame is, in the viewer's words: `P010 3840x2160`.
+    pub fn trial_label(&self) -> Option<String> {
+        self.trial_frame().map(|(_, info, ..)| format!("{:?} {}x{}", info.fourcc, info.width, info.height))
+    }
+
+    /// Adds the film's frame, as it would go up on a panel `panel` large, to a
+    /// commit that is only asked about (`TEST_ONLY`): nothing here changes.
+    pub fn stage_trial(
+        &self,
+        crtc: control::crtc::Handle,
+        planes: &[VideoPlane],
+        panel: (u32, u32),
+        request: &mut control::atomic::AtomicModeReq,
+    ) -> bool {
+        let Some((imported, info, dst, was)) = self.trial_frame() else {
+            return false;
+        };
+        let index = self.chosen.or_else(|| planes.iter().position(|plane| plane.accepts(info.fourcc)));
+        index
+            .and_then(|index| planes.get(index))
+            .is_some_and(|plane| plane.stage(request, crtc, imported, &info, dst.on_panel(was, panel)))
     }
 
     /// At start: what the candidate planes hold, said, and an idle one left
@@ -1855,21 +1935,22 @@ impl<D: ControlDevice + Clone> Sink<D> {
     /// The same, from the film's first frame on, shown or still waiting:
     /// for a display that must be told before that frame goes up.
     pub fn asked_hdr(&self) -> Option<HdrStatic> {
-        (self.on || !self.pending.is_empty()).then_some(self.hdr).flatten()
+        self.has_film().then_some(self.hdr).flatten()
     }
 
     pub fn showing(&self) -> bool {
         self.on
     }
 
-    /// There is a film: a frame of it on the panel, or waiting.
+    /// There is a film: a frame of it on the panel, or waiting, or refused and
+    /// kept.
     pub fn has_film(&self) -> bool {
-        self.on || !self.pending.is_empty()
+        self.on || !self.pending.is_empty() || self.rejected.is_some()
     }
 
     /// Live television's: its frames say when they are due, a film's do not.
     pub fn is_live(&self) -> bool {
-        self.pending.front().map_or(self.live, |frame| frame.due_ns.is_some())
+        self.pending.front().or(self.rejected.as_ref()).map_or(self.live, |frame| frame.due_ns.is_some())
     }
 
     /// Adds the film to a commit that sets the display itself, `panel` large:
@@ -1889,10 +1970,15 @@ impl<D: ControlDevice + Clone> Sink<D> {
             planes.get(index)?.stage_off(request);
             return Some(WithMode::Off(index));
         }
-        for pending in &mut self.pending {
-            pending.dst = pending.dst.on_panel(pending.panel, panel);
-            pending.panel = panel;
+        // The frame refused at the mode before goes up at the one found for it.
+        // Not one with a time: that has gone by, and the next is on its way.
+        if part == FilmPart::Waiting
+            && self.pending.is_empty()
+            && let Some(frame) = self.rejected.take_if(|frame| frame.due_ns.is_none())
+        {
+            self.pending.push_back(frame);
         }
+        self.fit_waiting(panel);
         if part == FilmPart::Waiting && let Some(pending) = self.pending.front() {
             let index = self.chosen.or_else(|| planes.iter().position(|plane| plane.accepts(pending.info.fourcc)))?;
             if self.restage {
@@ -1922,6 +2008,14 @@ impl<D: ControlDevice + Clone> Sink<D> {
         request.add_property(planes[self.chosen?].plane, props.dst[2], control::property::Value::UnsignedRange(moved.width.into()));
         request.add_property(planes[self.chosen?].plane, props.dst[3], control::property::Value::UnsignedRange(moved.height.into()));
         Some(WithMode::Moved(moved, panel))
+    }
+
+    /// The waiting frames, where they go on a panel `panel` large.
+    pub fn fit_waiting(&mut self, panel: (u32, u32)) {
+        for pending in &mut self.pending {
+            pending.dst = pending.dst.on_panel(pending.panel, panel);
+            pending.panel = panel;
+        }
     }
 
     /// The commit `stage_with_mode` added to was made.
@@ -2018,7 +2112,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
 
     /// The commit carrying `staged` was made (`Ok`) or refused. The film's
     /// frame id, when it was the film's.
-    pub fn settle(&mut self, planes: &[VideoPlane], staged: Staged, made: Result<(), &str>) -> Option<u64> {
+    pub fn settle(&mut self, planes: &[VideoPlane], staged: Staged, made: Result<(), &std::io::Error>) -> Option<u64> {
         match (staged, made) {
             (Staged::Film(index), Ok(())) => {
                 clear_refused();
@@ -2033,7 +2127,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 None
             }
             (Staged::Veil(_), Err(error)) => {
-                self.veil_refused(error);
+                self.veil_refused(&error.to_string());
                 None
             }
         }
@@ -2552,6 +2646,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
             }
         }
         let pending = self.pending.front()?;
+        let mut unanswered = None;
         if self.chosen.is_none() {
             for (index, plane) in planes.iter().enumerate() {
                 if !plane.accepts(pending.info.fourcc) {
@@ -2565,7 +2660,20 @@ impl<D: ControlDevice + Clone> Sink<D> {
                     planes[veiled].stage_off(&mut test);
                 }
                 let flags = control::AtomicCommitFlags::TEST_ONLY;
-                if device.atomic_commit(flags, test).is_ok() {
+                // Where a frame not taken is a mode not taken, only an answer
+                // is one.
+                let answer = if self.keep_rejected {
+                    crate::platform::commit_through(crate::platform::PASSING_PAUSE, || device.atomic_commit(flags, test.clone()))
+                } else {
+                    device.atomic_commit(flags, test)
+                };
+                if let Err(error) = &answer
+                    && self.keep_rejected
+                    && crate::platform::passing(error)
+                {
+                    unanswered = Some(error.to_string());
+                }
+                if answer.is_ok() {
                     eprintln!(
                         "mediabox-tv.video settled on {} {:?} {}x{} -> {}x{}+{}+{}",
                         plane.name,
@@ -2584,15 +2692,19 @@ impl<D: ControlDevice + Clone> Sink<D> {
         }
         let Some(index) = self.chosen else {
             if !self.refused {
-                eprintln!("mediabox-tv.video no plane on this video port would take the frame");
+                match &unanswered {
+                    Some(error) => eprintln!("mediabox-tv.video no plane could be asked about the frame: {error}"),
+                    None => eprintln!("mediabox-tv.video no plane on this video port would take the frame"),
+                }
                 self.refused = true;
             }
-            note_refused(self.server.peer(), &format!(
-                "hiçbir video düzlemi {:?} {}x{} karesini gösteremiyor",
-                pending.info.fourcc, pending.info.width, pending.info.height
-            ));
+            let frame = format!("{:?} {}x{}", pending.info.fourcc, pending.info.width, pending.info.height);
+            note_refused(self.server.peer(), &match &unanswered {
+                Some(error) => format!("{frame} karesi ekrana verilemedi ({error})"),
+                None => format!("hiçbir video düzlemi {frame} karesini gösteremiyor"),
+            });
             let old = self.pending.pop_front()?;
-            self.server.release(old.id);
+            self.turn_back(old, unanswered);
             return None;
         };
         // The first frame of a presentation -- of the process, after a stop,
@@ -2622,6 +2734,9 @@ impl<D: ControlDevice + Clone> Sink<D> {
     pub fn committed(&mut self, planes: &[VideoPlane], index: usize) -> Option<u64> {
         let pending = self.pending.pop_front()?;
         let id = pending.id;
+        if let Some(old) = self.rejected.take() {
+            self.server.release(old.id);
+        }
         self.shown_due = pending.due_ns;
         self.live = pending.due_ns.is_some();
         self.flip_wait = pending.due_ns;
@@ -2685,7 +2800,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
     }
 
     /// The commit carrying the waiting frame was refused: it goes back.
-    pub fn refused_commit(&mut self, error: &str) {
+    pub fn refused_commit(&mut self, error: &std::io::Error) {
         if let Some(pending) = self.pending.pop_front() {
             mediabox_core::timeline!(
                 "unseen",
@@ -2698,11 +2813,13 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 eprintln!("mediabox-tv.video the frame's commit was refused: {error}");
                 self.refused = true;
             }
-            note_refused(self.server.peer(), &format!(
-                "ekran denetleyicisi {:?} {}x{} karesini reddetti",
-                pending.info.fourcc, pending.info.width, pending.info.height
-            ));
-            self.server.release(pending.id);
+            let unanswered = (self.keep_rejected && crate::platform::passing(error)).then(|| error.to_string());
+            let frame = format!("{:?} {}x{}", pending.info.fourcc, pending.info.width, pending.info.height);
+            note_refused(self.server.peer(), &match &unanswered {
+                Some(error) => format!("{frame} karesi ekrana verilemedi ({error})"),
+                None => format!("ekran denetleyicisi {frame} karesini reddetti"),
+            });
+            self.turn_back(pending, unanswered);
         }
     }
 
@@ -2731,6 +2848,9 @@ impl<D: ControlDevice + Clone> Sink<D> {
                 pending.id
             );
             self.server.release(pending.id);
+        }
+        if let Some(refused) = self.rejected.take() {
+            self.server.release(refused.id);
         }
         mediabox_core::timeline!("plane-off", "frames={}", self.frames);
         if let Some(index) = self.chosen
@@ -2964,6 +3084,10 @@ mod tests {
             /// Every real commit: (object, property) -> value.
             pub commits: Vec<Props>,
             pub refuse_test: bool,
+            /// Errors the next `TEST_ONLY` commits fail with, one each.
+            pub test_errors: std::collections::VecDeque<i32>,
+            /// How many of them were made.
+            pub tests: usize,
             pub fbs: BTreeSet<u32>,
             pub gems: BTreeSet<u32>,
             pub hidden: Vec<u32>,
@@ -2992,6 +3116,10 @@ mod tests {
             fn atomic_commit(&self, flags: control::AtomicCommitFlags, req: control::atomic::AtomicModeReq) -> io::Result<()> {
                 let mut log = self.log.borrow_mut();
                 if flags.contains(control::AtomicCommitFlags::TEST_ONLY) {
+                    log.tests += 1;
+                    if let Some(errno) = log.test_errors.pop_front() {
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
                     return if log.refuse_test { Err(io::Error::from_raw_os_error(libc::EINVAL)) } else { Ok(()) };
                 }
                 let props = parse(&req);
@@ -3470,6 +3598,101 @@ mod tests {
             rig.frame(DrmFourcc::Nv12, 1920, 1080, SDR);
             let (_, request) = rig.commit().unwrap();
             assert_film(&rig, &request, 73, 1920, SDR);
+        }
+
+        #[test]
+        fn a_refused_frame_is_kept_to_be_asked_about_and_goes_up_at_the_next_mode() {
+            let mut rig = unveiled("kept-refused");
+            rig.sink.keep_refused();
+            rig.connect();
+            rig.kms.log.borrow_mut().refuse_test = true;
+            rig.frame(DrmFourcc::Nv12, 3840, 1600, SDR);
+            assert!(rig.commit().is_none());
+            assert!(rig.sink.frame_refused() && rig.sink.has_film() && !rig.sink.showing());
+            assert_eq!(rig.sink.trial_label().as_deref(), Some("NV12 3840x1600"));
+
+            // Asked about on another panel: as it would go up there, and
+            // nothing of it is remembered.
+            let ask = |rig: &Rig, panel| {
+                let mut request = control::atomic::AtomicModeReq::new();
+                assert!(rig.sink.stage_trial(Rig::crtc(), &rig.planes, panel, &mut request));
+                let props = parse(&request);
+                (get(&props, 73, 9).unwrap(), get(&props, 73, 14).unwrap())
+            };
+            assert_eq!(ask(&rig, (2560, 1440)), (2560, 1067));
+            assert_eq!(ask(&rig, (1920, 1080)), (1920, 800));
+            assert_eq!(ask(&rig, (2560, 1440)), (2560, 1067));
+
+            // The mode found for it: the frame kept goes with it, a held
+            // player sending no other.
+            let mut request = control::atomic::AtomicModeReq::new();
+            let part = rig.sink.stage_with_mode(Rig::crtc(), &rig.planes, (2560, 1440), FilmPart::Waiting, &mut request);
+            assert!(matches!(part, Some(WithMode::Frame(0))));
+            rig.sink.settle_with_mode(&rig.planes, part.unwrap());
+            assert_eq!(rig.shown(), Some(1));
+            assert!(rig.sink.showing() && !rig.sink.frame_refused());
+        }
+
+        #[test]
+        fn a_plane_not_answered_for_is_asked_about_again_and_not_for_ever() {
+            // One error that passes, of each kind: the film goes up as if
+            // there had been none.
+            for errno in [libc::EBUSY, libc::EINTR, libc::EAGAIN, libc::ENOMEM] {
+                let mut rig = unveiled(&format!("passing-{errno}"));
+                rig.sink.keep_refused();
+                rig.connect();
+                rig.kms.log.borrow_mut().test_errors.push_back(errno);
+                rig.frame(DrmFourcc::Nv12, 3840, 1600, SDR);
+                assert!(rig.commit().is_some(), "{errno}");
+                assert!(rig.sink.showing() && !rig.sink.frame_refused());
+                assert_eq!(rig.kms.log.borrow().tests, 2);
+            }
+
+            // One that stays: it ends, and is said for what it is.
+            let mut rig = unveiled("passing-stays");
+            rig.sink.keep_refused();
+            rig.connect();
+            rig.kms.log.borrow_mut().test_errors.extend([libc::EBUSY; 50]);
+            rig.frame(DrmFourcc::Nv12, 3840, 1600, SDR);
+            assert!(rig.commit().is_none());
+            assert_eq!(rig.kms.log.borrow().tests, 5);
+            assert!(rig.sink.frame_refused());
+            assert!(rig.sink.frame_unanswered().is_some_and(|error| error.contains("os error 16")));
+
+            // An answer is taken at once, and is one.
+            let mut rig = unveiled("passing-not");
+            rig.sink.keep_refused();
+            rig.connect();
+            rig.kms.log.borrow_mut().test_errors.push_back(libc::EINVAL);
+            rig.frame(DrmFourcc::Nv12, 3840, 1600, SDR);
+            assert!(rig.commit().is_none());
+            assert_eq!(rig.kms.log.borrow().tests, 1);
+            assert!(rig.sink.frame_refused() && rig.sink.frame_unanswered().is_none());
+
+            // Nor is the commit of its first frame, failed the same way, the
+            // display's no.
+            let mut rig = unveiled("passing-commit");
+            rig.sink.keep_refused();
+            rig.connect();
+            for (errno, unanswered) in [(libc::ENOMEM, true), (libc::EINVAL, false)] {
+                rig.frame(DrmFourcc::Nv12, 3840, 1600, SDR);
+                rig.sink.refused_commit(&io::Error::from_raw_os_error(errno));
+                assert!(rig.sink.frame_refused());
+                assert_eq!(rig.sink.frame_unanswered().is_some(), unanswered);
+            }
+        }
+
+        #[test]
+        fn a_refused_frame_goes_back_where_no_other_mode_is_looked_for() {
+            let mut rig = unveiled("refused-back");
+            rig.connect();
+            rig.kms.log.borrow_mut().refuse_test = true;
+            // An error that passes is refused there as it always was.
+            rig.kms.log.borrow_mut().test_errors.push_back(libc::EBUSY);
+            rig.frame(DrmFourcc::Nv12, 3840, 2160, SDR);
+            assert!(rig.commit().is_none());
+            assert_eq!(rig.kms.log.borrow().tests, 1);
+            assert!(!rig.sink.frame_refused() && !rig.sink.has_film());
         }
 
         #[test]

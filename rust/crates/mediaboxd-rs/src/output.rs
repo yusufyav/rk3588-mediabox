@@ -247,6 +247,8 @@ struct Content {
     target_key: Option<mediabox_core::TimingKey>,
     /// The owner could not put it on the wire.
     failed: Option<String>,
+    /// None of the film's modes takes it (`OwnerReport::FilmRefused`), and why.
+    refused: Option<String>,
 }
 
 /// A held film whose display is not there: matched again the moment the same
@@ -308,6 +310,8 @@ pub enum FilmProgress {
     Pending,
     Applied,
     Failed(String),
+    /// The display takes it at none of its modes: asking again says no more.
+    Refused(String),
     /// No match is kept for it: none was asked for, or the sink went.
     Unmatched,
 }
@@ -903,6 +907,7 @@ impl Output {
             return FilmProgress::Trial;
         }
         match state.content.as_ref().filter(|content| content.film == film) {
+            Some(Content { refused: Some(why), .. }) => FilmProgress::Refused(why.clone()),
             Some(content) => match (&content.failed, content.output.applied) {
                 (_, true) => FilmProgress::Applied,
                 (Some(why), false) => FilmProgress::Failed(why.clone()),
@@ -921,6 +926,7 @@ impl Output {
     pub fn content_progress(&self, request: u64) -> ContentProgress {
         let state = self.state();
         match state.content.as_ref() {
+            Some(Content { refused: Some(why), request: of, .. }) if *of == request => ContentProgress::Failed(why.clone()),
             Some(content) if content.request == request => match (&content.failed, content.output.applied) {
                 (_, true) => ContentProgress::Applied,
                 (Some(why), false) => ContentProgress::Failed(why.clone()),
@@ -976,7 +982,15 @@ impl Output {
             let setting = trial.journal.setting.clone();
             state.content = None;
             state.suspended = Some((film, cadence));
-            let output = ContentOutput { cadence, cadence_label: cadence.label(), matched, setting, applied: true };
+            let output = ContentOutput {
+                cadence,
+                cadence_label: cadence.label(),
+                matched,
+                setting,
+                applied: true,
+                modes: Vec::new(),
+                asked: 0,
+            };
             return Ok((output, vec![OutputEvent::Changed]));
         }
         if hdr && carried_none {
@@ -1016,7 +1030,11 @@ impl Output {
         // has not been said since: asked for again, it is sent again. Taken
         // for on the wire, the next channel at the same rate waited for a
         // report that was never coming and failed (`mode-timeout`).
-        let after_failure = state.content.as_ref().is_some_and(|content| content.failed.is_some());
+        let after_failure = state.content.as_ref().is_some_and(|content| content.failed.is_some() || content.refused.is_some());
+        // Whether the driver takes the film's frame at that mode is its owner's
+        // to ask, which needs the ones to go to where it does not.
+        let modes = target_key.map_or_else(Vec::new, |first| offer.film_modes(&state.kept, first, cadence, hdr));
+        let asked = if modes.is_empty() { 0 } else { mediabox_core::timeline::now_ns() };
         let output = ContentOutput {
             cadence,
             cadence_label: cadence.label(),
@@ -1030,6 +1048,8 @@ impl Output {
             // middle of the commit (FAZ 2F). Nor is the kept setting going
             // back after a film's: it is sent, and reported like any other.
             applied: on_wire == setting && settled && !after_failure,
+            modes,
+            asked,
         };
         eprintln!(
             "mediaboxd-rs: film {film} at {} fps: {}",
@@ -1051,15 +1071,24 @@ impl Output {
             request: state.requests,
             target_key,
             failed: None,
+            refused: None,
         });
         let mut events = Vec::new();
+        if !output.modes.is_empty() {
+            events.push(OutputEvent::FilmModes {
+                identity: identity.clone(),
+                asked,
+                modes: output.modes.iter().map(|mode| mode.timing_key).collect(),
+            });
+        }
         if on_wire != setting || unknown || after_failure {
             events.push(OutputEvent::Apply {
                 identity,
                 setting,
                 trial: None,
                 trial_seconds: None,
-                content: changes,
+                // At the kept mode too it is the film's to be refused.
+                content: changes || !output.modes.is_empty(),
                 as_of: mediabox_core::timeline::now_ns(),
             });
         }
@@ -1368,7 +1397,10 @@ impl Output {
             let mut events = self.follow(&mut state);
             let identity = match &report {
                 OwnerReport::Applied(applied) => &applied.identity,
-                OwnerReport::Failed { identity, .. } | OwnerReport::FilmShown { identity, .. } => identity,
+                OwnerReport::Failed { identity, .. }
+                | OwnerReport::FilmShown { identity, .. }
+                | OwnerReport::FilmMode { identity, .. }
+                | OwnerReport::FilmRefused { identity, .. } => identity,
             };
             if Some(identity) != state.identity.as_ref() {
                 return Err(format!(
@@ -1481,6 +1513,41 @@ impl Output {
                 }
                 OwnerReport::FilmShown { matching, .. } => {
                     state.film_shown = state.film_shown.max(matching);
+                }
+                OwnerReport::FilmMode { asked, timing_key, .. } => {
+                    // Its match is this one from here on: what the owner says
+                    // is applied, what is in force, what the film's end takes
+                    // back. Of a match made since, or one there already, it
+                    // says nothing.
+                    if let Some(content) = state.content.as_mut()
+                        && content.output.asked == asked
+                        && content.target_key != Some(timing_key)
+                        && let Some(found) = content.output.modes.iter().find(|mode| mode.timing_key == timing_key).cloned()
+                    {
+                        eprintln!(
+                            "mediaboxd-rs: film {}: the driver does not take its frame at {}; {} ({}) instead",
+                            content.film,
+                            content.target_key.map(|key| key.timing().label()).unwrap_or_default(),
+                            found.label,
+                            found.fit.label()
+                        );
+                        content.output.setting.resolution = ResolutionChoice::Timing { key: timing_key };
+                        content.output.matched = Some(found);
+                        content.output.applied = false;
+                        content.target_key = Some(timing_key);
+                        content.failed = None;
+                    }
+                }
+                // Of a film before this one's it is not said of this one. It is
+                // the film that is refused, not a setting.
+                OwnerReport::FilmRefused { asked, why, .. } => {
+                    if let Some(content) = state.content.as_mut()
+                        && !content.output.modes.is_empty()
+                        && content.output.asked == asked
+                    {
+                        eprintln!("mediaboxd-rs: film {}: {why}", content.film);
+                        content.refused = Some(why);
+                    }
                 }
                 OwnerReport::Failed { trial, error, identity } => {
                     eprintln!("mediaboxd-rs: the display's owner could not apply a setting: {error}");
@@ -1755,13 +1822,17 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
         /// The observer publishes generation `seq`: `edid` on HDMI-A-2, or
         /// nothing connected.
         fn observe(&self, seq: u64, edid: Option<&[u8]>) -> Option<OutputOffer> {
+            self.observe_from(seq, edid, &mediabox_platform::video::RK3588_HDMI)
+        }
+
+        fn observe_from(&self, seq: u64, edid: Option<&[u8]>, source: &mediabox_platform::video::SourceCaps) -> Option<OutputOffer> {
             let offer = edid.and_then(|edid| {
                 mediabox_platform::output::offer(
                     &kernel(),
                     edid,
                     "HDMI-A-2",
                     None,
-                    &mediabox_platform::video::RK3588_HDMI,
+                    source,
                 )
             });
             let report = edid.map(mediabox_platform::edid::EdidReport::of);
@@ -2188,6 +2259,139 @@ b3000101010101010101023a801871382d40582c45009f295300001e011d007251d01e206e285500
         assert!(rig.output().display_sync());
         output.set_display_sync(false).unwrap();
         assert!(!rig.output().display_sync());
+    }
+
+    /// A film's modes as an event named them, and their number.
+    type Named = (u64, Vec<TimingKey>);
+
+    /// Every event so far that puts something on the wire or names a film's
+    /// modes: `None` for the latter.
+    fn asked_for(events: &mut broadcast::Receiver<OutputEvent>) -> (Vec<Option<OutputSetting>>, Option<Named>) {
+        let (mut seen, mut modes) = (Vec::new(), None);
+        while let Ok(event) = events.try_recv() {
+            match event {
+                OutputEvent::Apply { setting, .. } => seen.push(Some(setting)),
+                OutputEvent::FilmModes { asked, modes: now, .. } => {
+                    seen.push(None);
+                    modes = Some((asked, now));
+                }
+                _ => {}
+            }
+        }
+        (seen, modes)
+    }
+
+    #[tokio::test]
+    async fn a_film_the_driver_takes_at_another_of_its_modes_is_matched_there_and_the_kept_one_comes_back() {
+        let rig = Rig::new();
+        let offer = rig.observe_from(1, Some(&bytes(SONY)), &mediabox_platform::source::I915.caps).unwrap();
+        let output = rig.output();
+        output.status();
+        let mut events = output.subscribe();
+        output.film_is_hdr(7, true);
+        let chosen = output.content_start(7, Cadence::from_fps(24.0).unwrap()).unwrap();
+        assert_eq!(chosen.matched.as_ref().unwrap().label, "3840x2160p24", "what is matched is as it was");
+        assert!(!chosen.applied);
+        let (seen, modes) = asked_for(&mut events);
+        let (asked, modes) = modes.unwrap();
+        assert_eq!(seen, [None, Some(chosen.setting.clone())], "the modes first, then the Apply");
+        assert_eq!(modes[0], chosen.matched.unwrap().timing_key);
+
+        // Of an earlier match, or a mode that is none of the film's: nothing.
+        let other = offer.mode("3840x2160p30").unwrap().timing_key;
+        let say = |asked, timing_key| output.owner_report(OwnerReport::FilmMode { identity: identity(&offer), asked, timing_key }).unwrap();
+        say(asked - 1, other);
+        say(asked, offer.mode("1920x1080i60").unwrap().timing_key);
+        assert_eq!(output.film_progress(7), FilmProgress::Pending);
+        assert_eq!(output.status().content.unwrap().setting, chosen.setting);
+
+        assert!(modes.contains(&other));
+        let status = say(asked, other);
+        let content = status.content.unwrap();
+        assert_eq!(content.matched.unwrap().label, "3840x2160p30");
+        assert_eq!(output.film_progress(7), FilmProgress::Pending, "until it is on");
+        output.owner_report(applied(&offer, &content.setting, None)).unwrap();
+        assert_eq!(output.film_progress(7), FilmProgress::Applied);
+        assert_eq!(output.modes().borrow().as_ref().unwrap().reason, ModeReason::Content);
+        // Said again, it is no change.
+        say(asked, other);
+        assert_eq!(output.film_progress(7), FilmProgress::Applied);
+        asked_for(&mut events);
+        output.content_end(7);
+        assert_eq!(asked_for(&mut events).0, [Some(output.status().setting)]);
+    }
+
+    #[tokio::test]
+    async fn a_film_on_the_mode_it_fits_names_its_modes_and_changes_nothing() {
+        let rig = Rig::new();
+        rig.observe_from(1, Some(&bytes(SONY)), &mediabox_platform::source::I915.caps).unwrap();
+        let output = rig.output();
+        output.status();
+        let mut events = output.subscribe();
+        output.film_is_hdr(3, false);
+        assert!(output.content_start(3, Cadence::from_fps(60.0).unwrap()).unwrap().applied);
+        assert_eq!(asked_for(&mut events).0, [None]);
+        // Where the driver is not asked, there are none to name.
+        rig.observe(2, Some(&bytes(SONY))).unwrap();
+        output.status();
+        asked_for(&mut events);
+        output.content_start(4, Cadence::from_fps(24.0).unwrap()).unwrap();
+        assert!(asked_for(&mut events).1.is_none());
+        assert!(output.status().content.unwrap().modes.is_empty());
+    }
+
+    /// Two films one after the other: what is said late of the first is not
+    /// said of the second.
+    #[tokio::test]
+    async fn a_film_refused_is_that_film_and_not_the_one_after_it() {
+        let rig = Rig::new();
+        let offer = rig.observe_from(1, Some(&bytes(SONY)), &mediabox_platform::source::I915.caps).unwrap();
+        let output = rig.output();
+        output.status();
+        let mut events = output.subscribe();
+        let refuse = |asked, why: &str| {
+            output.owner_report(OwnerReport::FilmRefused { identity: identity(&offer), asked, why: why.into() }).unwrap()
+        };
+        let start = |film, fps, events: &mut broadcast::Receiver<OutputEvent>| {
+            output.film_is_hdr(film, true);
+            output.content_start(film, Cadence::from_fps(fps).unwrap()).unwrap();
+            asked_for(events).1.unwrap().0
+        };
+        let first = start(7, 24.0, &mut events);
+        output.content_end(7);
+        let second = start(8, 25.0, &mut events);
+        assert!(second > first);
+
+        let before = output.film_progress(8);
+        refuse(first, "birincisi");
+        assert_eq!(output.film_progress(8), before, "an old number is not heard");
+        output.owner_report(OwnerReport::FilmMode {
+            identity: identity(&offer),
+            asked: first,
+            timing_key: offer.mode("3840x2160p30").unwrap().timing_key,
+        }).unwrap();
+        assert_eq!(output.film_progress(8), before);
+
+        // Its own is, at once, and no setting is said to be at fault.
+        let status = refuse(second, "ikincisi");
+        assert_eq!(output.film_progress(8), FilmProgress::Refused("ikincisi".into()));
+        assert_eq!(status.error, None);
+        // Nor does a report of the mode that was on the wire take it back.
+        output.owner_report(applied(&offer, &status.setting, None)).unwrap();
+        assert_eq!(output.film_progress(8), FilmProgress::Refused("ikincisi".into()));
+
+        // The same film asked for anew is asked about anew; and at a mode that
+        // was on the wire already it is refused just the same.
+        output.content_end(8);
+        let status = output.status();
+        output.owner_report(applied(&offer, &status.setting, None)).unwrap();
+        output.film_is_hdr(9, false);
+        assert!(output.content_start(9, Cadence::from_fps(60.0).unwrap()).unwrap().applied);
+        let third = asked_for(&mut events).1.unwrap().0;
+        refuse(second, "ikincisi");
+        assert_eq!(output.film_progress(9), FilmProgress::Applied);
+        refuse(third, "üçüncüsü");
+        assert_eq!(output.film_progress(9), FilmProgress::Refused("üçüncüsü".into()));
     }
 
     #[tokio::test]

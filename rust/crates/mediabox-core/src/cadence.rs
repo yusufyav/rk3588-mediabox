@@ -38,6 +38,11 @@ const SNAP_PPM: u64 = 200;
 /// order short of the thousand that separates 24 from 23.976.
 const MATCH_PPM: u64 = 100;
 
+/// How far it may sit where no closer one of the wanted size carries the film
+/// (`near`): a monitor's 59.95 Hz is no broadcast rate, and shows a 24p film's
+/// 3:2 with one frame held differently every twenty seconds or more.
+const NEAR_PPM: u64 = 1000;
+
 /// Frames per second, as the fraction they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Cadence {
@@ -140,6 +145,16 @@ impl CadenceFit {
 
 /// How `refresh` shows `cadence`, if it does.
 pub fn fit(cadence: Cadence, refresh: Refresh) -> Option<CadenceFit> {
+    within(cadence, refresh, MATCH_PPM)
+}
+
+/// The same, to within one part in a thousand: good enough where the choice is
+/// a smaller picture.
+pub fn near(cadence: Cadence, refresh: Refresh) -> Option<CadenceFit> {
+    within(cadence, refresh, NEAR_PPM)
+}
+
+fn within(cadence: Cadence, refresh: Refresh, ppm: u64) -> Option<CadenceFit> {
     if refresh.num == 0 {
         return None;
     }
@@ -148,20 +163,20 @@ pub fn fit(cadence: Cadence, refresh: Refresh) -> Option<CadenceFit> {
     let bottom = u128::from(refresh.den) * u128::from(cadence.num);
     // The nearest whole multiple, and how far the refresh is from it.
     let repeats = (top + bottom / 2) / bottom;
-    if (1..=16).contains(&repeats) && close(top, repeats * bottom) {
+    if (1..=16).contains(&repeats) && close(top, repeats * bottom, ppm) {
         return Some(CadenceFit::Exact {
             repeats: repeats as u32,
         });
     }
     // Two and a half: 2 * refresh = 5 * cadence.
-    if close(top * 2, bottom * 5) {
+    if close(top * 2, bottom * 5, ppm) {
         return Some(CadenceFit::Pulldown32);
     }
     None
 }
 
-fn close(a: u128, b: u128) -> bool {
-    a.abs_diff(b) * 1_000_000 <= b * u128::from(MATCH_PPM)
+fn close(a: u128, b: u128, ppm: u64) -> bool {
+    a.abs_diff(b) * 1_000_000 <= b * u128::from(ppm)
 }
 
 fn ppm(a: u64, b: u64) -> u64 {
@@ -181,6 +196,19 @@ mod tests {
 
     fn kernel(clock_khz: u64, htotal: u64, vtotal: u64) -> Refresh {
         Refresh::new(clock_khz * 1000, htotal * vtotal)
+    }
+
+    #[test]
+    fn a_monitor_s_60_is_near_a_film_s_3_2_and_fits_none() {
+        let monitor = kernel(241_500, 2720, 1481);
+        for fps in [24.0, 23.976] {
+            let film = Cadence::from_fps(fps).unwrap();
+            assert_eq!(fit(film, monitor), None);
+            assert_eq!(near(film, monitor), Some(CadenceFit::Pulldown32));
+        }
+        assert_eq!(near(Cadence::from_fps(60.0).unwrap(), monitor), Some(CadenceFit::Exact { repeats: 1 }));
+        assert_eq!(near(Cadence::from_fps(25.0).unwrap(), monitor), None);
+        assert_eq!(near(Cadence::from_fps(24.0).unwrap(), kernel(304_250, 2720, 1492)), None);
     }
 
     #[test]

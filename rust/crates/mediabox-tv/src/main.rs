@@ -2828,6 +2828,11 @@ impl App {
             }
             OutputEvent::Changed => spawn_output(mediabox_core::Request::OutputStatus),
             OutputEvent::FilmDeciding(now) => platform::film_deciding(now),
+            OutputEvent::FilmModes { identity, asked, modes } => {
+                if platform::identity().as_ref() == Some(&identity) {
+                    platform::film_modes(asked, modes);
+                }
+            }
         }
     }
 
@@ -14918,6 +14923,13 @@ fn follow_output(output: &Value, polled: bool) -> bool {
     let Some(ours) = platform::identity() else { return true };
     if status.display.as_ref().and_then(|display| display.identity()) != Some(ours.clone()) {
         return true;
+    }
+    match (&status.trial, &status.content) {
+        // The event about them may have been missed.
+        (None, Some(content)) if !content.modes.is_empty() => {
+            platform::film_modes(content.asked, content.modes.iter().map(|mode| mode.timing_key).collect());
+        }
+        _ => platform::no_film_modes(status.as_of),
     }
     // A trial first, then a film's frame rate, then what is kept: the same
     // order the daemon puts them on the wire in.

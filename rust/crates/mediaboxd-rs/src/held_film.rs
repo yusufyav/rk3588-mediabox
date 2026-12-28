@@ -331,6 +331,7 @@ impl HeldFilm {
                     self.hold().await;
                 }
                 FilmProgress::Pending => self.hold().await,
+                FilmProgress::Refused(why) => return Err(HeldEnd::NotShown(why)),
                 FilmProgress::Failed(refused) => {
                     let refusal = if mediabox_core::kernel_refused(&refused) {
                         format!("ekran denetleyicisi görüntü ayarını kabul etmedi ({refused})")

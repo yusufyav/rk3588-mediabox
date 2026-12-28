@@ -687,6 +687,13 @@ pub struct ContentOutput {
     /// The owner reported the matched mode committed.
     #[serde(default)]
     pub applied: bool,
+    /// Where the driver is asked which mode takes the film's frame: the modes,
+    /// best first (`OutputOffer::film_modes`), and when they were asked for, on
+    /// [`OutputStatus::as_of`]'s clock. As in [`OutputEvent::FilmModes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ContentMatch>,
+    #[serde(default)]
+    pub asked: u64,
 }
 
 /// A display generation, as the observer numbers it: `seq` moves when what it
@@ -1014,6 +1021,11 @@ pub enum OutputEvent {
     /// infoframes together on a modeset; a colour change at the same clock is
     /// an AV-muted update of its own).
     FilmDeciding(Deciding),
+    /// The modes a film may be shown at, best first, on the output and sink
+    /// `identity` names: its owner asks the driver about each with the film's
+    /// frame and uses the first one taken. Sent before the `Apply` that asks
+    /// for the first, or alone where that is on the wire. `asked` numbers it.
+    FilmModes { identity: DisplayIdentity, asked: u64, modes: Vec<TimingKey> },
 }
 
 /// What only the display's owner on this machine tells the daemon: what it
@@ -1035,6 +1047,13 @@ pub enum OwnerReport {
     /// owner that holds them until then: on a source that shows an HDR film
     /// no other way (`OutputLink::hdr_film_resizes`).
     FilmShown { identity: DisplayIdentity, matching: u64 },
+    /// The film whose modes `asked` numbers (`OutputEvent::FilmModes`) goes to
+    /// this one of them, the driver not taking its frame at those before it.
+    /// The commit's own `Applied` comes after it.
+    FilmMode { identity: DisplayIdentity, asked: u64, timing_key: TimingKey },
+    /// The film whose modes `asked` numbers goes up at none of them, and why,
+    /// in the viewer's words. The display stays as it is.
+    FilmRefused { identity: DisplayIdentity, asked: u64, why: String },
 }
 
 /// Whether an owner's `error` is the kernel's answer to a commit (the

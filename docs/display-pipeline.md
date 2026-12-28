@@ -969,6 +969,21 @@ is, and nothing shows a PQ film on an SDR link in its own colours. So
   the film's own rate (`OutputOffer::hdr_content_mode`). This is the one case
   where a film changes the resolution, and it holds with "match the refresh"
   off as well.
+* **The driver is asked whether it takes the film.** A mode may carry a film's
+  rate and colours and still refuse its picture: 3840x1600 P010 at 1080p120 was
+  EINVAL on an EQ14 with a 2560x1440 monitor. Which limit that was is not
+  known, and none is written down. The daemon sends the modes in the order
+  they are wanted (`OutputOffer::film_modes`, `OutputEvent::FilmModes`): the
+  match, the chosen size where its refresh fits to a part in a thousand, other
+  sizes whose refresh fits, then the nearest size and the slowest. The
+  interface asks about each with the whole commit and the film's own frame
+  (`TEST_ONLY`, `SplitDisplay::film_mode`) and uses the first one taken, SDR
+  films included; the daemon hears which (`OwnerReport::FilmMode`). A mode
+  refused after it was taken in the test, in the commit or on the film's
+  frames, is left for the next, three times at most (`FilmModes`). Where none
+  takes it the display stays as it is, the film is not shown, and the viewer
+  reads why (`OwnerReport::FilmRefused`, by the number of the match: a word
+  about the film before is not this one's).
 * **One commit.** The mode, `max bpc`, `Colorspace`, `HDR_OUTPUT_METADATA`, the
   film's first frame and an interface frame drawn for it go together
   (`commit_switch`). Until then the film's frames wait

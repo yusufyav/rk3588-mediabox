@@ -33,6 +33,7 @@ mod cadence;
 mod cec;
 mod ethernet;
 mod fan_chip;
+mod film_modes;
 mod output;
 pub mod power;
 mod timing;
@@ -52,6 +53,7 @@ pub use audio::{
     AudioMode, AudioPlan, AudioSetting, AudioStatus, CapsSource, SadEntry, SinkAudio, StreamAudio,
 };
 pub use cadence::{Cadence, CadenceFit};
+pub use film_modes::FilmModes;
 pub use fan_chip::{
     FAN_CHIP_BACKEND, FAN_CHIP_DEFAULT, FanChip, FanChipCurve, FanChipError, fan_chip_preset,
     fan_chip_resolve,
