@@ -27,3 +27,8 @@ logs/
 # Release bundles. The appliance archive is a GitHub Release asset, not a blob
 # in the tree; releases/current.env pins the one this repository installs.
 /dist/
+
+# The satellite receiver's files are their owner's (docs/platform/dvb.md) and
+# are in no commit and no package.
+libdvb_usb_phy.so
+dvb-usb-it9303-*.fw

@@ -1,0 +1,70 @@
+The browser's launcher on an Intel box: video by VA-API instead of the V4L2
+library over Rockchip MPP, and the sound device the plan names. Applied to
+packaging/mediabox-browser by scripts/intel/build.sh as it is staged; the
+launcher in the tree is the RK3588's, untouched.
+--- a/mediabox-browser
++++ b/mediabox-browser
+@@ -46,7 +46,8 @@
+ # television address and the Chromecast string are both gone and the browser
+ # asks for youtube.com as itself. Spatial navigation below is what makes the
+ # desktop page reachable from four arrow keys.
+-AGENT="${MEDIABOX_BROWSER_AGENT:-Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36}"
++# On this machine that is what the browser says by itself.
++AGENT="${MEDIABOX_BROWSER_AGENT:-}"
+ 
+ # Measurement, off unless asked for, bound to loopback. Playing video in a
+ # browser on this board is a claim that has to be checked rather than assumed.
+@@ -102,12 +103,10 @@
+ elif [ -n "$audio_volume_pcm" ] && [ -f /etc/alsa/conf.d/61-mediabox-volume.conf ]; then
+   audio="--alsa-output-device=$audio_volume_pcm"
+ elif [ -x "$platform" ]; then
+-  card="$("$platform" alsa-card 2>/dev/null || true)"
+-  driver="$("$platform" alsa-driver 2>/dev/null || true)"
+-  if [ -n "$card" ] && [ -n "$driver" ] && [ -f "/usr/share/alsa/cards/$driver.conf" ]; then
+-    audio="--alsa-output-device=hdmi:CARD=$card,DEV=0"
+-  elif [ -n "$card" ]; then
+-    audio="--alsa-output-device=plughw:CARD=$card,DEV=0"
++  # The plan's own device by name: an HD Audio card has a PCM for each output,
++  # and which one is the television's is not DEV=0.
++  if [ -n "${audio_pcm:-}" ]; then
++    audio="--alsa-output-device=$audio_pcm"
+   else
+     # Not `default`, which is card 0: when the output's card is not firmly
+     # known, a page is silent rather than playing to another television.
+@@ -183,12 +182,12 @@
+ # kernel on a lookup that misses for every fd in the process but the decoder's.
+ # The node it finds there is the codec list the unit bind-mounts at
+ # /dev/video0, inside this browser's own /dev and nowhere else on the box.
+-BROWSER_RUNTIME="${MEDIABOX_BROWSER_RUNTIME:-/opt/rk3588-mediabox/browser-runtime}"
+-V4L2_SHIM="$BROWSER_RUNTIME/lib/libv4l/v4l2convert.so"
+-[ -e "$V4L2_SHIM" ] || V4L2_SHIM=""
+-
++#
++# None of that here: the decoder is the display driver's, by VA-API, the
++# backend Chromium chooses by itself, AV1 included. It hands its pictures to GL
++# without a copy only where ANGLE draws with GL, so that is named; newer
++# versions try Vulkan first.
+ # shellcheck disable=SC2086  # $debug, $kiosk and $audio are empty or known flags.
+-LD_PRELOAD="${V4L2_SHIM}${LD_PRELOAD:+:$LD_PRELOAD}" \
+ /usr/bin/chromium \
+   $debug \
+   $kiosk \
+@@ -197,7 +196,8 @@
+   --no-sandbox \
+   --ozone-platform=wayland \
+   --user-data-dir="$PROFILE" \
+-  --user-agent="$AGENT" \
++  ${AGENT:+--user-agent="$AGENT"} \
++  --use-gl=angle --use-angle=gl \
+   --enable-spatial-navigation \
+   --load-extension="$REMOTE_EXTENSION" \
+   --no-first-run \
+@@ -211,7 +211,7 @@
+   --overscroll-history-navigation=0 \
+   --autoplay-policy=no-user-gesture-required \
+   --hide-scrollbars \
+-  --enable-features=AcceleratedVideoDecoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,PreferV4L2VideoAcceleration \
++  --enable-features=AcceleratedVideoDecoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL \
+   "$url" || true
+ 
+ exec /usr/bin/swaymsg exit

@@ -126,6 +126,8 @@ pub struct Frame {
     /// assuming: MPP hands back LINEAR on this board, but a tiled AFBC frame
     /// from something else must not be imported as if it were not.
     pub modifier: u64,
+    /// Columns not to show at each side (mediabox-live, of a tiled buffer).
+    pub crop_x: u32,
     /// What the numbers in the buffer mean. The plane converts YCbCr to RGB in
     /// hardware and has to be told which matrix and which range to use; it
     /// defaults to BT.601 limited, which is right for a DVD and wrong for
@@ -139,6 +141,7 @@ pub struct FrameInfo {
     pub fourcc: Fourcc,
     pub width: u32,
     pub height: u32,
+    pub crop_x: u32,
     pub colour: Colour,
 }
 
@@ -969,7 +972,8 @@ impl VideoPlane {
         let Some(props) = self.props else { return false };
         request.add_property(self.plane, props.fb, Value::Framebuffer(Some(imported.framebuffer)));
         request.add_property(self.plane, props.crtc, Value::CRTC(Some(crtc)));
-        let src = [0, 0, u64::from(frame.width) << 16, u64::from(frame.height) << 16];
+        let shown = frame.width.saturating_sub(2 * frame.crop_x);
+        let src = [u64::from(frame.crop_x) << 16, 0, u64::from(shown) << 16, u64::from(frame.height) << 16];
         for (handle, value) in props.src.iter().zip(src) {
             request.add_property(self.plane, *handle, Value::UnsignedRange(value));
         }
@@ -1531,6 +1535,7 @@ impl Server {
                                     pitches: quad_at(&bytes, 32),
                                     offsets: quad_at(&bytes, 48),
                                     modifier: u64_at(&bytes, 64),
+                                    crop_x: (u32_at(&bytes, 76) >> 16) & 0xff,
                                     colour: Colour {
                                         encoding: u64::from(u32_at(&bytes, 76) & 0xf),
                                         range: u64::from((u32_at(&bytes, 76) >> 4) & 0x1),
@@ -2183,6 +2188,7 @@ impl<D: ControlDevice + Clone> Sink<D> {
                         fourcc: frame.fourcc,
                         width: frame.width,
                         height: frame.height,
+                        crop_x: frame.crop_x,
                         colour: frame.colour,
                     };
                     self.arrived = Some(std::time::Instant::now());
@@ -3890,6 +3896,7 @@ mod tests {
             offsets: [0, 0, 0, 0],
             planes: 2,
             modifier: 0,
+            crop_x: 0,
             colour: Colour {
                 encoding: 1,
                 range: 0,

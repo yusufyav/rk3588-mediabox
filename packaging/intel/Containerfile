@@ -19,3 +19,12 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     libdisplay-info-dev libass-dev libasound2-dev libarchive-dev libjpeg-dev \
     liblcms2-dev libuchardet-dev libzimg-dev libbluray-dev libdvdnav-dev \
     libcdio-paranoia-dev liblua5.2-dev libva-dev
+
+# Live television's player and its own GStreamer, on the same FFmpeg, with the
+# Rust of the other binaries.
+FROM player AS live
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    flex bison xz-utils libglib2.0-dev liborc-0.4-dev libmpg123-dev
+COPY --from=rust /opt/rustup /opt/rustup
+COPY --from=rust /opt/cargo /opt/cargo
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/cargo HOME=/tmp PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin

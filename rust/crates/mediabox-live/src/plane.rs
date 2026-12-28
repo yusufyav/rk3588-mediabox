@@ -14,6 +14,9 @@
 //!                  28 planes
 //! ```
 //!
+//! Bits 16 to 23 of a frame's flags: columns to leave off at each side, of a
+//! tiled buffer, whose start cannot be moved.
+//!
 //! A frame message (kind 5, FRAME_TIMED) carries 8 bytes more than the
 //! others: when it is due on
 //! the panel, CLOCK_MONOTONIC nanoseconds -- the clock of the kernel's
@@ -77,6 +80,8 @@ pub struct Picture {
     /// vo_mediabox's colour_flags.
     pub colour: u32,
     pub display: (u32, u32),
+    /// Columns the interface leaves off at each side: of a tiled buffer.
+    pub crop_x: u32,
 }
 
 pub enum Sent {
@@ -233,7 +238,7 @@ impl Plane {
         }
         message[64..72].copy_from_slice(&picture.modifier.to_le_bytes());
         put32(&mut message, 72, picture.planes as u32);
-        put32(&mut message, 76, picture.colour);
+        put32(&mut message, 76, picture.colour | (picture.crop_x << 16));
         put32(&mut message, 80, picture.display.0);
         put32(&mut message, 84, picture.display.1);
         message[MESSAGE..TIMED].copy_from_slice(&due_ns.to_le_bytes());

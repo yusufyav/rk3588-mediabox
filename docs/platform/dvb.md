@@ -91,8 +91,8 @@ FIFO. The display keeps its mode through the change
 
 | Path | What |
 |---|---|
-| `/var/lib/mediabox-dvb/firmware/libdvb_usb_phy.so` | Kanky Link 2.103/2.109/2.110 arm64 library: AVL62X1 patch + RDA5815M tables, read as data, SHA-256 checked |
-| `/var/lib/mediabox-dvb/firmware/dvb-usb-it9303-01.fw` | bridge firmware (Linux), SHA-256 checked; loaded when the device comes up COLD (every plug-in) |
+| `/var/lib/mediabox-dvb/firmware/libdvb_usb_phy.so` | Kanky Link 2.103/2.109/2.110 arm64 library: AVL62X1 patch + RDA5815M tables and the bridge firmware, loaded from it when the device comes up COLD (every plug-in); read as data, SHA-256 checked |
+| `/var/lib/mediabox-dvb/firmware/dvb-usb-it9303-01.fw` | Linux's bridge firmware, SHA-256 checked by the installers; not loaded (it left the tuner unreadable) |
 | `/var/lib/mediabox-dvb/recording.ts` | a captured multiplex, for `source: recording` |
 | `/var/lib/mediabox/live-guide.json` | the multiplexes the receiver has been on: services and EIT events (the control plane's) |
 
@@ -101,7 +101,13 @@ dependencies and are carried by the private appliance release.  The installer
 places and verifies them even when no receiver is attached.  `recording.ts` and
 `live-guide.json` remain per-device mutable state and are never released.
 
-`mediabox-dvb firmware-check` verifies the first two without touching USB.
+On an Intel box they are in no package: `scripts/intel/install.sh` puts them
+there from the directory `MEDIABOX_DVB_FIRMWARE` names, both checked, and says
+when the box has none; `--receiver` puts these two alone.
+
+`mediabox-dvb firmware-check` verifies what is read from the library (patch,
+tables, bridge firmware) without touching USB; it does not read the `.fw`,
+whose SHA-256 the installers check.
 `mediabox-dvb selftest [--recording FILE]` checks libusb's symbols (no
 context, no device), the firmware, the TS pipeline and SPS reader, a FIFO
 and the recording, and reports `usb_open_attempts` (must be 0). Only

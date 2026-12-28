@@ -321,7 +321,11 @@ impl Ethernet {
         if !self.commands {
             return Ok(());
         }
-        run(NETPLAN, &["generate"]).await?;
+        if crate::wireless::configures_by_service() {
+            crate::wireless::regenerate().await?;
+        } else {
+            run(NETPLAN, &["generate"]).await?;
+        }
         run(NETWORKCTL, &["reload"]).await?;
         if let Some(interface) = interface {
             run(NETWORKCTL, &["reconfigure", interface]).await?;

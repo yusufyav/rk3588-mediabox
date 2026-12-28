@@ -33,6 +33,7 @@ const IW: &str = "/usr/sbin/iw";
 const IP: &str = "/usr/sbin/ip";
 const RFKILL: &str = "/usr/sbin/rfkill";
 const NETPLAN: &str = "/usr/sbin/netplan";
+const NETPLAN_CONFIGURE: &str = "netplan-configure.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const WPA_CLI: &str = "/usr/sbin/wpa_cli";
 const RESOLVECTL: &str = "/usr/bin/resolvectl";
@@ -896,8 +897,21 @@ async fn adopt_foreign(interface: &str) -> Result<(), String> {
 /// measured: "cannot create file /run/systemd/system/netplan-ovs-cleanup.service:
 /// Read-only file system" -- but netplan's generator runs in PID 1 on a
 /// reload, which is exactly what `netplan apply` itself relies on.
-async fn regenerate() -> Result<(), String> {
-    run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["daemon-reload"]).await.map(|_| ())
+///
+/// From 1.2 on the generator writes units alone, and what networkd and the
+/// supplicant read is written by a service: measured, a reload left both as
+/// they were.
+pub(crate) async fn regenerate() -> Result<(), String> {
+    run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["daemon-reload"]).await?;
+    if configures_by_service() {
+        run_within(CONNECT_TIMEOUT, SYSTEMCTL, &["restart", NETPLAN_CONFIGURE]).await?;
+    }
+    Ok(())
+}
+
+/// netplan 1.2 or later. An RK3588 box and Debian 13 have 1.1.
+pub(crate) fn configures_by_service() -> bool {
+    Path::new("/usr/lib/systemd/system").join(NETPLAN_CONFIGURE).exists()
 }
 
 /// One verb to the supplicant netplan started for this interface. It says

@@ -138,6 +138,9 @@ menu_loses() {
   saved="$(sed -n 's/^prev_saved_entry=//p' "$env" 2>/dev/null)"
   [ -n "$saved" ] || saved="$(sed -n 's/^saved_entry=//p' "$env" 2>/dev/null)"
   next="$(sed -n 's/^next_entry=//p' "$env" 2>/dev/null)"
+  # Another system's entry, in custom.cfg: in neither menu, and as it was after
+  # either. This system's own is then the first.
+  if [ -n "$saved" ] && grep -qsF -- "--id $saved " "${1%/*}/custom.cfg"; then saved=; fi
   there="$there" saved="$saved" next_entry="$next" awk '
     function unquoted(s,    t, i, q) {
       q = substr(s, 1, 1)

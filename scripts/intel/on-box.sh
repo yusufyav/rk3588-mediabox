@@ -2,8 +2,12 @@
 #
 # The half of scripts/intel/install.sh that runs on the Intel box.
 #
-#   on-box.sh install <stage>    install a stage; what it replaces is kept
+#   on-box.sh install <stage> [<files>]
+#                                install a stage; what it replaces is kept
 #   on-box.sh rollback           put the last kept state back
+#   on-box.sh receiver <files>   the satellite receiver's files only; no
+#                                state is kept
+# <files> is a directory with the receiver's files, removed at the end.
 #
 # A kept state is a directory under $kept, one per install:
 #
@@ -26,10 +30,26 @@
 # -- is finished backwards from it: by the trap where there is one, else by
 # the next rollback or install. Every step of going back can be run again.
 #
-# Not put back: packages installed for the product (systemd-resolved goes on
-# answering, for ifupdown's dhcpcd as well), bluealsa-aplay's
+# Installing what is installed already leaves no state: it would be one that
+# goes back to the same version, in front of the one that does not.
+#
+# Not put back: packages installed for the product, bluealsa-aplay's
 # enablement, /var/lib/mediabox/display-owner. State under /var/lib is the
-# box's and is in no kept state.
+# box's and is in no kept state; so are the receiver's files, which are of no
+# version: each is one known by its sum, before and after.
+#
+# What depends on the box's distribution -- its packages, who has its network,
+# how it boots -- is in on-box-debian.sh and on-box-arch.sh: the same functions
+# in both. A stage has one of them, in front of this file, in its on-box.sh:
+#
+#   box_known            whether this is a box of that distribution
+#   net_files            the /etc files the network's functions put
+#   pending              under $kept, a change of the network waiting for a boot
+#   network_known, network_reads <stage>    whether the network can be changed
+#   network_keep <state>, network_forward, network_back <state>
+#   packages <list>, fan_tools <stage>
+#   system_forward       before the product's units start
+#   system_back <state>  after its files are back
 set -euo pipefail
 umask 022
 
@@ -53,8 +73,13 @@ intel_box() {
 }
 
 stop_all() {
-  systemctl stop mediabox-player.service 2>/dev/null || true
-  systemctl stop mediabox-tv-ui mediaboxd-rs mediabox-media-worker \
+  systemctl stop mediabox-player.service mediabox-dvb.service 2>/dev/null || true
+  # The daemon before Kodi and the browser, and what Kodi's end asks for after
+  # them: else the interface comes up in the middle of this.
+  systemctl stop mediaboxd-rs 2>/dev/null || true
+  systemctl stop kodi mediabox-browser 2>/dev/null || true
+  systemctl stop mediabox-display-recover 2>/dev/null || true
+  systemctl stop mediabox-tv-ui mediabox-media-worker \
     mediabox-display-observer mediabox-bt-agent 2>/dev/null || true
   # After the daemon that writes to the chip: the firmware's fan curve goes back
   # in it and the driver out, by the script of the version that is there.
@@ -76,351 +101,15 @@ product_units() {
   { cat "$prefix/share/units" 2>/dev/null || true; printf '%s\n' "${units[@]}"; } | awk '!seen[$0]++'
 }
 
-# ---------------------------------------------------------------- the network
-#
-# The wired ports are networkd's in the product (packaging/intel/network), and
-# ifupdown's on the Debian it is installed over. Who has them is said by these
-# files, and they change together or not at all: with the new ones on the disk
-# and the old owner still on the port, the first `netplan apply` or `networkctl
-# reload` of the running product would give the port two owners, or none. So
-# while a cable is in -- it may be what this runs over -- they are left as they
-# are and the change waits in $pending for the next boot, where a unit makes it
-# before anything looks at a port. With no cable in, the same script makes it
-# at once.
-net_files=(etc/netplan/10-dhcp-all-interfaces.yaml etc/network/interfaces)
-pending="$kept/network-pending"
-handover=mediabox-network-handover
-# While the change waits, networkd is not to take a port ifupdown has, whatever
-# file is written for it (an address tried on the television): first in order,
-# and gone with /run at the boot.
-hands_off=/run/systemd/network/00-mediabox-ifupdown.network
-# There while the ports change hands at once: found by the next run, that was
-# cut short, and the files being right says nothing of who has the ports. A
-# boot settles it, and it is gone with /run.
-begun=/run/mediabox-network-begun
-
-net_file() { [ "$1" = "${net_files[0]}" ] || [ "$1" = "${net_files[1]}" ]; }
-
-# The wired ports ifupdown has, by its own record: written as it starts on a
-# port, and the same for an `auto` one, which networking.service brings up, as
-# for an `allow-hotplug` one, which has a unit of its own.
-ifupdown_ports() {
-  { ifquery --state 2>/dev/null || true; } | sed -n 's/^\(e[^=]*\)=.*/\1/p'
-}
-
-# ifupdown_has <root>: the interfaces there gives ifupdown a wired port.
-ifupdown_has() { grep -qsE '^[[:space:]]*iface[[:space:]]+e' "$1/etc/network/interfaces"; }
-
-# ifupdown_drop <port>: by the file that gave it the port, which is still there.
-ifupdown_drop() {
-  systemctl stop "ifup@$1.service"
-  if ifupdown_ports | grep -xF "$1" >/dev/null; then ifdown "$1"; fi
-}
-
-# ifupdown_take <port>: as the boot does it. The unit is for `allow-hotplug`
-# ports only and does nothing to another; that one's DHCP client is given a
-# unit too, not to be left in the session this runs in.
-ifupdown_take() {
-  if ifquery --allow hotplug -l | grep -xF "$1" >/dev/null; then
-    systemctl start "ifup@$1.service"
-  else
-    systemd-run -q --no-block -p Type=oneshot -p RemainAfterExit=yes ifup "$1"
-  fi
-}
-
-wired_in_use() {
-  local port
-  for port in /sys/class/net/e*; do
-    if [ "$(cat "$port/carrier" 2>/dev/null)" = 1 ]; then return 0; fi
-  done
-  return 1
-}
-
-# The wired ports are set up as Debian's installer leaves them, or as this
-# product does: DHCP and nothing else. Anything written by hand -- an address,
-# a bridge, a radio given to ifupdown, another netplan file for the wires --
-# would be lost, and is a person's to move first. So is a port given to
-# ifupdown in a file of its own: the product's interfaces reads that one too.
-# The file the product puts its own in the place of is looked into as well:
-# DHCP on the wires, as Armbian, an installer or this product writes it, and
-# nothing else.
-network_known() {
-  local other='' file
-  for file in /etc/network/interfaces /etc/network/interfaces.d/*; do
-    [ -f "$file" ] || continue
-    # What is known is named; any other line is somebody's.
-    other+="$(awk -v main="$([ "$file" = /etc/network/interfaces ] && echo 1)" '
-      { sub(/#.*/, "") } NF == 0 { next }
-      $1 == "iface" && NF == 4 && $2 == "lo" && $3 ~ /^inet6?$/ && $4 == "loopback" { next }
-      $1 == "iface" && NF == 4 && main && $2 ~ /^e/ && $3 ~ /^inet6?$/ && $4 ~ /^(dhcp|auto)$/ { next }
-      $1 ~ /^source/ && $2 ~ /^\/etc\/network\/interfaces\.d(\/\*)?$/ { next }
-      $1 == "auto" || $1 ~ /^allow-/ || $1 ~ /^no-/ { next }
-      { print }' "$file")"
-  done
-  other+="$(grep -lE '^[[:space:]]*(ethernets|bridges|bonds|vlans):' /etc/netplan/*.yaml 2>/dev/null |
-    grep -vE '/(10-dhcp-all-interfaces|60-mediabox-ethernet)\.yaml$' || true)"
-  file="/${net_files[0]}"
-  if [ -f "$file" ] && ! plain_dhcp "$file"; then other+="${other:+$'\n'}$file"; fi
-  [ -z "$other" ] || {
-    printf '%s\n' "the wired network is set up by hand; move it to netplan first. Nothing was changed:" "$other" >&2
-    return 1
-  }
-}
-
-# plain_dhcp <netplan file>: what the product's own file does for the ports it
-# names, and nothing beside it: DHCP of both kinds, no wait at boot, on ports
-# the product's `e*` takes too. Every line is a known one with the value it has
-# there; anything else would be lost, or come out otherwise.
-plain_dhcp() {
-  awk '
-    function no() { bad = 1; exit }
-    function ours(port) { return port ~ /^e[][A-Za-z0-9_.*?-]*$/ }
-    function done_with() { if (port != "" && !(four && six && free && ours(port))) bad = 1 }
-    { sub(/(^|[ \t])#.*/, ""); sub(/[ \t\r]+$/, "") }
-    $0 == "" || $0 == "---" { next }
-    /\t/ { no() }
-    {
-      match($0, /^ */); depth = RLENGTH
-      line = substr($0, depth + 1); gsub(/["\047]/, "", line)
-      while (levels && depth <= at[levels]) levels--
-      up = levels ? key[levels] : ""
-      if (line !~ /^[^ :]+:( |$)/) no()
-      name = line; sub(/:.*/, "", name)
-      value = line; sub(/^[^:]*:[ ]*/, "", value)
-      at[++levels] = depth; key[levels] = name
-      yes = value ~ /^(true|yes|on)$/
-    }
-    levels == 1 { if (name != "network" || value != "") no(); next }
-    levels == 2 && name == "version" { if (value != "2") no(); next }
-    levels == 2 && name == "renderer" { if (value != "networkd") no(); next }
-    levels == 2 { if (name != "ethernets" || value != "") no(); next }
-    key[2] != "ethernets" { no() }
-    levels == 3 { if (value != "") no(); done_with(); port = name; four = six = free = 0; next }
-    levels == 4 && name == "dhcp4" && yes { four = 1; next }
-    levels == 4 && name == "dhcp6" && yes { six = 1; next }
-    levels == 4 && name == "optional" && yes { free = 1; next }
-    levels == 4 && name == "match" && value == "" { port = "?"; next }
-    levels == 4 && name == "match" && value ~ /^[{] *name: *[^,{}]+[}]$/ {
-      port = value; sub(/^[{] *name: */, "", port); sub(/ *[}]$/, "", port); next
-    }
-    levels == 5 && up == "match" && name == "name" && value != "" { port = value; next }
-    { no() }
-    END { done_with(); exit bad }' "$1"
-}
-
-# netplan takes the files there are with the ones of <stage>. One it does not
-# take, were it the radio's alone, would keep the wired ports from networkd at
-# every boot. Tried in a directory of its own.
-netplan_reads() {
-  local root="$kept/.netplan-try" said
-  rm -rf "$root"
-  mkdir -p "$root/etc" "$root/run"
-  if [ -d /etc/netplan ]; then cp -a /etc/netplan "$root/etc/"; fi
-  if [ -d /run/netplan ]; then cp -a /run/netplan "$root/run/"; fi
-  cp -a "$1/network/etc/netplan" "$root/etc/"
-  if ! said="$(/usr/libexec/netplan/generate --root-dir "$root" 2>&1)"; then
-    printf '%s\n' "netplan does not take the files in /etc/netplan; correct them first. The product was not changed:" \
-      "${said//$root/}" >&2
-    rm -rf "$root"
-    return 1
-  fi
-  rm -rf "$root"
-}
-
-# The script and the unit that make a waiting change.
-write_handover() {
-  cat >"$kept/$handover" <<'HANDOVER'
-#!/bin/bash
-# Written by scripts/intel/on-box.sh: gives the wired ports to networkd, or
-# back to ifupdown, by the files in network-pending. Whose the ports are is said
-# by one file, /etc/network/interfaces: it changes first on the way back, and
-# on the way to networkd last, when netplan has written what networkd is to
-# read. Wherever this ends, by itself or not, the ports are the one's or the
-# other's; what is left of the change is made at the next boot.
-#
-# "settle" is for after it, however it ended: while the change waits and the
-# ports are ifupdown's, networkd is to take none, whatever file there is for it.
-set -euo pipefail
-umask 022
-pending=/var/lib/mediabox-install/network-pending
-hand=/etc/netplan/60-mediabox-ethernet.yaml
-hands_off=/run/systemd/network/00-mediabox-ifupdown.network
-ifupdowns() { grep -qsE '^[[:space:]]*iface[[:space:]]+e' "$1/etc/network/interfaces"; }
-if [ "${1:-}" = settle ]; then
-  if [ -d "$pending" ] && ifupdowns ""; then
-    mkdir -p /run/systemd/network
-    printf '[Match]\nName=e*\n\n[Link]\nUnmanaged=yes\n' >"$hands_off"
-  else
-    rm -f "$hands_off"
-  fi
-  exit 0
-fi
-[ -d "$pending" ] || exit 0
-put() {
-  [ -e "$pending/files/$1" ] || return 0
-  mkdir -p "/$(dirname "$1")"
-  cp -a "$pending/files/$1" "/$1.mediabox-new"
-  mv -fT "/$1.mediabox-new" "/$1"
-}
-if ifupdowns "$pending/files"; then put etc/network/interfaces; fi
-put etc/netplan/10-dhcp-all-interfaces.yaml
-while read -r rel; do rm -f "/$rel"; done <"$pending/remove"
-# An address given to a port on the television is netplan's: put by while
-# ifupdown has the port, and there again when networkd does.
-if [ -e "$pending/aside" ]; then
-  if [ -e "$hand" ]; then mv -fT "$hand" "$hand.ifupdown"; fi
-  rm -f "/run${hand#/etc}" # one still being tried
-elif [ -e "$hand.ifupdown" ] && [ ! -e "$hand" ]; then
-  mv -T "$hand.ifupdown" "$hand"
-fi
-/usr/libexec/netplan/generate
-put etc/network/interfaces
-sync
-rm -rf "$pending.done"
-mv -T "$pending" "$pending.done"
-if [ -e "$pending.done/last" ]; then
-  rm -f /etc/systemd/system/mediabox-network-handover.service \
-    /etc/systemd/system/sysinit.target.wants/mediabox-network-handover.service
-fi
-rm -rf "$pending.done"
-HANDOVER
-  cat >"/etc/systemd/system/$handover.service" <<'UNIT'
-# Written by scripts/intel/on-box.sh.
-[Unit]
-Description=Hand the wired ports over between ifupdown and networkd
-DefaultDependencies=no
-ConditionPathExists=/var/lib/mediabox-install/network-pending
-After=systemd-remount-fs.service
-# udev starts ifupdown's ports as it finds them; networkd reads its files as
-# it starts, and is only started by netplan where there were netplan files
-# before this ran.
-Before=systemd-udev-trigger.service network-pre.target systemd-networkd.service networking.service shutdown.target
-Wants=network-pre.target systemd-networkd.service
-Conflicts=shutdown.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/bash /var/lib/mediabox-install/mediabox-network-handover
-ExecStopPost=/bin/bash /var/lib/mediabox-install/mediabox-network-handover settle
-# The network waits for this, and a oneshot has no end of its own.
-TimeoutStartSec=90
-
-[Install]
-WantedBy=sysinit.target
-UNIT
-  systemctl enable -q "$handover.service"
-}
-
-drop_handover() {
-  systemctl disable -q "$handover.service" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$handover.service" "$kept/$handover"
-}
-
-# network_to <wanted>: files/, what is to be there; remove, what is not;
-# ports, what ifupdown is to have up; aside and last, as the script reads them.
-network_to() {
-  local want="$1" rel port same=yes back=no
-  # A change that was still waiting is not wanted any more: the files are
-  # what they were before it. Gone at once: the next boot would make what a
-  # removal cut short had left of it.
-  rm -rf "$pending.old"
-  if [ -d "$pending" ]; then
-    mv -T "$pending" "$pending.old"
-    sync
-    rm -rf "$pending.old"
-  fi
-  rm -f "$hands_off"
-  if [ -e "$begun" ]; then same=no; fi
-  for rel in "${net_files[@]}"; do
-    if [ -e "$want/files/$rel" ] && ! cmp -s "$want/files/$rel" "/$rel"; then same=no; fi
-    if grep -qxF "$rel" "$want/remove" && [ -e "/$rel" ]; then same=no; fi
-  done
-  # An address given on the television while the change waited.
-  if [ -e "$want/aside" ] &&
-    { [ -e /etc/netplan/60-mediabox-ethernet.yaml ] || [ -e /run/netplan/60-mediabox-ethernet.yaml ]; }; then same=no; fi
-  if [ "$same" = yes ]; then
-    if [ -e "$want/last" ]; then drop_handover; fi
-    rm -rf "$want"
-    return
-  fi
-  write_handover
-  sync
-  mv -T "$want" "$pending"
-  sync
-  if wired_in_use; then
-    bash "$kept/$handover" settle
-    echo "== a cable is in: the wired ports change hands at the next boot, and may get another address then"
-    return
-  fi
-  local ports
-  ports="$(cat "$pending/ports")"
-  : >"$begun"
-  for port in $(ifupdown_ports); do ifupdown_drop "$port"; done
-  if ifupdown_has "$pending/files"; then back=yes; fi
-  if ! bash "$kept/$handover"; then
-    bash "$kept/$handover" settle
-    # On the way back the ports are ifupdown's by now, and netplan's part can
-    # wait: a file netplan does not take is no reason to stay half way.
-    if [ "$back" = no ] || ! ifupdown_has ""; then return 1; fi
-    echo "== netplan's files were not written anew; it is tried again at every boot"
-  fi
-  systemctl daemon-reload
-  systemctl start systemd-networkd.service
-  networkctl reload
-  if [ "$back" = yes ] && [ -z "$ports" ]; then
-    echo "== ifupdown had no wired port up when this state was kept; the ones it is to have come up at the next boot"
-  fi
-  for port in $ports; do
-    ifupdown_take "$port" || echo "== $port was not taken back by ifupdown; the next boot does it"
-  done
-  rm -f "$begun"
-}
-
-# The network this version is to have.
-network_forward() {
-  local want="$kept/.network-want"
-  rm -rf "$want"
-  mkdir -p "$want"
-  cp -a "$kept/.network" "$want/files"
-  : >"$want/remove"
-  : >"$want/ports"
-  network_to "$want"
-}
-
-# network_back <state>: the network there was when the state was kept.
-network_back() {
-  local keep="$1" want="$kept/.network-want" rel
-  rm -rf "$want"
-  if [ -d "$keep/network-pending" ]; then
-    cp -a "$keep/network-pending" "$want"
-    network_to "$want"
-    return
-  fi
-  mkdir -p "$want/files/etc"
-  : >"$want/remove"
-  for rel in "${net_files[@]}"; do
-    if grep -qxF "$rel" "$keep/created"; then
-      echo "$rel" >>"$want/remove"
-    elif [ -e "$keep/$rel" ]; then
-      ( cd "$keep" && cp -a --parents "$rel" "$want/files/" )
-    fi
-  done
-  cat "$keep/ifupdown" 2>/dev/null >"$want/ports" || true
-  [ -e "$keep/handover" ] || : >"$want/last"
-  if [ ! -e "$keep/hand" ] && ifupdown_has "$want/files"; then
-    : >"$want/aside"
-  fi
-  network_to "$want"
-}
-
 # start_all <file naming the units>
 start_all() {
   local list
   mapfile -t list <"$1"
-  systemctl enable -q "${list[@]}"
-  systemctl start "${list[@]}"
+  systemctl enable -q "${list[@]}" && systemctl start "${list[@]}"
 }
 
+# check install | back: of a version gone back to, live television is only told
+# about: it is that version, whatever it has.
 check() {
   local unit failed=0
   sleep 8
@@ -431,7 +120,83 @@ check() {
       echo "  FAIL  $unit"; journalctl -b -u $unit -n 15 --no-pager; failed=1
     fi
   done
+  if ! check_live; then
+    if [ "$1" = back ]; then echo "  --    (live television, of the version gone back to: a warning only)"; else failed=1; fi
+  fi
   return $failed
+}
+
+# Live television's programs start on this box and its decoders are there. No
+# USB is opened and nothing is drawn.
+check_live() {
+  local gst="$prefix/gstreamer-1.26" bin name said failed=0
+  # Straight at its libraries: started without a plan of the sound it ends by
+  # itself, and would open nothing.
+  for bin in mediabox-live mediabox-dvb; do
+    if [ ! -e "$prefix/bin/$bin" ]; then echo "  FAIL  $bin is not in this version"; failed=1; continue; fi
+    if said="$(ldd "$prefix/bin/$bin" 2>&1)" && ! grep -q 'not found' <<<"$said"; then
+      echo "  ok    $bin"
+    else
+      echo "  FAIL  $bin"; grep 'not found' <<<"$said" || true; failed=1
+    fi
+  done
+  # libusb is opened by name as the program runs, so asked of the program; the
+  # receiver's files only where the box has the ones known (receiver_files says).
+  said="$("$prefix/bin/mediabox-dvb" selftest 2>/dev/null || true)"
+  if python3 -c '
+import json, sys
+report = json.loads(sys.argv[1])
+bad = [c for c in report["checks"] if not c["ok"] and (c["name"] != "firmware" or sys.argv[2] == "files")]
+for c in bad: print("       ", c["name"], c["detail"])
+sys.exit(bool(bad) or report["usb_open_attempts"] != 0)' "$said" \
+    "$(receiver_known /var/lib/mediabox-dvb/firmware && echo files || true)" 2>/dev/null; then
+    echo "  ok    mediabox-dvb selftest"
+  else
+    echo "  FAIL  mediabox-dvb selftest"; failed=1
+  fi
+  mkdir -p /var/cache/mediabox-live
+  for name in vah264dec vah265dec vampeg2dec vadeinterlace; do
+    if GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0" GST_REGISTRY_1_0="/var/cache/mediabox-live/gstreamer-registry.$(uname -m).bin" \
+      timeout 60 "$gst/bin/gst-inspect-1.0" --exists "$name" 2>/dev/null; then
+      echo "  ok    $name"
+    elif [ "$name" = vadeinterlace ]; then
+      echo "  --    $name is not there: interlaced channels (1080i, 576i) do not open"
+    else
+      echo "  FAIL  $name"; failed=1
+    fi
+  done
+  return $failed
+}
+
+# receiver_put <dir>: the receiver's files from there, each whole or not at
+# all, and only as they are known. By the program of the version installed.
+receiver_put() {
+  local from="$1" to=/var/lib/mediabox-dvb/firmware name
+  receiver_known "$from" || { echo "$from does not hold the receiver's two files as they are known; they were not changed" >&2; return 1; }
+  install -d -m 0700 /var/lib/mediabox-dvb "$to"
+  for name in libdvb_usb_phy.so dvb-usb-it9303-01.fw; do
+    chown root:root "$from/$name"
+    chmod 0600 "$from/$name"
+    put "$from/$name" "$to/$name"
+  done
+  sync
+}
+
+receiver_known() {
+  "$prefix/bin/mediabox-dvb" firmware-check --firmware-dir "$1" >/dev/null 2>&1 &&
+    echo "5213a5a38872661277a2cc1b2dfdfe88faf06f41205f460f3b51857f0568b484  $1/dvb-usb-it9303-01.fw" | sha256sum --quiet -c - 2>/dev/null
+}
+
+# The receiver's own files, which no package has (install.sh).
+receiver_files() {
+  local dir=/var/lib/mediabox-dvb/firmware
+  if [ ! -e "$dir/libdvb_usb_phy.so" ] || [ ! -e "$dir/dvb-usb-it9303-01.fw" ]; then
+    echo "its files are not on this box; live television does not start (MEDIABOX_DVB_FIRMWARE, install.sh --receiver)"
+  elif receiver_known "$dir"; then
+    echo "its files are there"
+  else
+    echo "its files are not the ones known; live television does not start (MEDIABOX_DVB_FIRMWARE, install.sh --receiver)"
+  fi
 }
 
 # put <from> <to>: a file with its mode, whole or not at all. Directories
@@ -442,52 +207,6 @@ put() {
   rm -f "$2.mediabox-new"
   cp -a "$1" "$2.mediabox-new"
   mv -fT "$2.mediabox-new" "$2"
-}
-
-packages() {
-  local package port names missing=()
-  while read -r package; do
-    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep 'ok installed' >/dev/null || missing+=("$package")
-  done <"$1"
-  [ "${#missing[@]}" -gt 0 ] || return 0
-  echo "== packages: ${missing[*]}"
-  names="$(grep '^nameserver' /etc/resolv.conf 2>/dev/null || true)"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
-  # Started before the bus knew its user, it has no name there until it is
-  # started again.
-  case " ${missing[*]} " in
-    *" systemd-resolved "*)
-      systemctl restart systemd-resolved.service
-      # A port ifupdown keeps until the next boot: its dhcpcd tells resolved of
-      # its name servers only when the lease is renewed. Told now, as it would.
-      for port in $(ifupdown_ports); do
-        [ -z "$names" ] || resolvconf -a "$port" <<<"$names" || true
-      done
-      ;;
-  esac
-}
-
-# What the fan's driver is built with on this box (mediabox-fan-driver): the
-# headers of the kernel that runs, those that come with each later one, and
-# make; the compiler comes with the headers. Not among the product's packages:
-# without them the fan runs by the firmware's curve, and nothing else is less.
-# Not where the kernel's own driver knows the chip (Linux 7.4).
-fan_tools() {
-  local package missing=()
-  "$1/root$prefix/bin/mediabox-fan-driver" builds || return 0
-  for package in "linux-headers-$(uname -r)" linux-headers-amd64 make; do
-    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep 'ok installed' >/dev/null || missing+=("$package")
-  done
-  [ "${#missing[@]}" -gt 0 ] || return 0
-  echo "== for the fan's driver: ${missing[*]}"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq || true
-  for package in "${missing[@]}"; do
-    apt-get install -y -qq --no-install-recommends "$package" >/dev/null ||
-      echo "== $package was not installed; the fan may stay on the firmware's curve"
-  done
 }
 
 # under_way: the state an install or a rollback was cut short on, if one was.
@@ -506,10 +225,11 @@ prepare() {
   mkdir "$kept/.etc"
   cp -a "$1/root/etc" "$kept/.etc/"
   cp -a "$1/network" "$kept/.network"
-  sed "s#  root/opt/rk3588-mediabox/#  $prefix.new/#; s#  root/etc/#  $kept/.etc/etc/#; s#  network/#  $kept/.network/#" "$kept/.sums" |
+  sed "/  packages\//d; s#  root/opt/rk3588-mediabox/#  $prefix.new/#; s#  root/etc/#  $kept/.etc/etc/#; s#  network/#  $kept/.network/#" "$kept/.sums" |
     sha256sum --quiet -c -
   sed -n 's#^[^ ]*  root/etc/#etc/#p' "$kept/.sums" >"$prefix.new/share/etc-files"
   printf '%s\n' "${units[@]}" >"$prefix.new/share/units"
+  cp "$kept/.sums" "$prefix.new/share/stage-sums"
 }
 
 # keep_state <dir>: what is installed now, but for the prefix itself.
@@ -519,7 +239,7 @@ keep_state() {
   if [ -d "$prefix" ]; then echo yes; else echo no; fi >"$keep/previous"
   { cat "$prefix.new/share/etc-files"; printf '%s\n' "${net_files[@]}"
     cat "$prefix/share/etc-files" 2>/dev/null || true; } |
-    LC_ALL=C sort -u >"$keep/files"
+    sed '/^$/d' | LC_ALL=C sort -u >"$keep/files"
   : >"$keep/created"
   while read -r rel; do
     if [ -e "/$rel" ]; then ( cd / && cp -a --parents "$rel" "$keep/" ); else echo "$rel" >>"$keep/created"; fi
@@ -531,19 +251,28 @@ keep_state() {
   for unit in "${masked[@]}"; do
     case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in masked*) ;; *) echo "$unit" ;; esac
   done >"$keep/unmasked"
-  ifupdown_ports >"$keep/ifupdown"
-  if [ -e "/etc/systemd/system/$handover.service" ]; then : >"$keep/handover"; fi
-  if [ -e /etc/netplan/60-mediabox-ethernet.yaml ]; then : >"$keep/hand"; fi
-  # A change still waiting for its boot is part of the state.
-  if [ -d "$pending" ]; then cp -a "$pending" "$keep/network-pending"; fi
+  network_keep "$keep"
   "$prefix.new/bin/mediabox-hdmi-level" keep "$keep/hdmi-level"
   sync
   : >"$keep/ready"
   sync
 }
 
+# The EXIT trap until the product is touched.
+untouched() {
+  local status=$?
+  receiver_gone
+  [ "$status" = 0 ] || echo "the install ended before it changed the product ($(cat "$prefix/BUILD-INFO" 2>/dev/null || echo none)); there is nothing to roll back" >&2 || true
+}
+
+# The receiver's files this was given, wherever this ends. In /run, for an end
+# that asks nobody.
+receiver_gone() { [ -z "$receiver" ] || rm -rf "$receiver"; }
+
 install_() {
-  local stage="$1" keep rel unit
+  local stage="$1" keep rel unit same
+  trap untouched EXIT
+  trap 'exit 129' HUP INT TERM PIPE
   keep="$(under_way)"
   if [ -n "$keep" ]; then
     echo "== an install or a rollback was cut short; it is taken back first"
@@ -554,7 +283,7 @@ install_() {
     echo "$kept and $prefix are not on one file system; nothing was changed" >&2; exit 1; }
   network_known || exit 1
   packages "$stage/runtime-packages.txt"
-  netplan_reads "$stage" || exit 1
+  network_reads "$stage" || exit 1
   fan_tools "$stage"
 
   # Everything that takes room or time, with the product still running.
@@ -584,10 +313,13 @@ install_() {
   # Named by the control plane's ReadWritePaths=, which systemd wants there.
   install -d -m 0755 /etc/netplan
   install -d -m 0750 /var/lib/mediabox /var/lib/mediabox-browser
+  # Kodi's home, which its unit wants there (tmpfiles.d/mediabox-kodi.conf).
+  install -d -m 0755 /var/tmp/kodi-home
 
   systemctl mask -q "${masked[@]}"
   systemctl disable -q --now bluealsa-aplay.service 2>/dev/null || true
   reload_all
+  system_forward
   network_forward
   systemctl enable -q bluealsa.service
   systemctl restart bluealsa.service
@@ -595,14 +327,22 @@ install_() {
   # once, a choice made later in Settings stays.
   [ -e /var/lib/mediabox/display-owner ] || echo mediabox >/var/lib/mediabox/display-owner
   start_all "$prefix/share/units"
-  echo "== installed $(cat "$prefix/BUILD-INFO"); before it: $keep"
-  check
+  if [ -n "$receiver" ]; then receiver_put "$receiver"; fi
+  check install
   echo "== fan: $(cat /run/mediabox-fan/driver 2>/dev/null || echo "no driver")"
   echo "== hdmi level: $(cat /run/mediabox-hdmi-level/status 2>/dev/null || echo "not known")"
+  echo "== satellite receiver: $(receiver_files)"
+  if cmp -s "$prefix/share/stage-sums" "$keep/prefix/share/stage-sums"; then same=yes; else same=no; fi
   sync
   rm -f "$kept/in-progress"
-  trap - EXIT HUP INT TERM PIPE
+  trap receiver_gone EXIT
+  trap - HUP INT TERM PIPE
+  echo "== installed $(cat "$prefix/BUILD-INFO"); before it: $keep"
   rm -rf "$kept/.etc" "$kept/.network" "$kept/.sums"
+  if [ "$same" = yes ]; then
+    rm -rf "$keep"
+    echo "== the same version was there; what --rollback goes back to is as it was"
+  fi
   prune
 }
 
@@ -612,6 +352,7 @@ taken_back() {
   local status=$?
   trap - EXIT
   trap '' HUP INT TERM PIPE
+  receiver_gone
   echo "the install failed ($status); taking it back" >&2 || true
   local went
   # Not in an `||` list: set -e would be off inside it.
@@ -619,7 +360,13 @@ taken_back() {
   ( set -e; go_back "$taking" ) >"$kept/taken-back.log" 2>&1
   went=$?
   cat "$kept/taken-back.log" >&2 || true
-  [ "$went" = 0 ] || echo "it could not be taken back; run --rollback" >&2 || true
+  if [ -L "$kept/in-progress" ]; then
+    echo "it could not be taken back; run --rollback" >&2 || true
+  elif [ "$went" != 0 ]; then
+    echo "it is taken back and does not run; there is nothing to roll back" >&2 || true
+  else
+    echo "it is taken back; there is nothing to roll back" >&2 || true
+  fi
   exit 1
 }
 
@@ -664,9 +411,11 @@ go_back() {
   # What the kernel is given changes at the next boot, not here.
   if [ -e "$level" ]; then bash "$level" back "$keep/hdmi-level"; fi
   reload_all
+  system_back "$keep"
   network_back "$keep"
   if [ "$previous" = yes ]; then
-    start_all "$keep/units"
+    start_all "$keep/units" || {
+      echo "the version before is in place and its units do not start; run --rollback again" >&2; return 1; }
     echo "== back to $(cat "$prefix/BUILD-INFO")"
   else
     if [ -e "$keep/unmasked" ]; then mapfile -t masked <"$keep/unmasked"; fi
@@ -678,7 +427,10 @@ go_back() {
   mv -T "$keep" "$kept/.done"
   rm -f "$kept/in-progress"
   rm -rf "$kept/.done"
-  if [ "$previous" = yes ]; then check; fi
+  if [ "$previous" = yes ] && ! check back; then
+    echo "the version before is in place and does NOT RUN (FAIL above); another --rollback would go to an older one" >&2
+    return 1
+  fi
 }
 
 # The whole states, oldest first.
@@ -699,25 +451,43 @@ prune() {
   done
 }
 
+version() {
+  if [ -e "$1/BUILD-INFO" ]; then
+    echo "$(date -r "$1/BUILD-INFO" '+%Y-%m-%d %H:%M') $(grep -o 'source=[^ ]*' "$1/BUILD-INFO" | tail -n 1)"
+  else echo "no product"; fi
+}
+
 rollback() {
-  local keep
+  local keep to
   keep="$(under_way)"
   [ -n "$keep" ] || keep="$(states | tail -n 1)"
   [ -n "$keep" ] || { echo "nothing kept to go back to; nothing was changed" >&2; exit 1; }
+  # Cut short before the version was moved there, it is still in place.
+  if [ -d "$keep/prefix" ]; then to="$keep/prefix"; elif [ "$(cat "$keep/previous" 2>/dev/null)" = no ]; then to=; else to="$prefix"; fi
+  echo "== going back from $(version "$prefix") to $(version "$to")"
   go_back "$keep"
 }
 
 intel_box || { echo "$(uname -n) is not an Intel box (x86_64, i915, no device tree); nothing was changed" >&2; exit 1; }
+box_known || { echo "$(uname -n) runs another distribution than this was built for; nothing was changed" >&2; exit 1; }
 case "${1:-}" in
   install) : "${2:?install needs the stage}" ;;
+  receiver) : "${2:?receiver needs a directory}" ;;
   rollback) ;;
-  *) echo "usage: on-box.sh install <stage> | rollback" >&2; exit 2 ;;
+  *) echo "usage: on-box.sh install <stage> [<files>] | receiver <files> | rollback" >&2; exit 2 ;;
 esac
+receiver=
+case "$1" in install) receiver="${3:-}" ;; receiver) receiver="$2" ;; esac
+trap receiver_gone EXIT
 mkdir -p "$kept"
 exec 9>"$kept/.lock"
 flock -n 9 || { echo "another install or rollback is running; nothing was changed" >&2; exit 1; }
 rm -rf "$kept/.done"
 case "$1" in
   install) install_ "$2" ;;
+  receiver)
+    [ -z "$(under_way)" ] || { echo "an install or a rollback was cut short; run --rollback first" >&2; exit 1; }
+    receiver_put "$receiver"
+    echo "== satellite receiver: $(receiver_files)" ;;
   rollback) rollback ;;
 esac

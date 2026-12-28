@@ -57,7 +57,7 @@ script in the tree is the RK3588's, untouched.
            was="$(printf '%s\n' "$props" | sed -n "s/^$1=//p" | head -1)"
            written="${written:+$written,}$1(${was:-absent})"
            ;;
-@@ -483,9 +489,16 @@
+@@ -483,9 +489,18 @@
      }
      reset Colorspace
      reset HDR_OUTPUT_METADATA
@@ -66,12 +66,14 @@ script in the tree is the RK3588's, untouched.
 -    reset color_format
 +    # i915 has no `color_format`. An HDR film's depth is taken back to the
 +    # interface's eight bits: with no EDID to go by, the link is held to the
-+    # least it can be asked for.
++    # least it can be asked for. Kodi's unit asks for more: it never sets the
++    # depth, and at eight bits its HDR film would be sent in eight.
++    bpc="${MEDIABOX_HDMI_MAX_BPC:-8}"
 +    case "$props" in
-+      *"max bpc=8"* | "") ;;
++      *"max bpc=$bpc"* | "") ;;
 +      *"max bpc="*)
-+        "$MODETEST" -M i915 -w "$conn:max bpc:8" >/dev/null 2>&1 || true
-+        written="${written:+$written,}max bpc"
++        "$MODETEST" -M i915 -w "$conn:max bpc:$bpc" >/dev/null 2>&1 || true
++        written="${written:+$written,}max bpc->$bpc"
 +        ;;
 +    esac
      echo "mediabox-hdmi-prepare: connector-reset=${written:-none}" >&2

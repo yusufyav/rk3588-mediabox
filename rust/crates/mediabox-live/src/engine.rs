@@ -609,9 +609,12 @@ pub const LATENCY_MS: u64 = 150;
 /// The same for VA-API's decoders. They hold a picture back until those shown
 /// before it are out and say so, 120 ms of a 25 fps MPEG-2 channel, which
 /// with the 60 ms of the rest is more than `LATENCY_MS`: the pipeline refused
-/// it as too short (2026-12-26, EQ14). Room for five pictures at 25 fps, what
-/// the picture buffer of an SD H.264 channel holds at level 3.
-const VA_LATENCY_MS: u64 = 260;
+/// it as too short (2026-12-26, EQ14). TRT HABER HD's three make the least 260
+/// (its recording, 2026-12-27); a channel that does not say how many it needs
+/// is held for all its picture buffer has. Room for five pictures at 25 fps,
+/// what that of an SD H.264 channel holds at level 3, beside the 140 of the
+/// rest.
+const VA_LATENCY_MS: u64 = 340;
 
 /// The waits before each try at the sound device again, after one failed:
 /// 1.55 s in all, then it is given up on until asked again. The HDMI
@@ -1166,6 +1169,129 @@ fn video_decoder<'a>(chosen: &'a str, name: &str) -> &'a str {
         (VA, _) => "vampeg2dec",
         _ => chosen,
     }
+}
+
+/// Whether the pictures of these caps have two fields.
+fn interlaced(caps: &gst::CapsRef) -> bool {
+    caps.structure(0).and_then(|s| s.get::<&str>("interlace-mode").ok()).is_some_and(|mode| mode != "progressive")
+}
+
+/// The frames a second of an interlaced broadcast. One of field pictures
+/// (TRT's 1080i) can count its fields: a frame of two is never more than 30.
+fn frame_rate(rate: gst::Fraction) -> gst::Fraction {
+    if rate.numer() > 30 * rate.denom() { gst::Fraction::new(rate.numer(), 2 * rate.denom()) } else { rate }
+}
+
+/// What makes two pictures of each interlaced frame, 50 a second of a 25 fps
+/// broadcast: the display driver's video processor. What is progressive goes
+/// through untouched. Empty for a codec whose decoder there knows no fields
+/// (HEVC), and where the driver has no deinterlacer: an interlaced channel
+/// then says so and ends, for there is no deinterlacing in software here, and
+/// a progressive one plays.
+///
+/// `refuse`: said once for a stream that cannot be shown here; it is the
+/// channel's end, not a fault to open it again for.
+fn va_deinterlacer(
+    name: &str,
+    decoder: &gst::Element,
+    refuse: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<Vec<gst::Element>, String> {
+    if name == "video/x-h265" {
+        return Ok(Vec::new());
+    }
+    let decoded = decoder.static_pad("src").ok_or("çözücünün çıkışı yok")?;
+    let Ok(fields) = make("vadeinterlace") else {
+        let refused = AtomicBool::new(false);
+        decoded.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            match &info.data {
+                Some(gst::PadProbeData::Event(event)) => {
+                    if let gst::EventView::Caps(caps) = event.view() {
+                        let now = interlaced(caps.caps());
+                        if now && !refused.swap(now, Ordering::SeqCst) {
+                            refuse("geçmeli yayın bu cihazda gösterilemiyor: vadeinterlace yok");
+                        }
+                        refused.store(now, Ordering::SeqCst);
+                    }
+                    gst::PadProbeReturn::Ok
+                }
+                _ if refused.load(Ordering::SeqCst) => gst::PadProbeReturn::Drop,
+                _ => gst::PadProbeReturn::Ok,
+            }
+        });
+        return Ok(Vec::new());
+    };
+    // By the picture before, where the driver has it; else its first method.
+    let adaptive = fields
+        .find_property("method")
+        .and_then(|method| gst::glib::EnumClass::with_type(method.value_type()))
+        .is_some_and(|methods| methods.value_by_nick("adaptive").is_some());
+    if adaptive {
+        fields.set_property_from_str("method", "adaptive");
+    }
+    // It doubles the rate its caps say and gives each picture half of what its
+    // frame says it lasts: both are told of whole frames. (A frame of which
+    // only one field was timed says a field's time.)
+    decoded.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, |pad, info| {
+        let rate_of = |caps: &gst::CapsRef| {
+            let rate = caps.structure(0)?.get::<gst::Fraction>("framerate").ok()?;
+            (interlaced(caps) && rate.numer() > 0).then_some(rate)
+        };
+        let told = match &mut info.data {
+            Some(gst::PadProbeData::Event(event)) => match event.view() {
+                gst::EventView::Caps(caps) => rate_of(caps.caps()).filter(|&rate| frame_rate(rate) != rate).map(|rate| {
+                    let mut caps = caps.caps_owned();
+                    caps.make_mut().set("framerate", frame_rate(rate));
+                    gst::event::Caps::builder(&caps).seqnum(event.seqnum()).build()
+                }),
+                _ => None,
+            },
+            Some(gst::PadProbeData::Buffer(buffer)) => {
+                if let Some(rate) = pad.current_caps().and_then(|caps| rate_of(&caps)).map(frame_rate) {
+                    let ns = 1_000_000_000 * rate.denom() as u64 / rate.numer() as u64;
+                    buffer.make_mut().set_duration(gst::ClockTime::from_nseconds(ns));
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(told) = told {
+            info.data = Some(gst::PadProbeData::Event(told));
+        }
+        gst::PadProbeReturn::Ok
+    });
+    // It reports four frames of latency and has none: it waits for no later
+    // frame (`num_backward_references` is 0 there). Counted, they are more
+    // than `VA_LATENCY_MS` has room for.
+    let out = fields.static_pad("src").ok_or("vadeinterlace çıkışı yok")?;
+    let before = decoded.clone();
+    out.add_probe(gst::PadProbeType::QUERY_UPSTREAM, move |_, info| {
+        if let Some(query) = info.query_mut()
+            && matches!(query.view(), gst::QueryView::Latency(_))
+            && before.query(query)
+        {
+            return gst::PadProbeReturn::Handled;
+        }
+        gst::PadProbeReturn::Ok
+    });
+    // Dma-bufs all the way, which is all the plane takes: it gives what it is
+    // given. Where the decoder and what is after it have none in common the
+    // channel ends, asked as the decoder will ask at this very event.
+    let input = decoder.static_pad("sink").ok_or("çözücünün girişi yok")?;
+    input.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(event)) = &info.data
+            && event.type_() == gst::EventType::Caps
+            && decoded.allowed_caps().is_none_or(|caps| caps.is_empty())
+        {
+            eprintln!(
+                "mediabox-live: ortak biçim yok; çözücü verir: {}; vadeinterlace alır: {}",
+                decoded.query_caps(None),
+                decoded.peer_query_caps(None)
+            );
+            refuse("çözücü ile vadeinterlace aynı DMA-buf biçimini konuşmuyor");
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(vec![fields])
 }
 
 fn first_of(factories: &[&str]) -> Option<gst::Element> {
@@ -3130,7 +3256,23 @@ impl Engine {
             // frame already on its way when the channel changed was shown
             // and counted as the next channel's first (measured 2026-10-25,
             // CEM TV's 1920x1080 frame "0 ms" into TV 5).
-            if let Some(out) = decoder.static_pad("src") {
+            // VA-API's decoders give a frame of two fields as it is; the
+            // element after them makes a picture of each, as MPP's decoder
+            // does itself.
+            let fields = if self.options.video_decoder == VA {
+                let engine = Arc::downgrade(self);
+                va_deinterlacer(name, &decoder, move |why| {
+                    // Not of a channel that is already left.
+                    if let Some(engine) = engine.upgrade()
+                        && engine.shared.generation.load(Ordering::SeqCst) == generation
+                    {
+                        (engine.fail)(Some(format!("Kanal oynatılamıyor: {why}")));
+                    }
+                })?
+            } else {
+                Vec::new()
+            };
+            if let Some(out) = fields.last().unwrap_or(&decoder).static_pad("src") {
                 let shared = Arc::clone(&self.shared);
                 let branch_key = Arc::clone(&branch_key);
                 let presentation = Mutex::new(PresentationTimeline::default());
@@ -3242,6 +3384,7 @@ impl Engine {
             let video_elements: Arc<Mutex<Vec<gst::Element>>> = Arc::new(Mutex::new(Vec::new()));
             let video_pads: Arc<Mutex<Vec<(gst::Element, gst::Pad)>>> = Arc::new(Mutex::new(Vec::new()));
             let mut elements = vec![parser, decoder];
+            elements.extend(fields);
             if self.options.video_decoder == VA {
                 // Any memory would do for the sink, and these elements then
                 // keep their own: the plane wants dma-bufs, tiled as decoded.
@@ -6094,9 +6237,8 @@ fn describe(caps: &gst::CapsRef, va: bool) -> Option<Described> {
         (width, (u64::from(height) * pd / pn) as u32)
     };
     // The aspect a stream signals is the picture's, the 704 middle columns
-    // of a 720-wide SD line: the blanking at its sides is left off. By moving
-    // where the buffer starts, which a tiled one does not allow.
-    let crop_x = if width == 720 && modifier == 0 && matches!(info.format(), gst_video::VideoFormat::Nv12 | gst_video::VideoFormat::Nv16) {
+    // of a 720-wide SD line: the blanking at its sides is left off (`picture`).
+    let crop_x = if width == 720 && matches!(info.format(), gst_video::VideoFormat::Nv12 | gst_video::VideoFormat::Nv16) {
         SD_BLANKING_COLUMNS
     } else {
         0
@@ -6136,9 +6278,12 @@ fn picture(found: &Described, buffer: &gst::BufferRef) -> Option<Picture> {
     let meta = buffer.meta::<gst_video::VideoMeta>()?;
     let (planes, offsets, strides) = (meta.n_planes() as usize, meta.offset(), meta.stride());
     let planes = planes.min(4);
+    // Left off by moving where the buffer starts, or, where the layout is
+    // tiled and that cannot be moved, by the interface as it shows it.
+    let (skipped, crop_x) = if found.modifier == 0 { (found.crop_x, 0) } else { (0, found.crop_x) };
     let mut picture = Picture {
         fourcc: found.fourcc,
-        width: found.width - 2 * found.crop_x,
+        width: found.width - 2 * skipped,
         height: found.height,
         planes,
         fds: [-1; 4],
@@ -6147,6 +6292,7 @@ fn picture(found: &Described, buffer: &gst::BufferRef) -> Option<Picture> {
         modifier: found.modifier,
         colour: found.colour,
         display: found.display,
+        crop_x,
     };
     for plane in 0..planes {
         let offset = offsets[plane];
@@ -6158,7 +6304,7 @@ fn picture(found: &Described, buffer: &gst::BufferRef) -> Option<Picture> {
         // starts inside the dma-buf, plus the columns cut off its left: one
         // byte a column in either plane of NV12 and NV16 (the chroma's two
         // bytes cover two columns).
-        picture.offsets[plane] = (skip + memory.offset()) as u32 + found.crop_x;
+        picture.offsets[plane] = (skip + memory.offset()) as u32 + skipped;
         picture.pitches[plane] = strides[plane] as u32;
     }
     Some(picture)

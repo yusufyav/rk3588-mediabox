@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Home, out of Kodi and back to the interface, on an Intel box. On an RK3588
+  the control plane answers the television remote's Home key, which it reads
+  from HDMI-CEC; an N150 has no CEC, and its remote is a keyboard to Kodi.
+  The same request to it as CEC's (a surface switch), and the keys the
+  interface takes for Home. In a unit of its own, for it outlives the Kodi it
+  has stopped.
+-->
+<keymap>
+  <global>
+    <keyboard>
+      <home>System.Exec(systemd-run --no-block --quiet --collect /opt/rk3588-mediabox/bin/mediaboxctl surface switch ui)</home>
+      <browser_home>System.Exec(systemd-run --no-block --quiet --collect /opt/rk3588-mediabox/bin/mediaboxctl surface switch ui)</browser_home>
+      <homepage>System.Exec(systemd-run --no-block --quiet --collect /opt/rk3588-mediabox/bin/mediaboxctl surface switch ui)</homepage>
+    </keyboard>
+  </global>
+</keymap>

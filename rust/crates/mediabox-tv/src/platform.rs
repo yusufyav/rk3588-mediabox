@@ -1141,11 +1141,16 @@ fn presenter(stage: Arc<Stage>, kms: SharedKms, crtc: control::crtc::Handle) {
                         if s.out_fence.is_some() {
                             // No commit of this thread is in flight, and there
                             // is no event of the other to wait for: the kernel
-                            // is asked again after the next vblank, the first
-                            // time its flip can have completed.
+                            // is asked again while the coming vblank can still
+                            // be reached -- left for the one after, the film
+                            // frame was lost each time (2 in 5 minutes of live
+                            // television, EQ14 2026-12-28) -- and then after
+                            // that vblank.
                             let now = monotonic_now_ns();
-                            let last = vblank_now(&kms, crtc).and_then(|(_, at)| at).unwrap_or(now);
-                            s.busy_until = Some((last + s.period_ns).max(now) + 1_000_000);
+                            let vblank = vblank_now(&kms, crtc).and_then(|(_, at)| at).unwrap_or(now) + s.period_ns;
+                            let soon = now + 1_000_000;
+                            let reaches = soon + (UI_MARGIN.as_nanos() as u64) < vblank;
+                            s.busy_until = Some(if reaches { soon } else { vblank.max(now) + 1_000_000 });
                             flip_fatal(s.stuck_since.get_or_insert_with(std::time::Instant::now).elapsed());
                             drop(s);
                             stage.changed.notify_all();
@@ -3599,6 +3604,33 @@ impl SplitDisplay {
         }
     }
 
+    /// The interface's plane off, the CRTC left lit and black. Where that plane
+    /// is an overlay, its last frame would stay over whatever the next owner
+    /// draws on the primary: neither Kodi nor a compositor turns off a plane
+    /// that it does not use itself. False: it is still on.
+    fn interface_off(&self) -> bool {
+        use control::property::Value;
+        let Some(plane) = self.primary_plane() else {
+            eprintln!("mediabox-tv.platform ERROR: the interface's plane is not found, and is not turned off");
+            return false;
+        };
+        let mut request = control::atomic::AtomicModeReq::new();
+        for (name, value) in [("FB_ID", Value::Framebuffer(None)), ("CRTC_ID", Value::CRTC(None))] {
+            if let Some(property) = find_property(&self.kms, plane, name) {
+                request.add_property(plane, property, value);
+            }
+        }
+        let mut off = self.kms.atomic_commit(control::AtomicCommitFlags::empty(), request.clone());
+        if off.is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            off = self.kms.atomic_commit(control::AtomicCommitFlags::empty(), request);
+        }
+        if let Err(error) = &off {
+            eprintln!("mediabox-tv.platform ERROR: the interface's plane could not be turned off: {error}");
+        }
+        off.is_ok()
+    }
+
     fn release_display(&self) {
         if self.released.replace(true) {
             return;
@@ -3626,6 +3658,11 @@ impl SplitDisplay {
         if self.stack.interface_in_film_curve && self.signalled.get().is_some() {
             self.leave_hdr();
         }
+        // Still on, it would cover the next owner: the display is then not left
+        // lit but switched off, and every plane of it with it.
+        let clear = self.stack.planes != Planes::FilmOnPrimary
+            || self.presentation.borrow().current.is_none()
+            || self.interface_off();
         // The CRTC is left lit, on this process's last frame, and the device
         // is handed to systemd instead of closed; see `fdstore`. Switching it
         // off here -- as this used to -- is what let the kernel console put the
@@ -3635,11 +3672,8 @@ impl SplitDisplay {
         // Only when systemd cannot take the device does the old behaviour
         // stand: an unkept file closes at exit and removes its framebuffers
         // anyway, so the CRTC is switched off cleanly rather than by accident.
-        let kept = self
-            .presentation
-            .borrow()
-            .current
-            .is_some()
+        let kept = clear
+            && self.presentation.borrow().current.is_some()
             && crate::fdstore::keep(self.kms.as_fd().as_raw_fd());
         if kept {
             KEEP_SCANOUT.store(true, std::sync::atomic::Ordering::SeqCst);

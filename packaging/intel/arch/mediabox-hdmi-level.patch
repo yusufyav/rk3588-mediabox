@@ -1,0 +1,184 @@
+--- a/mediabox-hdmi-level
++++ b/mediabox-hdmi-level
+@@ -16,5 +16,5 @@
+ #
+-# The same file has GRUB and the kernel's first screen come up at 1920x1080, off
+-# the 594 MHz of 4K60; where the firmware has no such mode, GRUB takes the one
+-# it took before.
++# On Arch the kernel's line and its initrd are in one file for each kernel (UKI),
++# and i915 loads in there: /etc/cmdline.d has the line, /etc/mkinitcpio.conf.d
++# the table, and mkinitcpio -P writes them all. "The menu" below is these files.
+ #
+@@ -46,5 +46,6 @@
+ line="i915.vbt_firmware=$name"
+-grub_d=/etc/default/grub.d
+-conf="$grub_d/60-mediabox-hdmi.cfg"
+-menu=/boot/grub/grub.cfg
++grub_d=/etc/cmdline.d
++conf="$grub_d/60-mediabox-hdmi.conf"
++# There while the menu may not be what its files say.
++stale=/var/lib/mediabox-install/boot-files-stale
+ 
+@@ -94,3 +95,3 @@
+   local file
+-  for file in /etc/default/grub "$grub_d"/*.cfg; do
++  for file in /etc/kernel/cmdline "$grub_d"/*.conf; do
+     if [ "$file" = "$conf" ] && our_conf; then continue; fi
+@@ -103,53 +104,46 @@
+ 
+-# grub_file <sum>. A mode somebody has set in GRUB's own file stays.
+-grub_file() {
+-  cat <<CONF
+-$header
+-$(mark "$1")
+-GRUB_CMDLINE_LINUX="\$GRUB_CMDLINE_LINUX $line"
+-GRUB_GFXMODE="\${GRUB_GFXMODE:-1920x1080,auto}"
+-GRUB_GFXPAYLOAD_LINUX="\${GRUB_GFXPAYLOAD_LINUX:-keep}"
+-CONF
+-}
+-
+-in_menu() { grep -qsF "$line" "${1:-$menu}"; }
+-
+-# What write_menu has beside the menu while it works. The old menu goes only when
+-# the one in its place is on the disk.
+-clear_menu() {
+-  rm -f /boot/grub/grub.cfg.mediabox /boot/grub/grub.cfg.mediabox.new
+-  [ -e "$menu.mediabox-old" ] || return 0
+-  sync -f "$menu" && rm -f /boot/grub/grub.cfg.mediabox-old
++# grub_file <sum>
++grub_file() { printf '%s\n%s\n%s\n' "$header" "$(mark "$1")" "$line"; }
++
++# The file of each kernel, as mkinitcpio's presets name them.
++ukis() {
++  local preset
++  for preset in /etc/mkinitcpio.d/*.preset; do
++    # shellcheck disable=SC1090
++    ( . "$preset" && for kind in "${PRESETS[@]}"; do uki="${kind}_uki"; [ -z "${!uki:-}" ] || echo "${!uki}"; done ) 2>/dev/null
++  done
+ }
+ 
++# in_menu: how many of them have the line, "none", "some" or "all", or
++# "unread"; the line is in them as it is.
++in_menu() {
++  local uki all=0 with=0
++  while read -r uki; do
++    [ -s "$uki" ] && [ -r "$uki" ] || { echo unread; return; }
++    all=$((all + 1))
++    if grep -qsaF "$line" "$uki"; then with=$((with + 1)); fi
++  done < <(ukis)
++  case "$with" in 0) echo none ;; "$all") echo all ;; *) echo some ;; esac
++}
++
++# as_said: whether the menu is what the files above say.
++as_said() {
++  [ ! -e "$stale" ] || return 1
++  if our_conf; then [ "$(in_menu)" = all ]; else case "$(in_menu)" in none) ;; unread) return 1 ;; *) grep -qsF "$line" "$(theirs)" ;; esac; fi
++}
+ 
+-# write_menu: GRUB's menu as its files have it now, or why not in $unwritten.
+-# Not by update-grub, which empties the menu and then fills it: cut short there,
+-# the box does not boot. Written beside it and put in its place at once. GRUB
+-# reads the disk without the journal, so the old menu's blocks are kept until
+-# the new name is on it.
++# write_menu: the menu as its files have it now, or why not in $unwritten.
+ unwritten=
+ write_menu() {
+-  local new="$menu.mediabox"
+-  unwritten="diske yazılamıyor"
+-  clear_menu || return
+-  if ! timeout 90 grub-mkconfig -o "$new" >"$work/grub.log" 2>&1; then
+-    unwritten="grub-mkconfig başarısız ($work/grub.log)"
+-  # As it is to be: with the line where a file gives it, else without.
+-  elif our_conf && ! in_menu "$new"; then
+-    unwritten="satır menüye girmedi"
+-  elif ! our_conf && in_menu "$new" && ! grep -qsF "$line" "$(theirs)"; then
+-    unwritten="satır menüden çıkmadı"
+-  else
+-    unwritten="$(menu_loses "$menu" "$new" || echo "menü okunamadı")"
+-  fi
+-  if [ -z "$unwritten" ]; then
+-    unwritten="diske yazılamadı"
+-    if chmod --reference="$menu" "$new" && chown --reference="$menu" "$new" &&
+-      sync -f "$new" && ln "$menu" "$menu.mediabox-old" && mv -fT "$new" "$menu" && clear_menu; then
+-      return 0
+-    fi
++  local uki
++  while read -r uki; do
++    [ -s "$uki" ] || { unwritten="$uki yok"; return 1; }
++  done < <(ukis)
++  : >"$stale"
++  if ! timeout 120 mkinitcpio -P >"$work/mkinitcpio.log" 2>&1 || ! sync; then
++    unwritten="mkinitcpio başarısız ($work/mkinitcpio.log)"
++    return 1
+   fi
+-  clear_menu
+-  return 1
++  rm -f /var/lib/mediabox-install/boot-files-stale
++  as_said || { unwritten="satır açılış dosyalarının hepsinde aynı değil"; return 1; }
+ }
+@@ -174,4 +168,4 @@
+   fi
+-  if our_conf; then rm -f /etc/default/grub.d/60-mediabox-hdmi.cfg; fi
+-  rm -f /etc/default/grub.d/60-mediabox-hdmi.cfg.mediabox-new
++  if our_conf; then rm -f /etc/cmdline.d/60-mediabox-hdmi.conf; fi
++  rm -f /etc/cmdline.d/60-mediabox-hdmi.conf.mediabox-new
+   return 0
+@@ -190,11 +184,7 @@
+ 
+-# take_away: from there on the line, if it is left in the menu, does nothing.
++# take_away: until the menu is written the kernels have the old copy.
+ take_away() {
+-  local had=
+-  if our_conf; then had=yes; fi
+   remove_files || { echo "$table kaldırılamadı"; return; }
+-  clear_menu
+-  # The same line, of somebody's file, is not the product's to take out.
+-  if ! in_menu || { [ -z "$had" ] && grep -qsF "$line" "$(theirs)"; }; then return; fi
+-  write_menu || echo "GRUB menüsü yeniden yazılmadı: $unwritten; satır kaldı ama gösterdiği dosya yok, etkisiz"
++  if as_said; then return; fi
++  write_menu || echo "açılış dosyaları yenilenmedi: $unwritten"
+ }
+@@ -248,4 +238,4 @@
+   [ -z "$stuck" ] || { say "uygulanmıyor: ${changed%%[,;]*}"; return; }
+-  if ! command -v grub-mkconfig >/dev/null || [ ! -s "$menu" ] || [ ! -d "$grub_d" ]; then
+-    not_applied "bu sistem GRUB ile açılmıyor"
++  if [ -z "$(ukis)" ]; then
++    not_applied "bu sistem bir UKI ile açılmıyor"
+     return
+@@ -259,3 +249,4 @@
+     else
+-      say "bilinmiyor: i915'in VBT'si okunamıyor"
++      as_said || write_menu
++      say "bilinmiyor: i915'in VBT'si okunamıyor${unwritten:+; açılış dosyaları yenilenmedi: $unwritten}"
+     fi
+@@ -270,7 +261,6 @@
+   if our_table; then
+-    clear_menu
+     grub_file "$(said 1)" >"$work/conf"
+-    if ! cmp -s "$work/conf" "$conf" || ! in_menu; then
++    if ! cmp -s "$work/conf" "$conf" || ! as_said; then
+       put "$work/conf" "$conf" || { not_applied "dosyalar yazılamadı"; return; }
+-      write_menu || { not_applied "GRUB menüsü değiştirilmedi: $unwritten"; return; }
++      write_menu || { not_applied "açılış dosyaları yenilenmedi: $unwritten"; return; }
+     fi
+@@ -293,6 +283,5 @@
+   fi
+-  take_away
+-  [ -z "$stuck" ] || { say "uygulanmıyor"; return; }
++  remove_files || { say "uygulanmıyor"; return; }
+   other="$(others)"
+-  [ -z "$other" ] || { say "uygulanmıyor: $other bu ürünün yazdığı dosya değil, dokunulmadı"; return; }
++  [ -z "$other" ] || { not_applied "$other bu ürünün yazdığı dosya değil, dokunulmadı"; return; }
+   if ! cat "$device/i915_vbt" >"$work/original" 2>/dev/null; then
+@@ -309,3 +298,3 @@
+   put_files "$work/conf" "$work/table" || { not_applied "dosyalar yazılamadı"; return; }
+-  write_menu || { not_applied "GRUB menüsü değiştirilmedi: $unwritten"; return; }
++  write_menu || { not_applied "açılış dosyaları yenilenmedi: $unwritten"; return; }
+   say "sonraki açılışta uygulanacak: HDMI seviyesi 5, BIOS $bios"
+@@ -349,3 +338,5 @@
+   keep) keep "${2:?keep needs a directory}"; exit ;;
+-  back) back "${2:?back needs a directory}" ;;
++  back)
++    back "${2:?back needs a directory}"
++    as_said || { echo "the boot files could not be written (${unwritten:-$table}); run --rollback again" >&2; exit 1; } ;;
+   *) echo "usage: mediabox-hdmi-level apply | keep <dir> | back <dir>" >&2; exit 2 ;;

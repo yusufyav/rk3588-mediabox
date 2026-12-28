@@ -203,6 +203,20 @@ Kanky ─USB─> mediabox-dvb ─FIFO (tek servis)─> mediabox-live
   1080i50'de sıradan görüntüde kadans buldu, alan çifti başına tek kare (ya
   da hiç) çıkardı: alanlar 20 yerine 80/40/40/40 ms arayla, resimlerin yarısı
   gitti (**ölçüldü** 2026-11-01, 93 açılışta 3).
+- **Deinterlace, Intel.** VA-API çözücüleri kareyi iki alanıyla verir; alan
+  başına kareyi ekran sürücüsünün video işleyicisi (`vadeinterlace`) çıkarır,
+  dma-buf'tan dma-buf'a; ikisinin ortak biçimi yoksa kanal hatayla biter ve
+  iki taraf da günlüğe yazılır.
+  HEVC'de yoktur, ilerlemeli yayın dokunulmadan geçer. Yazılımla ayırma
+  yoktur: öğe yoksa yalnız geçmeli kanal açılmaz. Karenin hızı ve süresi bütün
+  kareye göre yazılır (TRT 1080i alan alan gelir, 20 ms der) ve öğenin
+  bildirdiği dört karelik gecikme sayılmaz: sonraki kareyi beklemez
+  (`engine.rs`, `va_deinterlacer`). EQ14'te HD ve 576i kanallarda saniyede
+  50 kare, düşen 0 (**ölçüldü** 2026-12-28).
+- **SD'nin yan boşluğu.** 720 sütunun iki yanından 8'er sütun gösterilmez.
+  Doğrusal tamponda başlangıç kaydırılır (RK3588); döşemeli olanda
+  kaydırılamaz, sayı MBV1'in bayraklarında (16-23. bitler) gider ve arayüz
+  düzlemin `SRC_X`'ini kaydırır (Intel).
 - **Her akış kendi iş parçacığında** (tsdemux'tan sonra `queue`). Bu
   olmadan ses, PTS'sinden 1,35 s sonra sink'e ulaştı; gecikme payı ise 0,83 s
   idi ve aygıt sessizlik çaldı (**ölçüldü**, bölüm 4).

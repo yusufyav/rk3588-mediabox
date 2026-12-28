@@ -1,0 +1,36 @@
+# BlueALSA is not in Arch's repositories. Built by scripts/intel/build-arch.sh,
+# with the product's patch and the version Debian 13 has; the sums of both are
+# in pins.env.
+pkgname=mediabox-bluez-alsa
+pkgver=${BLUEZ_ALSA_VERSION:?}
+pkgrel=1
+pkgdesc="Bluetooth audio ALSA backend, for rk3588-mediabox"
+arch=(x86_64)
+url="https://github.com/arkq/bluez-alsa"
+license=(MIT)
+depends=(alsa-lib bluez-libs dbus glib2 sbc)
+provides=(bluez-alsa)
+conflicts=(bluez-alsa)
+options=(!debug !libtool !staticlibs)
+source=("bluez-alsa-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=("${BLUEZ_ALSA_SHA256:?}")
+
+prepare() {
+  cd "bluez-alsa-$pkgver"
+  local p
+  for p in /work/patches/bluez-alsa/*.patch; do patch -s -p1 --forward <"$p"; done
+  autoreconf --install
+}
+
+build() {
+  cd "bluez-alsa-$pkgver"
+  ./configure --prefix=/usr --sysconfdir=/etc --enable-cli --enable-systemd \
+    --with-systemdsystemunitdir=/usr/lib/systemd/system
+  make
+}
+
+package() {
+  cd "bluez-alsa-$pkgver"
+  make DESTDIR="$pkgdir" install
+  install -D -m 0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

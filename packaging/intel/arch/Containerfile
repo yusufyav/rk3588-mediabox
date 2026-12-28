@@ -1,0 +1,33 @@
+# The Arch counterpart of packaging/intel/Containerfile: one day of Arch, and the
+# Rust every other build has. Arch's packages are for plain x86-64.
+ARG ARCH_IMAGE
+FROM ${ARCH_IMAGE} AS base
+ARG ARCH_SNAPSHOT
+RUN echo "Server = https://archive.archlinux.org/repos/$ARCH_SNAPSHOT/\$repo/os/\$arch" >/etc/pacman.d/mirrorlist && \
+    pacman -Syyuu --noconfirm --noprogressbar >/dev/null
+
+FROM base AS build
+ARG RUSTUP_VERSION
+ARG RUSTUP_SHA256
+ARG RUST_VERSION
+RUN pacman -S --needed --noconfirm --noprogressbar \
+    base-devel git meson ninja nasm python python-jinja python-markupsafe fast_float \
+    fontconfig freetype2 libinput libxkbcommon openssl systemd-libs mesa libglvnd libdrm \
+    alsa-lib libva libdisplay-info libass libarchive libjpeg-turbo lcms2 uchardet zimg \
+    libbluray libdvdnav libcdio-paranoia lua52 gnutls dav1d libxml2 \
+    vulkan-headers glib2 glib2-devel orc mpg123 bluez-libs sbc dbus intel-media-driver patchelf \
+    ffmpeg libplacebo >/dev/null
+ENV RUSTUP_HOME=/opt/rustup
+RUN curl -fsSL --retry 3 -o /tmp/rustup-init \
+      "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" && \
+    echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c --quiet - && chmod +x /tmp/rustup-init && \
+    CARGO_HOME=/opt/cargo /tmp/rustup-init -y -q --no-modify-path --profile minimal \
+      --default-toolchain "$RUST_VERSION" -t wasm32-unknown-unknown && \
+    chmod -R a+rX /opt/rustup /opt/cargo
+# By name: the toolchain file also asks for the RK3588 target and the linters.
+ENV PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin CARGO_HOME=/cargo HOME=/tmp RUSTUP_TOOLCHAIN=${RUST_VERSION}
+
+# A box as the product finds it: what is installed is runtime-packages.txt.
+FROM base AS box
+COPY runtime-packages.txt /
+RUN pacman -S --needed --noconfirm --noprogressbar $(cat /runtime-packages.txt) >/dev/null
